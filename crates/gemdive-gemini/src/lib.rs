@@ -3,6 +3,7 @@
 //! - Decisions API (`Gemini Decision 2`, `POST /v1beta/decisions`) — Milestone 3
 //! - Computer Use (`Gemini 4 Hydrogen`, Interactions API) — Milestone 4
 
+pub mod decision;
 pub mod live;
 
 use serde::{Deserialize, Serialize};

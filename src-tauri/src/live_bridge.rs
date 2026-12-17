@@ -3,7 +3,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gemdive_audio::{silence_chunk_20ms, start_streams, PlaybackQueue};
 use gemdive_capture::{capture_main_display, FrameCache, LiveFrameGate, LIVE_STREAM_INTERVAL_MS};
-use gemdive_core::{Event, InterruptReason, Mode, Point, Rect, TaskBrief, TaskHandle};
+use gemdive_core::{
+    ActionKind, EffectKind, Event, InterruptReason, LocalCommand, Mode, Point, Proposal, Rect,
+    TaskBrief, TaskHandle,
+};
 use gemdive_gemini::live::{LiveConfig, LiveInbound, LiveModel, LiveOutbound, LiveSession};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -50,7 +53,6 @@ impl LiveRuntime {
         self.playback.flush();
     }
 
-    #[allow(dead_code)]
     pub fn frames(&self) -> Arc<Mutex<FrameCache>> {
         Arc::clone(&self.frames)
     }
@@ -297,8 +299,16 @@ impl LiveRuntime {
                             LiveInbound::AudioDelta { pcm24k_le } => {
                                 playback.push_pcm24k_le(&pcm24k_le);
                             }
-                            LiveInbound::UserTranscript { .. }
-                            | LiveInbound::ModelTranscript { .. } => {}
+                            LiveInbound::UserTranscript { text, is_final } => {
+                                if is_final {
+                                    if let Some(LocalCommand::Interrupt(reason)) =
+                                        gemdive_core::parse_local_command(&text)
+                                    {
+                                        handle.interrupt_now(reason);
+                                    }
+                                }
+                            }
+                            LiveInbound::ModelTranscript { .. } => {}
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let out = handle_tool_call(&handle, &name, &arguments);
                                 session.try_send(LiveOutbound::ToolResult { call_id, output: out });
@@ -403,6 +413,48 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             }
             json!({ "ok": true, "awaiting_user_approval": true })
         }
-        _ => json!({ "ok": false, "error": "unsupported tool in Milestone 2" }),
+        "request_step" => {
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("Action")
+                .to_string();
+            let expected_result = args
+                .get("expected_result")
+                .and_then(Value::as_str)
+                .unwrap_or("Updated screen")
+                .to_string();
+            let effect: EffectKind = args
+                .get("effect")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(EffectKind::Edit);
+            let Some(action) = args
+                .get("action")
+                .and_then(|v| serde_json::from_value::<ActionKind>(v.clone()).ok())
+            else {
+                return json!({ "ok": false, "error": "invalid action payload" });
+            };
+            let target = args
+                .get("target")
+                .and_then(|v| serde_json::from_value::<Rect>(v.clone()).ok());
+            handle.send(Event::SubmitProposal {
+                proposal: Proposal {
+                    task_id: format!("task-rev-{}", snap.revision),
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    step_id: format!("live-step-{}", now_ms()),
+                    observation_id: format!("obs-{}", now_ms()),
+                    label,
+                    target,
+                    action,
+                    effect,
+                    expected_result,
+                },
+                now_ms: now_ms(),
+                target_context: "Active window".into(),
+            });
+            json!({ "ok": true, "queued_for_guard": true })
+        }
+        _ => json!({ "ok": false, "error": "unsupported tool" }),
     }
 }

@@ -3,14 +3,19 @@ mod live_bridge;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gemdive_capture::{capture_main_display, patch_matches};
+use gemdive_core::guard::{
+    validate_batch, DEFAULT_PATCH_MAX_DIFF, UNCHANGED_FRAME_RETRY_MS,
+};
 use gemdive_core::{
-    ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind, Event,
-    InterruptReason, Mode, OverlayVisualState, Proposal, StopLatch, TaskBrief, TaskController,
-    TaskHandle, TaskSnapshot,
+    parse_local_command, ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind,
+    Event, InterruptReason, LocalCommand, MemoryStore, Mode, OverlayVisualState, Proposal,
+    StopLatch, TaskBrief, TaskCheckpoint, TaskController, TaskHandle, TaskSnapshot, UsageTotals,
 };
 use gemdive_gemini::live::LiveModel;
 use gemdive_input::{
-    check_permissions, request_accessibility_prompt, InputDriver, MonitorEvent, TakeoverMonitor,
+    check_permissions, probe_element_at, request_accessibility_prompt, InputDriver, MonitorEvent,
+    TakeoverMonitor,
 };
 use live_bridge::LiveRuntime;
 use tauri::image::Image;
@@ -29,6 +34,7 @@ struct AppState {
     handle: TaskHandle,
     driver: InputDriver,
     live: LiveRuntime,
+    memory: MemoryStore,
     monitor: Mutex<Option<TakeoverMonitor>>,
 }
 
@@ -46,12 +52,82 @@ impl CommandHandler for ShellHandler {
     fn on_dispatch(&self, proposal: Proposal, _token: CancellationToken) {
         let driver = self.driver.clone();
         let app = self.app.clone();
+        let frames = self.live.frames();
         tauri::async_runtime::spawn_blocking(move || {
             let epoch = proposal.epoch;
             let step_id = proposal.step_id.clone();
+
+            if let Err(err) = validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision) {
+                warn!(%err, "proposal rejected by guard validator");
+                return;
+            }
+
+            // Pre-action pixel-patch re-check when a target rect & screen access exist.
+            let prev_frame = frames
+                .lock()
+                .ok()
+                .and_then(|c| c.latest());
+            let mut before_hash = prev_frame.as_ref().map(|f| f.content_hash());
+            if let (Some(target), Some(prev)) = (proposal.target, prev_frame) {
+                if check_permissions().screen_recording {
+                    if let Ok(fresh) = capture_main_display(format!("pre-{step_id}"), now_ms()) {
+                        let scaled = gemdive_core::Rect {
+                            x: target.x * fresh.meta.scale,
+                            y: target.y * fresh.meta.scale,
+                            width: target.width * fresh.meta.scale,
+                            height: target.height * fresh.meta.scale,
+                        };
+                        before_hash = Some(fresh.content_hash());
+                        let shifted = !patch_matches(&prev, &fresh, scaled, DEFAULT_PATCH_MAX_DIFF);
+                        if let Ok(mut cache) = frames.lock() {
+                            cache.push(fresh);
+                        }
+                        if shifted {
+                            warn!(%step_id, "target pixel patch shifted; blocking action");
+                            let state = app.state::<AppState>();
+                            state.handle.interrupt_now(InterruptReason::TargetShifted);
+                            return;
+                        }
+                    }
+                }
+                let _ax = probe_element_at(target.center());
+            }
+
+            // Actuate strictly once — never blind retry.
             match driver.execute(epoch, &proposal.action) {
                 Ok(()) => {
+                    // Post-action read-only change check with a single 120 ms retry.
+                    if let Some(before) = before_hash {
+                        if check_permissions().screen_recording {
+                            for attempt in 0..2 {
+                                if let Ok(after) =
+                                    capture_main_display(format!("post-{step_id}-{attempt}"), now_ms())
+                                {
+                                    let changed = after.content_hash() != before;
+                                    if let Ok(mut cache) = frames.lock() {
+                                        cache.push(after);
+                                    }
+                                    if changed {
+                                        break;
+                                    }
+                                }
+                                if attempt == 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        UNCHANGED_FRAME_RETRY_MS,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     let state = app.state::<AppState>();
+                    let _ = state.memory.save_checkpoint(&TaskCheckpoint {
+                        task_id: proposal.task_id.clone(),
+                        revision: proposal.revision,
+                        phase: "running".into(),
+                        goal: proposal.label.clone(),
+                        completed_steps: state.handle.snapshot().completed_steps as u64 + 1,
+                        updated_at_ms: now_ms(),
+                    });
                     state.handle.send(Event::ActionVerified {
                         epoch,
                         step_id,
@@ -227,12 +303,80 @@ fn disconnect_live(state: State<'_, AppState>) {
 
 #[tauri::command]
 async fn send_typed_turn(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    if let Some(LocalCommand::Interrupt(reason)) = parse_local_command(&text) {
+        state.handle.interrupt_now(reason);
+        return Ok(());
+    }
     let api_key = std::env::var("GEMINI_API_KEY")
         .map_err(|_| "Set GEMINI_API_KEY in environment".to_string())?;
     state
         .live
         .send_typed_turn(text, api_key, state.handle.clone())
         .await
+}
+
+#[tauri::command]
+fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, String> {
+    let Some(cmd) = parse_local_command(&text) else {
+        return Ok(false);
+    };
+    match cmd {
+        LocalCommand::Interrupt(reason) => {
+            state.handle.interrupt_now(reason);
+            Ok(true)
+        }
+        LocalCommand::OpenApp(app_name) => {
+            let snap = state.handle.snapshot();
+            if snap.mode != Mode::Do {
+                return Err("Switch to Do mode to open apps".into());
+            }
+            if !app_name.chars().all(|c| c.is_alphanumeric() || c == ' ') {
+                return Err("Invalid application name".into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("open")
+                    .args(["-a", &app_name])
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(true)
+        }
+        LocalCommand::Action {
+            label,
+            action,
+            effect,
+        } => {
+            let snap = state.handle.snapshot();
+            state.handle.send(Event::SubmitProposal {
+                proposal: Proposal {
+                    task_id: format!("local-{}", snap.revision),
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    step_id: format!("local-{}", now_ms()),
+                    observation_id: "local".into(),
+                    label: label.clone(),
+                    target: None,
+                    action,
+                    effect,
+                    expected_result: label,
+                },
+                now_ms: now_ms(),
+                target_context: "Local command".into(),
+            });
+            Ok(true)
+        }
+    }
+}
+
+#[tauri::command]
+fn get_usage_totals(state: State<'_, AppState>) -> Result<UsageTotals, String> {
+    state.memory.usage_totals().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_memory(state: State<'_, AppState>) -> Result<(), String> {
+    state.memory.clear_all().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -525,10 +669,21 @@ pub fn run() {
             handle.send(Event::UpdatePermissions(perms));
             let monitor = try_start_monitor(&handle);
 
+            let memory = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .and_then(|dir| MemoryStore::open(dir.join("gemdive.db")).ok())
+                .unwrap_or_else(|| {
+                    warn!("falling back to in-memory SQLite store");
+                    MemoryStore::open_in_memory().expect("in-memory sqlite")
+                });
+
             app.manage(AppState {
                 handle,
                 driver,
                 live,
+                memory,
                 monitor: Mutex::new(monitor),
             });
 
@@ -552,6 +707,9 @@ pub fn run() {
             connect_live,
             disconnect_live,
             send_typed_turn,
+            run_local_command,
+            get_usage_totals,
+            clear_memory,
             dev_set_overlay_state,
             dev_trigger_consent_demo,
             dev_input_proof_of_life,

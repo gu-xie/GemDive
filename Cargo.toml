@@ -24,6 +24,7 @@ gemdive-gemini = { path = "crates/gemdive-gemini" }
 gemdive-input = { path = "crates/gemdive-input" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
