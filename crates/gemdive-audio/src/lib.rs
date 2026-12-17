@@ -1,0 +1,327 @@
+//! Audio capture, playback, resampling, and local energy-based VAD for
+//! Gemini Live (`16 kHz` PCM in, `24 kHz` PCM out, `20 ms` frames).
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream, StreamConfig};
+use gemdive_core::StopLatch;
+use thiserror::Error;
+use tokio::sync::mpsc;
+use tracing::warn;
+
+pub const INPUT_SAMPLE_RATE: u32 = 16_000;
+pub const OUTPUT_SAMPLE_RATE: u32 = 24_000;
+pub const FRAME_MS: u32 = 20;
+pub const INPUT_FRAME_SAMPLES: usize = (INPUT_SAMPLE_RATE * FRAME_MS / 1000) as usize; // 320
+const MAX_PLAYBACK_SAMPLES: usize = (OUTPUT_SAMPLE_RATE as usize) * 2; // 2 s cap
+
+#[derive(Debug, Error)]
+pub enum AudioError {
+    #[error("no default audio input device available")]
+    NoInputDevice,
+    #[error("no default audio output device available")]
+    NoOutputDevice,
+    #[error("audio stream error: {0}")]
+    Stream(String),
+}
+
+/// Returns one 20 ms block of 16 kHz 16-bit mono PCM silence (640 bytes) for
+/// Gemini Live Duplex quiet periods.
+pub fn silence_chunk_20ms() -> Vec<u8> {
+    vec![0u8; INPUT_FRAME_SAMPLES * 2]
+}
+
+/// Linearly resamples mono `f32` audio (`-1.0..=1.0`) to `to_hz` and encodes as
+/// little-endian signed 16-bit PCM bytes.
+pub fn resample_f32_to_pcm16le(input: &[f32], from_hz: u32, to_hz: u32) -> Vec<u8> {
+    if input.is_empty() || from_hz == 0 || to_hz == 0 {
+        return Vec::new();
+    }
+    let ratio = from_hz as f64 / to_hz as f64;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len * 2);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = (pos as usize).min(input.len() - 1);
+        let next = (idx + 1).min(input.len() - 1);
+        let frac = (pos - idx as f64) as f32;
+        let sample = (input[idx] * (1.0 - frac) + input[next] * frac).clamp(-1.0, 1.0);
+        let s16 = (sample * i16::MAX as f32) as i16;
+        out.extend_from_slice(&s16.to_le_bytes());
+    }
+    out
+}
+
+/// Linearly resamples mono `i16` samples to `f32` at `to_hz`.
+pub fn resample_i16_to_f32(input: &[i16], from_hz: u32, to_hz: u32) -> Vec<f32> {
+    if input.is_empty() || from_hz == 0 || to_hz == 0 {
+        return Vec::new();
+    }
+    let ratio = from_hz as f64 / to_hz as f64;
+    let out_len = ((input.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = (pos as usize).min(input.len() - 1);
+        let next = (idx + 1).min(input.len() - 1);
+        let frac = (pos - idx as f64) as f32;
+        let a = input[idx] as f32 / i16::MAX as f32;
+        let b = input[next] as f32 / i16::MAX as f32;
+        out.push((a * (1.0 - frac) + b * frac).clamp(-1.0, 1.0));
+    }
+    out
+}
+
+/// Fast energy-based local VAD that detects speech onset within ~40 ms
+/// (2 consecutive loud 20 ms blocks) without calling any model.
+#[derive(Debug, Clone)]
+pub struct EnergyVad {
+    threshold_rms: f32,
+    onset_blocks: u8,
+    loud_streak: u8,
+    speaking: bool,
+    quiet_streak: u8,
+    hangover_blocks: u8,
+}
+
+impl Default for EnergyVad {
+    fn default() -> Self {
+        Self::new(0.025, 2, 13)
+    }
+}
+
+impl EnergyVad {
+    pub fn new(threshold_rms: f32, onset_blocks: u8, hangover_blocks: u8) -> Self {
+        Self {
+            threshold_rms,
+            onset_blocks: onset_blocks.max(1),
+            loud_streak: 0,
+            speaking: false,
+            quiet_streak: 0,
+            hangover_blocks: hangover_blocks.max(1),
+        }
+    }
+
+    /// Processes one block of mono `f32` samples. Returns `true` on the exact
+    /// transition from silence to speech (speech onset).
+    pub fn process(&mut self, samples: &[f32]) -> bool {
+        if samples.is_empty() {
+            return false;
+        }
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+        if rms >= self.threshold_rms {
+            self.quiet_streak = 0;
+            self.loud_streak = self.loud_streak.saturating_add(1);
+            if !self.speaking && self.loud_streak >= self.onset_blocks {
+                self.speaking = true;
+                return true;
+            }
+        } else {
+            self.loud_streak = 0;
+            if self.speaking {
+                self.quiet_streak = self.quiet_streak.saturating_add(1);
+                if self.quiet_streak >= self.hangover_blocks {
+                    self.speaking = false;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+}
+
+/// Bounded 24 kHz PCM playback buffer supporting instant flush on stop.
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackQueue {
+    buf: Arc<Mutex<VecDeque<i16>>>,
+}
+
+impl PlaybackQueue {
+    pub fn new() -> Self {
+        Self {
+            buf: Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_SAMPLE_RATE as usize))),
+        }
+    }
+
+    pub fn push_pcm24k_le(&self, bytes: &[u8]) {
+        let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        for &chunk in bytes.as_chunks::<2>().0 {
+            if q.len() >= MAX_PLAYBACK_SAMPLES {
+                q.pop_front();
+            }
+            q.push_back(i16::from_le_bytes(chunk));
+        }
+    }
+
+    pub fn pop_samples(&self, count: usize) -> Vec<i16> {
+        let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        let n = count.min(q.len());
+        q.drain(..n).collect()
+    }
+
+    pub fn flush(&self) {
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Live CoreAudio capture & playback streams. Dropping stops both streams.
+/// Wrapped in a `!Send` holder when kept on the audio thread; `PlaybackQueue`
+/// is freely cloneable and `Send + Sync`.
+pub struct AudioStreams {
+    input: Option<Stream>,
+    output: Option<Stream>,
+}
+
+impl AudioStreams {
+    pub fn has_input(&self) -> bool {
+        self.input.is_some()
+    }
+
+    pub fn has_output(&self) -> bool {
+        self.output.is_some()
+    }
+}
+
+/// Opens the default macOS input/output streams if available.
+/// On local speech onset while `latch.is_open()`, immediately trips `latch`
+/// and invokes `on_onset(new_epoch)`.
+pub fn start_streams<F>(
+    latch: StopLatch,
+    mic_tx: mpsc::Sender<Vec<u8>>,
+    playback: PlaybackQueue,
+    on_onset: F,
+) -> AudioStreams
+where
+    F: Fn(u64) + Send + Sync + 'static,
+{
+    let host = cpal::default_host();
+    let on_onset = Arc::new(on_onset);
+
+    let input = host.default_input_device().and_then(|dev| {
+        let supported = dev.default_input_config().ok()?;
+        let channels = supported.channels() as usize;
+        let from_hz = supported.sample_rate().0;
+        let config: StreamConfig = supported.clone().into();
+        let vad = Arc::new(Mutex::new(EnergyVad::default()));
+        let latch_cb = latch.clone();
+        let onset_cb = Arc::clone(&on_onset);
+        let tx = mic_tx.clone();
+
+        let err_fn = |err| warn!(%err, "audio input stream error");
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => dev
+                .build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        let mono: Vec<f32> = data.iter().step_by(channels.max(1)).copied().collect();
+                        if let Ok(mut v) = vad.lock() {
+                            if v.process(&mono) && latch_cb.is_open() {
+                                let epoch = latch_cb.trip();
+                                onset_cb(epoch);
+                            }
+                        }
+                        let pcm = resample_f32_to_pcm16le(&mono, from_hz, INPUT_SAMPLE_RATE);
+                        let _ = tx.try_send(pcm);
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            _ => return None,
+        };
+        stream.play().ok()?;
+        Some(stream)
+    });
+
+    let output = host.default_output_device().and_then(|dev| {
+        let supported = dev.default_output_config().ok()?;
+        let channels = supported.channels() as usize;
+        let to_hz = supported.sample_rate().0;
+        let config: StreamConfig = supported.clone().into();
+        let pb = playback.clone();
+        let err_fn = |err| warn!(%err, "audio output stream error");
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => dev
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [f32], _| {
+                        let frames = data.len() / channels.max(1);
+                        let needed_24k =
+                            ((frames as f64) * OUTPUT_SAMPLE_RATE as f64 / to_hz as f64).ceil()
+                                as usize;
+                        let samples = pb.pop_samples(needed_24k);
+                        if samples.is_empty() {
+                            data.fill(0.0);
+                            return;
+                        }
+                        let mono = resample_i16_to_f32(&samples, OUTPUT_SAMPLE_RATE, to_hz);
+                        for (i, frame) in data.chunks_mut(channels.max(1)).enumerate() {
+                            let v = mono.get(i).copied().unwrap_or(0.0);
+                            frame.fill(v);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            _ => return None,
+        };
+        stream.play().ok()?;
+        Some(stream)
+    });
+
+    AudioStreams { input, output }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_chunk_is_exact_20ms_16khz_pcm() {
+        assert_eq!(silence_chunk_20ms().len(), 640);
+        assert!(silence_chunk_20ms().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn vad_triggers_on_consecutive_loud_blocks() {
+        let mut vad = EnergyVad::new(0.02, 2, 3);
+        let quiet = vec![0.001_f32; 320];
+        let loud = vec![0.1_f32; 320];
+        assert!(!vad.process(&quiet));
+        assert!(!vad.process(&loud));
+        assert!(vad.process(&loud)); // onset on 2nd consecutive block
+        assert!(!vad.process(&loud)); // stays speaking, no duplicate onset
+        assert!(vad.is_speaking());
+        for _ in 0..3 {
+            vad.process(&quiet);
+        }
+        assert!(!vad.is_speaking());
+    }
+
+    #[test]
+    fn resampler_and_playback_queue_flush() {
+        let pcm = resample_f32_to_pcm16le(&vec![0.5; 480], 48_000, 16_000);
+        assert_eq!(pcm.len(), 160 * 2);
+
+        let q = PlaybackQueue::new();
+        q.push_pcm24k_le(&pcm);
+        assert_eq!(q.len(), 160);
+        q.flush();
+        assert!(q.is_empty());
+    }
+}

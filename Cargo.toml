@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/gemdive-core",
-    "crates/gemdive-input",
+    "crates/gemdive-audio",
     "crates/gemdive-capture",
+    "crates/gemdive-core",
     "crates/gemdive-gemini",
+    "crates/gemdive-input",
     "src-tauri",
 ]
 
@@ -14,11 +15,21 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+base64 = "0.22"
+futures-util = "0.3"
+gemdive-audio = { path = "crates/gemdive-audio" }
+gemdive-capture = { path = "crates/gemdive-capture" }
 gemdive-core = { path = "crates/gemdive-core" }
+gemdive-gemini = { path = "crates/gemdive-gemini" }
 gemdive-input = { path = "crates/gemdive-input" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

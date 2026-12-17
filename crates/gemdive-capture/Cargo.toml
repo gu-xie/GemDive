@@ -6,4 +6,10 @@ license.workspace = true
 
 [dependencies]
 gemdive-core.workspace = true
+image.workspace = true
 serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"

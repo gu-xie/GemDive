@@ -1,0 +1,408 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gemdive_audio::{silence_chunk_20ms, start_streams, PlaybackQueue};
+use gemdive_capture::{capture_main_display, FrameCache, LiveFrameGate, LIVE_STREAM_INTERVAL_MS};
+use gemdive_core::{Event, InterruptReason, Mode, Point, Rect, TaskBrief, TaskHandle};
+use gemdive_gemini::live::{LiveConfig, LiveInbound, LiveModel, LiveOutbound, LiveSession};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Manages the active Gemini Live session (Duplex 1 or Live 1), 1 FPS capture
+/// feeder, and CoreAudio capture/playback worker thread.
+#[derive(Clone)]
+pub struct LiveRuntime {
+    playback: PlaybackQueue,
+    frames: Arc<Mutex<FrameCache>>,
+    inner: Arc<Mutex<Option<ActiveSession>>>,
+}
+
+struct ActiveSession {
+    session: LiveSession,
+    cancel: CancellationToken,
+    audio_stop: Option<std::sync::mpsc::SyncSender<()>>,
+}
+
+impl Default for LiveRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveRuntime {
+    pub fn new() -> Self {
+        Self {
+            playback: PlaybackQueue::new(),
+            frames: Arc::new(Mutex::new(FrameCache::new())),
+            inner: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn flush_audio(&self) {
+        self.playback.flush();
+    }
+
+    #[allow(dead_code)]
+    pub fn frames(&self) -> Arc<Mutex<FrameCache>> {
+        Arc::clone(&self.frames)
+    }
+
+    pub fn stop(&self) {
+        self.playback.flush();
+        let prev = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(active) = prev {
+            active.cancel.cancel();
+            active.session.close();
+            if let Some(tx) = active.audio_stop {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    pub async fn connect(
+        &self,
+        model: LiveModel,
+        api_key: String,
+        handle: TaskHandle,
+        seed_context: Option<String>,
+    ) -> Result<String, String> {
+        self.stop();
+
+        let cfg = LiveConfig {
+            model,
+            api_key: api_key.clone(),
+            seed_context,
+            ..LiveConfig::default()
+        };
+        let (session, inbound) = LiveSession::connect(cfg).await.map_err(|e| e.to_string())?;
+        let interaction_id = session.interaction_id().to_string();
+
+        let cancel = CancellationToken::new();
+        let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
+        self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
+        self.spawn_inbound_loop(
+            model,
+            api_key,
+            handle,
+            session.clone(),
+            inbound,
+            cancel.clone(),
+        );
+
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSession {
+            session,
+            cancel,
+            audio_stop,
+        });
+
+        info!(%interaction_id, ?model, "Gemini Live session connected");
+        Ok(interaction_id)
+    }
+
+    async fn reconnect_in_place(
+        &self,
+        model: LiveModel,
+        api_key: String,
+        interaction_id: String,
+        handle: TaskHandle,
+    ) -> Result<(), String> {
+        let (session, inbound) = LiveSession::reconnect(model, &api_key, interaction_id.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.stop();
+        let cancel = CancellationToken::new();
+        let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
+        self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
+        self.spawn_inbound_loop(
+            model,
+            api_key,
+            handle,
+            session.clone(),
+            inbound,
+            cancel.clone(),
+        );
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSession {
+            session,
+            cancel,
+            audio_stop,
+        });
+        info!(%interaction_id, "Gemini Live session reconnected (grants remain revoked)");
+        Ok(())
+    }
+
+    /// Sends a typed user correction. On Duplex 1 (which does not support
+    /// mid-session typed turns), pauses work and hands off to a seeded Live 1 session.
+    pub async fn send_typed_turn(
+        &self,
+        text: String,
+        api_key: String,
+        handle: TaskHandle,
+    ) -> Result<(), String> {
+        let current = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|a| a.session.clone())
+        };
+
+        match current {
+            Some(sess) if sess.model() == LiveModel::Live1 => {
+                sess.send(LiveOutbound::TextTurn(text))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Some(_) => {
+                handle.interrupt_now(InterruptReason::PauseButton);
+                let snap = handle.snapshot();
+                let seed = format!(
+                    "Handoff from Duplex 1 (mode={:?}, phase={:?}, rev={}, completed_steps={}). User typed correction: {}",
+                    snap.mode, snap.phase, snap.revision, snap.completed_steps, text
+                );
+                self.connect(LiveModel::Live1, api_key, handle, Some(seed))
+                    .await?;
+                Ok(())
+            }
+            None => Err("No active Live session".into()),
+        }
+    }
+
+    fn spawn_audio_thread(
+        &self,
+        handle: &TaskHandle,
+        session: LiveSession,
+        cancel: CancellationToken,
+    ) -> Option<std::sync::mpsc::SyncSender<()>> {
+        let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let latch = handle.latch().clone();
+        let onset_handle = handle.clone();
+        let playback = self.playback.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("gemdive-audio".into())
+            .spawn(move || {
+                let streams = start_streams(latch, mic_tx, playback, move |epoch| {
+                    onset_handle.send(Event::Interrupt {
+                        reason: InterruptReason::SpeechOnset,
+                        latch_epoch: Some(epoch),
+                    });
+                });
+                info!(
+                    has_input = streams.has_input(),
+                    has_output = streams.has_output(),
+                    "audio streams initialized"
+                );
+                let _ = stop_rx.recv();
+                drop(streams);
+            });
+
+        let is_duplex = session.model() == LiveModel::Duplex1;
+        tokio::spawn(async move {
+            let mut silence_tick = tokio::time::interval(Duration::from_millis(20));
+            let silence = silence_chunk_20ms();
+            let mut saw_mic = false;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    maybe_chunk = mic_rx.recv() => {
+                        match maybe_chunk {
+                            Some(chunk) => {
+                                saw_mic = true;
+                                session.try_send(LiveOutbound::AudioChunk(chunk));
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = silence_tick.tick(), if is_duplex => {
+                        if !saw_mic {
+                            session.try_send(LiveOutbound::AudioChunk(silence.clone()));
+                        }
+                        saw_mic = false;
+                    }
+                }
+            }
+        });
+
+        Some(stop_tx)
+    }
+
+    fn spawn_capture_loop(
+        &self,
+        handle: TaskHandle,
+        session: LiveSession,
+        cancel: CancellationToken,
+    ) {
+        let frames = Arc::clone(&self.frames);
+        tokio::spawn(async move {
+            let mut gate = LiveFrameGate::new();
+            let mut seq = 0u64;
+            let mut tick = tokio::time::interval(Duration::from_millis(LIVE_STREAM_INTERVAL_MS));
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tick.tick() => {
+                        let snap = handle.snapshot();
+                        let should_share = !snap.standby
+                            && matches!(snap.mode, Mode::Watch | Mode::Do)
+                            && snap.permissions.screen_recording;
+                        if !should_share {
+                            continue;
+                        }
+                        seq += 1;
+                        let ts = now_ms();
+                        let frame_id = format!("f-{seq}");
+                        let captured = tokio::task::spawn_blocking(move || {
+                            capture_main_display(frame_id, ts)
+                        }).await;
+                        if let Ok(Ok(frame)) = captured {
+                            let jpeg = gate.take_if_changed(&frame, ts);
+                            if let Ok(mut cache) = frames.lock() {
+                                cache.push(frame);
+                            }
+                            if let Ok(Some(bytes)) = jpeg {
+                                session.try_send(LiveOutbound::VideoFrame(bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_inbound_loop(
+        &self,
+        model: LiveModel,
+        api_key: String,
+        handle: TaskHandle,
+        session: LiveSession,
+        mut inbound: mpsc::UnboundedReceiver<LiveInbound>,
+        cancel: CancellationToken,
+    ) {
+        let playback = self.playback.clone();
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    ev = inbound.recv() => {
+                        let Some(ev) = ev else { break };
+                        match ev {
+                            LiveInbound::SessionReady { .. } => {}
+                            LiveInbound::AudioDelta { pcm24k_le } => {
+                                playback.push_pcm24k_le(&pcm24k_le);
+                            }
+                            LiveInbound::UserTranscript { .. }
+                            | LiveInbound::ModelTranscript { .. } => {}
+                            LiveInbound::ToolCall { call_id, name, arguments } => {
+                                let out = handle_tool_call(&handle, &name, &arguments);
+                                session.try_send(LiveOutbound::ToolResult { call_id, output: out });
+                            }
+                            LiveInbound::RequiresReconnection { interaction_id } => {
+                                // Freeze work without restoring execution grants;
+                                // detach so the user can explicitly resume on reconnect.
+                                handle.interrupt_now(InterruptReason::PauseButton);
+                                let id = interaction_id
+                                    .unwrap_or_else(|| session.interaction_id().to_string());
+                                warn!(%id, "live session requires reconnection; freezing work");
+                                if let Err(err) = runtime
+                                    .reconnect_in_place(model, api_key.clone(), id, handle.clone())
+                                    .await
+                                {
+                                    warn!(%err, "reconnect failed; session closed");
+                                    runtime.stop();
+                                }
+                                break;
+                            }
+                            LiveInbound::Closed { reason } => {
+                                info!(%reason, "live session closed");
+                                runtime.stop();
+                                break;
+                            }
+                            LiveInbound::Error { message } => {
+                                warn!(%message, "live session error");
+                                runtime.stop();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
+    let snap = handle.snapshot();
+    match name {
+        "get_status" => json!({
+            "mode": snap.mode,
+            "phase": snap.phase,
+            "standby": snap.standby,
+            "epoch": snap.epoch,
+            "revision": snap.revision,
+            "gate_open": snap.gate_open,
+            "completed_steps": snap.completed_steps,
+        }),
+        "request_pause" => {
+            handle.interrupt_now(InterruptReason::PauseButton);
+            json!({ "ok": true, "paused": true })
+        }
+        "preview_target" => {
+            let label = args
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("Target")
+                .to_string();
+            let x = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let w = args.get("width").and_then(Value::as_f64).unwrap_or(80.0);
+            let h = args.get("height").and_then(Value::as_f64).unwrap_or(28.0);
+            handle.send(Event::PreviewTarget {
+                epoch: snap.epoch,
+                revision: snap.revision,
+                label,
+                rect: Rect {
+                    x: x - w / 2.0,
+                    y: y - h / 2.0,
+                    width: w,
+                    height: h,
+                },
+                at: Point { x, y },
+            });
+            json!({ "ok": true })
+        }
+        "propose_task" | "revise_task" => {
+            let goal = args
+                .get("goal")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let success_check = args
+                .get("success_check")
+                .and_then(Value::as_str)
+                .unwrap_or("Visible confirmation")
+                .to_string();
+            let brief = TaskBrief {
+                task_id: format!("task-{}", now_ms()),
+                revision: snap.revision + 1,
+                goal,
+                allowed_apps: vec![],
+                prohibited: vec![],
+                success_check,
+            };
+            if name == "propose_task" {
+                handle.send(Event::StartTask { brief });
+            } else {
+                handle.send(Event::ReviseTask { brief });
+            }
+            json!({ "ok": true, "awaiting_user_approval": true })
+        }
+        _ => json!({ "ok": false, "error": "unsupported tool in Milestone 2" }),
+    }
+}
