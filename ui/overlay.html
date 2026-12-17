@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GemDive Overlay</title>
+  </head>
+  <body>
+    <div class="overlay-root" aria-hidden="true">
+      <div class="target-ring" id="targetRing" hidden></div>
+      <div class="typing-caret" id="typingCaret" hidden></div>
+      <div class="cursor-wrap hidden" id="cursorWrap">
+        <img class="cursor-img" id="cursorImg" alt="" width="32" height="32" />
+        <div class="cursor-pill" id="cursorPill" hidden></div>
+      </div>
+    </div>
+    <script type="module" src="/src/overlay.ts"></script>
+  </body>
+</html>

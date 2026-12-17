@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GemDive · Review</title>
+  </head>
+  <body>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetQuestion">
+      <header class="sheet-top">
+        <span class="sheet-brand">
+          <img id="sheetMark" alt="" width="18" height="18" />
+          GemDive · Review
+        </span>
+        <span class="effect-pill mono" id="effectPill">effect: send</span>
+      </header>
+      <main class="sheet-body">
+        <h1 id="sheetQuestion">Review pending action</h1>
+        <div class="crop-meta mono" id="targetContext">Target context</div>
+        <blockquote class="sheet-quote" id="sheetSummary"></blockquote>
+        <p class="sheet-rule" id="sheetRule"></p>
+      </main>
+      <footer class="sheet-foot">
+        <button class="btn-cancel" id="cancelBtn" type="button">Cancel</button>
+        <button class="btn-allow" id="allowBtn" type="button">Allow once</button>
+      </footer>
+    </div>
+    <script type="module" src="/src/consent.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,43 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type {
+  ApprovalChannel,
+  Mode,
+  OverlayVisualState,
+  TaskSnapshot,
+} from "./types";
+
+const SNAPSHOT_EVENT = "gemdive://snapshot";
+
+export const bridge = {
+  getSnapshot: () => invoke<TaskSnapshot>("get_snapshot"),
+  setMode: (mode: Mode) => invoke<void>("set_mode", { mode }),
+  toggleStandby: () => invoke<void>("toggle_standby"),
+  stopRun: () => invoke<void>("stop_run"),
+  resumeRun: () => invoke<void>("resume_run"),
+  decideConsent: (requestId: string, approved: boolean, channel: ApprovalChannel) =>
+    invoke<void>("decide_consent", { requestId, approved, channel }),
+  refreshPermissions: () => invoke<void>("refresh_permissions"),
+  requestAccessibility: () => invoke<boolean>("request_accessibility"),
+  requestScreenRecording: () => invoke<boolean>("request_screen_recording"),
+  openOnboarding: () => invoke<void>("open_onboarding"),
+  hideOnboarding: () => invoke<void>("hide_onboarding"),
+  quitApp: () => invoke<void>("quit_app"),
+  // Dev-only commands (rejected by Rust when dev_mode == false).
+  devSetOverlayState: (targetState: OverlayVisualState) =>
+    invoke<void>("dev_set_overlay_state", { targetState }),
+  devTriggerConsentDemo: (kind: "send" | "pay") =>
+    invoke<void>("dev_trigger_consent_demo", { kind }),
+  devInputProofOfLife: () => invoke<string>("dev_input_proof_of_life"),
+};
+
+export async function subscribeSnapshot(
+  onSnapshot: (snap: TaskSnapshot) => void,
+): Promise<() => void> {
+  const unlisten = await listen<TaskSnapshot>(SNAPSHOT_EVENT, (event) => {
+    onSnapshot(event.payload);
+  });
+  const initial = await bridge.getSnapshot();
+  onSnapshot(initial);
+  return unlisten;
+}

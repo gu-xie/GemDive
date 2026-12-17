@@ -1,0 +1,523 @@
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gemdive_core::{
+    ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind, Event,
+    InterruptReason, Mode, OverlayVisualState, Proposal, StopLatch, TaskBrief, TaskController,
+    TaskHandle, TaskSnapshot,
+};
+use gemdive_input::{
+    check_permissions, request_accessibility_prompt, InputDriver, MonitorEvent, TakeoverMonitor,
+};
+use tauri::image::Image;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+const SNAPSHOT_EVENT: &str = "gemdive://snapshot";
+const DEV_MODE: bool = cfg!(debug_assertions);
+
+struct AppState {
+    handle: TaskHandle,
+    driver: InputDriver,
+    monitor: Mutex<Option<TakeoverMonitor>>,
+}
+
+struct ShellHandler {
+    app: AppHandle,
+    driver: InputDriver,
+}
+
+impl CommandHandler for ShellHandler {
+    fn on_release_held_input(&self) {
+        self.driver.release_held();
+    }
+
+    fn on_dispatch(&self, proposal: Proposal, _token: CancellationToken) {
+        let driver = self.driver.clone();
+        let app = self.app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let epoch = proposal.epoch;
+            let step_id = proposal.step_id.clone();
+            match driver.execute(epoch, &proposal.action) {
+                Ok(()) => {
+                    let state = app.state::<AppState>();
+                    state.handle.send(Event::ActionVerified {
+                        epoch,
+                        step_id,
+                        summary: proposal.expected_result,
+                    });
+                }
+                Err(err) => {
+                    warn!(%err, "action dispatch aborted");
+                }
+            }
+        });
+    }
+
+    fn on_show_consent(&self, _request: ConsentRequest) {
+        if let Some(win) = self.app.get_webview_window("consent") {
+            let _ = win.center();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+
+    fn on_dismiss_consent(&self) {
+        if let Some(win) = self.app.get_webview_window("consent") {
+            let _ = win.hide();
+        }
+    }
+
+    fn on_flush_audio(&self) {
+        // Wired to `gemdive-audio` in Milestone 2.
+    }
+
+    fn on_snapshot(&self, snapshot: &TaskSnapshot) {
+        let _ = self.app.emit(SNAPSHOT_EVENT, snapshot);
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn try_start_monitor(handle: &TaskHandle) -> Option<TakeoverMonitor> {
+    let latch = handle.latch().clone();
+    let cb_handle = handle.clone();
+    match TakeoverMonitor::start(latch, move |ev| match ev {
+        MonitorEvent::Interrupt { reason, epoch } => {
+            cb_handle.send(Event::Interrupt {
+                reason,
+                latch_epoch: Some(epoch),
+            });
+        }
+        MonitorEvent::ToggleStandby => {
+            cb_handle.send(Event::ToggleStandby);
+        }
+    }) {
+        Ok(mon) => {
+            info!("global CGEventTap takeover monitor started");
+            Some(mon)
+        }
+        Err(err) => {
+            warn!(%err, "takeover monitor not started; will retry after permission refresh");
+            None
+        }
+    }
+}
+
+#[tauri::command]
+fn get_snapshot(state: State<'_, AppState>) -> TaskSnapshot {
+    state.handle.snapshot()
+}
+
+#[tauri::command]
+fn set_mode(state: State<'_, AppState>, mode: Mode) {
+    state.handle.send(Event::SetMode(mode));
+}
+
+#[tauri::command]
+fn toggle_standby(state: State<'_, AppState>) {
+    state.handle.send(Event::ToggleStandby);
+}
+
+#[tauri::command]
+fn stop_run(state: State<'_, AppState>) {
+    state.handle.interrupt_now(InterruptReason::StopButton);
+}
+
+#[tauri::command]
+fn resume_run(state: State<'_, AppState>) {
+    state.handle.send(Event::Resume);
+}
+
+#[tauri::command]
+fn decide_consent(
+    state: State<'_, AppState>,
+    request_id: String,
+    approved: bool,
+    channel: ApprovalChannel,
+) {
+    state.handle.send(Event::ConsentDecision {
+        request_id,
+        approved,
+        channel,
+        now_ms: now_ms(),
+    });
+}
+
+#[tauri::command]
+fn refresh_permissions(state: State<'_, AppState>) {
+    let perms = check_permissions();
+    state.handle.send(Event::UpdatePermissions(perms));
+    if perms.accessibility {
+        let mut guard = state.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = try_start_monitor(&state.handle);
+        }
+    }
+}
+
+#[tauri::command]
+fn request_accessibility(state: State<'_, AppState>) -> bool {
+    let granted = request_accessibility_prompt();
+    refresh_permissions(state);
+    granted
+}
+
+#[tauri::command]
+fn request_screen_recording(state: State<'_, AppState>) -> bool {
+    let granted = gemdive_input::request_screen_recording();
+    refresh_permissions(state);
+    granted
+}
+
+#[tauri::command]
+fn open_onboarding(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("onboarding") {
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    if let Some(tray) = app.get_webview_window("tray") {
+        let _ = tray.hide();
+    }
+}
+
+#[tauri::command]
+fn hide_onboarding(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("onboarding") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn dev_set_overlay_state(state: State<'_, AppState>, target_state: OverlayVisualState) -> Result<(), String> {
+    if !DEV_MODE {
+        return Err("dev command disabled in release builds".into());
+    }
+    state.handle.send(Event::SetOverlayPreview(target_state));
+    Ok(())
+}
+
+#[tauri::command]
+fn dev_trigger_consent_demo(state: State<'_, AppState>, kind: String) -> Result<(), String> {
+    if !DEV_MODE {
+        return Err("dev command disabled in release builds".into());
+    }
+    if !check_permissions().accessibility {
+        return Err("Grant Accessibility permission first to test consent flow".into());
+    }
+    let effect = if kind == "pay" {
+        EffectKind::Pay
+    } else {
+        EffectKind::Send
+    };
+    state.handle.send(Event::SetMode(Mode::Do));
+    state.handle.send(Event::StartTask {
+        brief: TaskBrief {
+            task_id: "dev-consent".into(),
+            revision: 1,
+            goal: "Consent sheet preview".into(),
+            allowed_apps: vec!["Safari".into()],
+            prohibited: vec![],
+            success_check: "User reviewed".into(),
+        },
+    });
+    // Briefly schedule approval + proposal on the single-writer loop.
+    let handle = state.handle.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let rev = handle.snapshot().revision;
+        handle.send(Event::ApproveBrief { revision: rev });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let snap = handle.snapshot();
+        handle.send(Event::SubmitProposal {
+            proposal: Proposal {
+                task_id: "dev-consent".into(),
+                revision: snap.revision,
+                epoch: snap.epoch,
+                step_id: format!("dev-step-{}", now_ms()),
+                observation_id: "dev-obs".into(),
+                label: if effect == EffectKind::Pay {
+                    "Submit payment of $1,420.00?".into()
+                } else {
+                    "Send reply to Northwind Labs?".into()
+                },
+                target: None,
+                action: ActionKind::Wait { ms: 10 },
+                effect,
+                expected_result: if effect == EffectKind::Pay {
+                    "Account: Operating •••• 4821 · Invoice INV-1042 · Northwind Labs LLC".into()
+                } else {
+                    "“Hi team — following up on invoice INV-1042 ($1,420), now past due.”".into()
+                },
+            },
+            now_ms: now_ms(),
+            target_context: if effect == EffectKind::Pay {
+                "Target in Safari · billing.acme.example".into()
+            } else {
+                "Target in Mail.app (1×)".into()
+            },
+        });
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn dev_input_proof_of_life(state: State<'_, AppState>) -> Result<String, String> {
+    if !DEV_MODE {
+        return Err("dev command disabled in release builds".into());
+    }
+    let driver = state.driver.clone();
+    let latch = state.handle.latch().clone();
+    if !check_permissions().accessibility {
+        return Err("Grant Accessibility permission first".into());
+    }
+    // Open a scoped temporary epoch for the triangle nudge, then immediately close.
+    let epoch = latch.trip();
+    if !latch.open_for_epoch(epoch) {
+        return Err("Gate interrupted before start".into());
+    }
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let out = driver.proof_of_life_nudge(epoch);
+        latch.close_at(epoch + 1);
+        out
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    match res {
+        Ok(()) => Ok("Nudge complete (3 tagged CGEvents)".into()),
+        Err(e) => Ok(format!("Stopped: {e}")),
+    }
+}
+
+fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
+    let (mon_x, mon_y, mon_w, mon_h, scale) = app
+        .primary_monitor()?
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            (
+                pos.x as f64,
+                pos.y as f64,
+                size.width as f64,
+                size.height as f64,
+                m.scale_factor(),
+            )
+        })
+        .unwrap_or((0.0, 0.0, 1440.0, 900.0, 2.0));
+
+    // Resident full-screen click-through overlay excluded from screen capture.
+    let overlay = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+        .title("GemDive Overlay")
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .focusable(false)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .content_protected(true)
+        .visible(true)
+        .build()?;
+    let _ = overlay.set_position(PhysicalPosition::new(mon_x as i32, mon_y as i32));
+    let _ = overlay.set_size(PhysicalSize::new(mon_w as u32, mon_h as u32));
+    let _ = overlay.set_ignore_cursor_events(true);
+
+    // Floating dock anchored bottom-center above the macOS Dock.
+    let dock_w = 580.0;
+    let dock_h = 66.0;
+    let log_x = mon_x / scale;
+    let log_y = mon_y / scale;
+    let log_w = mon_w / scale;
+    let log_h = mon_h / scale;
+    let dock = WebviewWindowBuilder::new(app, "dock", WebviewUrl::App("dock.html".into()))
+        .title("GemDive")
+        .inner_size(dock_w, dock_h)
+        .position(log_x + (log_w - dock_w) / 2.0, log_y + log_h - dock_h - 84.0)
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .content_protected(true)
+        .visible(true)
+        .build()?;
+    let _ = dock.set_size(LogicalSize::new(dock_w, dock_h));
+
+    // Menu bar popover (hidden until tray click; hides on blur).
+    let tray_h = if DEV_MODE { 470.0 } else { 320.0 };
+    let tray = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("tray.html".into()))
+        .title("GemDive Menu")
+        .inner_size(280.0, tray_h)
+        .transparent(true)
+        .decorations(false)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()?;
+    let tray_ref = tray.clone();
+    tray.on_window_event(move |ev| {
+        if let WindowEvent::Focused(false) = ev {
+            let _ = tray_ref.hide();
+        }
+    });
+
+    // Isolated consent/review window (excluded from capture & automation).
+    WebviewWindowBuilder::new(app, "consent", WebviewUrl::App("consent.html".into()))
+        .title("GemDive · Review")
+        .inner_size(420.0, 290.0)
+        .center()
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .content_protected(true)
+        .visible(false)
+        .build()?;
+
+    // First-launch onboarding window.
+    WebviewWindowBuilder::new(
+        app,
+        "onboarding",
+        WebviewUrl::App("onboarding.html".into()),
+    )
+    .title("Welcome to GemDive")
+    .inner_size(480.0, 360.0)
+    .center()
+    .resizable(false)
+    .visible(show_onboarding)
+    .build()?;
+
+    Ok(())
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
+    #[cfg(target_os = "macos")]
+    let builder = TrayIconBuilder::with_id("gemdive-tray").icon_templated(icon);
+    #[cfg(not(target_os = "macos"))]
+    let builder = TrayIconBuilder::with_id("gemdive-tray").icon(icon);
+
+    builder
+        .tooltip("GemDive")
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                rect,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(win) = app.get_webview_window("tray") {
+                    if win.is_visible().unwrap_or(false) {
+                        let _ = win.hide();
+                    } else {
+                        let scale = win.scale_factor().unwrap_or(2.0);
+                        let (rx, ry, rw, rh) = match (rect.position, rect.size) {
+                            (tauri::Position::Physical(p), tauri::Size::Physical(s)) => (
+                                p.x as f64 / scale,
+                                p.y as f64 / scale,
+                                s.width as f64 / scale,
+                                s.height as f64 / scale,
+                            ),
+                            (tauri::Position::Logical(p), tauri::Size::Logical(s)) => {
+                                (p.x, p.y, s.width, s.height)
+                            }
+                            (tauri::Position::Physical(p), tauri::Size::Logical(s)) => {
+                                (p.x as f64 / scale, p.y as f64 / scale, s.width, s.height)
+                            }
+                            (tauri::Position::Logical(p), tauri::Size::Physical(s)) => {
+                                (p.x, p.y, s.width as f64 / scale, s.height as f64 / scale)
+                            }
+                        };
+                        let x = (rx + rw / 2.0 - 140.0).max(8.0);
+                        let y = ry + rh + 4.0;
+                        let _ = win.set_position(LogicalPosition::new(x, y));
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "gemdive=info,gemdive_core=info,gemdive_input=info".into()),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let latch = StopLatch::new();
+            let driver = InputDriver::new(latch.clone());
+            let handler = Arc::new(ShellHandler {
+                app: app.handle().clone(),
+                driver: driver.clone(),
+            });
+            let rt = tauri::async_runtime::handle();
+            let handle = TaskController::spawn_on(rt.inner(), DEV_MODE, latch, handler);
+
+            let perms = check_permissions();
+            handle.send(Event::UpdatePermissions(perms));
+            let monitor = try_start_monitor(&handle);
+
+            app.manage(AppState {
+                handle,
+                driver,
+                monitor: Mutex::new(monitor),
+            });
+
+            build_windows(app.handle(), !perms.accessibility)?;
+            setup_tray(app.handle())?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            set_mode,
+            toggle_standby,
+            stop_run,
+            resume_run,
+            decide_consent,
+            refresh_permissions,
+            request_accessibility,
+            request_screen_recording,
+            open_onboarding,
+            hide_onboarding,
+            quit_app,
+            dev_set_overlay_state,
+            dev_trigger_consent_demo,
+            dev_input_proof_of_life,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running GemDive");
+}

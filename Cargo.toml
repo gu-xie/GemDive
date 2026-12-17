@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gemdive-core",
+    "crates/gemdive-input",
+    "crates/gemdive-capture",
+    "crates/gemdive-gemini",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+gemdive-core = { path = "crates/gemdive-core" }
+gemdive-input = { path = "crates/gemdive-input" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
