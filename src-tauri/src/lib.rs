@@ -1,3 +1,5 @@
+mod live_bridge;
+
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,9 +8,11 @@ use gemdive_core::{
     InterruptReason, Mode, OverlayVisualState, Proposal, StopLatch, TaskBrief, TaskController,
     TaskHandle, TaskSnapshot,
 };
+use gemdive_gemini::live::LiveModel;
 use gemdive_input::{
     check_permissions, request_accessibility_prompt, InputDriver, MonitorEvent, TakeoverMonitor,
 };
+use live_bridge::LiveRuntime;
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -24,12 +28,14 @@ const DEV_MODE: bool = cfg!(debug_assertions);
 struct AppState {
     handle: TaskHandle,
     driver: InputDriver,
+    live: LiveRuntime,
     monitor: Mutex<Option<TakeoverMonitor>>,
 }
 
 struct ShellHandler {
     app: AppHandle,
     driver: InputDriver,
+    live: LiveRuntime,
 }
 
 impl CommandHandler for ShellHandler {
@@ -74,7 +80,7 @@ impl CommandHandler for ShellHandler {
     }
 
     fn on_flush_audio(&self) {
-        // Wired to `gemdive-audio` in Milestone 2.
+        self.live.flush_audio();
     }
 
     fn on_snapshot(&self, snapshot: &TaskSnapshot) {
@@ -201,6 +207,32 @@ fn hide_onboarding(app: AppHandle) {
 #[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
+}
+
+#[tauri::command]
+async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> Result<String, String> {
+    let api_key = std::env::var("GEMINI_API_KEY")
+        .map_err(|_| "Set GEMINI_API_KEY in environment (Keychain UI lands in Milestone 4)".to_string())?;
+    let chosen = model.unwrap_or(LiveModel::Duplex1);
+    state
+        .live
+        .connect(chosen, api_key, state.handle.clone(), None)
+        .await
+}
+
+#[tauri::command]
+fn disconnect_live(state: State<'_, AppState>) {
+    state.live.stop();
+}
+
+#[tauri::command]
+async fn send_typed_turn(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let api_key = std::env::var("GEMINI_API_KEY")
+        .map_err(|_| "Set GEMINI_API_KEY in environment".to_string())?;
+    state
+        .live
+        .send_typed_turn(text, api_key, state.handle.clone())
+        .await
 }
 
 #[tauri::command]
@@ -480,9 +512,11 @@ pub fn run() {
 
             let latch = StopLatch::new();
             let driver = InputDriver::new(latch.clone());
+            let live = LiveRuntime::new();
             let handler = Arc::new(ShellHandler {
                 app: app.handle().clone(),
                 driver: driver.clone(),
+                live: live.clone(),
             });
             let rt = tauri::async_runtime::handle();
             let handle = TaskController::spawn_on(rt.inner(), DEV_MODE, latch, handler);
@@ -494,6 +528,7 @@ pub fn run() {
             app.manage(AppState {
                 handle,
                 driver,
+                live,
                 monitor: Mutex::new(monitor),
             });
 
@@ -514,6 +549,9 @@ pub fn run() {
             open_onboarding,
             hide_onboarding,
             quit_app,
+            connect_live,
+            disconnect_live,
+            send_typed_turn,
             dev_set_overlay_state,
             dev_trigger_consent_demo,
             dev_input_proof_of_life,

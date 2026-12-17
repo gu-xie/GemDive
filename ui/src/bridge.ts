@@ -23,6 +23,10 @@ export const bridge = {
   openOnboarding: () => invoke<void>("open_onboarding"),
   hideOnboarding: () => invoke<void>("hide_onboarding"),
   quitApp: () => invoke<void>("quit_app"),
+  connectLive: (model?: "duplex-1" | "live-1") =>
+    invoke<string>("connect_live", { model }),
+  disconnectLive: () => invoke<void>("disconnect_live"),
+  sendTypedTurn: (text: string) => invoke<void>("send_typed_turn", { text }),
   // Dev-only commands (rejected by Rust when dev_mode == false).
   devSetOverlayState: (targetState: OverlayVisualState) =>
     invoke<void>("dev_set_overlay_state", { targetState }),

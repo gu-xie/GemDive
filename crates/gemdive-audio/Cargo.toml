@@ -1,0 +1,12 @@
+[package]
+name = "gemdive-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpal = "0.15"
+gemdive-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
