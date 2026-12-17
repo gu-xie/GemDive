@@ -1,0 +1,535 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GemDive · Cursor prototype and Rust architecture</title>
+<style>
+html{color-scheme:light dark}*{box-sizing:border-box}
+body{margin:0;color:var(--foreground,light-dark(#172532,#e4ebf5));font:15px/1.52 var(--font-sans,system-ui,sans-serif);color-scheme:light dark}
+main{--ink:currentColor;--quiet:var(--muted-foreground,light-dark(#516174,#adb8cb));--line:var(--border,light-dark(#d4dce6,#374353));--blue:var(--chart-1,light-dark(#2359be,#88b1ff));--green:var(--chart-2,light-dark(#007966,#58d6bd));--gold:var(--chart-3,light-dark(#a85b00,#efb475));--red:var(--destructive,light-dark(#bc363b,#ff9393));--rad:var(--radius,14px);--soft:color-mix(in srgb,currentColor 4%,transparent);max-width:940px;margin:0 auto;padding-block:12px 20px}
+@media (display-mode:browser){body{background-color:transparent}}
+@media(min-width:961px){main{padding-top:30px}}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,4.4vw,38px);letter-spacing:-.045em;line-height:1.18;font-weight:650;margin:8px 0}h2{font-size:21px;letter-spacing:-.03em;line-height:1.25;margin:0 0 9px}h3{font-size:16px;letter-spacing:-.015em}p+p{margin-top:9px}
+button,input,select{color:inherit;font:inherit}button,select{cursor:pointer;background:transparent;border:1px solid var(--line);border-radius:9px;padding:8px 13px;font-weight:550}button:hover,summary:hover{background:var(--soft)}button:focus-visible,summary:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+a{color:inherit;text-underline-offset:3px}a:hover{color:var(--blue)}
+.mono,code,.kicker,.tag{font:12px/1.45 var(--font-mono,ui-monospace,monospace);overflow-wrap:anywhere}code{background:var(--soft);border-radius:4px;padding:2px 4px;font-size:.9em}.kicker{letter-spacing:.09em;text-transform:uppercase;font-weight:600}.quiet,.intro,small{color:var(--quiet)}.intro{max-width:78ch}small,.small{font-size:13px}.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+nav{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:12px 0 20px}
+nav button{border:0;border-bottom:3px solid transparent;border-radius:0;padding:11px 13px;font-size:14px;color:var(--quiet)}
+nav button[aria-pressed=true]{border-color:var(--blue);color:inherit;font-weight:680}
+section[hidden]{display:none}.box{border:1px solid var(--line);padding:16px;border-radius:var(--rad)}.stack>*+*{margin-top:14px}.flow{margin:16px 0 12px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.node{--t:var(--blue);position:relative;display:flex;align-items:center;justify-content:center;flex-direction:column;min-height:84px;padding:12px 4px;border-color:color-mix(in srgb,var(--t) 40%,var(--line));background:color-mix(in srgb,var(--t) 6%,transparent);line-height:1.28;gap:4px}
+.node[aria-pressed=true]{box-shadow:inset 0 0 0 1.5px var(--t);background:color-mix(in srgb,var(--t) 12%,transparent)}
+.node[aria-pressed=true]:after{content:"✓";font-size:12px;color:var(--t);position:absolute;right:8px;top:5px}.node small{font-weight:420;font-size:12px}
+.node svg{height:22px;width:26px;fill:none;stroke:var(--t);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.node.local{--t:var(--green)}.node.alt{--t:var(--gold)}.node.stop{--t:var(--red)}
+.bus{width:100%;height:34px;display:block;color:var(--quiet)}.bus path{fill:none;stroke:currentColor;stroke-width:1.3;vector-effect:non-scaling-stroke}.reverse{transform:rotate(180deg)}
+.brain{display:grid;grid-template-columns:2fr 1fr;gap:10px}.brain button{min-height:69px}.brain b{font-size:17px}
+.inspector{border-left:3px solid var(--green);padding:4px 14px;margin-top:17px}.inspector p{margin:5px 0 7px;font-size:14px}.inspector a{font-size:13px}.next{margin-top:18px;display:flex;justify-content:flex-end}.primary{background:var(--foreground,light-dark(#172532,#e4ebf5));color:var(--background,light-dark(white,#172532));border-color:transparent}.primary:hover{opacity:.86;background:var(--foreground,light-dark(#172532,#e4ebf5))}
+details{border-bottom:1px solid var(--line);padding:4px 0}summary{cursor:pointer;font-weight:600;padding:12px 0}details p,details li{font-size:14px;margin-bottom:10px}ol,ul{padding-left:21px;margin:6px 0}
+#sim{margin-top:14px}.track{display:flex;gap:5px;margin-bottom:20px}.track i{height:4px;border-radius:4px;flex:1;background:var(--soft)}.track .lit{background:var(--green)}
+.bubble{border-radius:13px;padding:12px 15px;width:fit-content;max-width:90%;background:var(--soft);margin-top:14px}.me{margin-left:auto;background:color-mix(in srgb,var(--blue) 10%,transparent)}
+.bubble .kicker{font-size:10px;color:var(--quiet);margin-bottom:4px}.actions{gap:8px;display:flex;flex-wrap:wrap;margin-top:18px}.halt{color:var(--red);margin-left:auto}.ledger{margin-top:17px;border-top:1px solid var(--line);padding-top:13px}.ledger p{margin-top:6px}.tag{padding:4px 9px;background:var(--soft);border-radius:5px}
+.cost{font-size:31px;letter-spacing:-.04em;font-weight:650;font-variant-numeric:tabular-nums}.inputs label{display:flex;gap:6px;justify-content:space-between;align-items:center;font-size:14px}.inputs label+label{margin-top:10px}input[type=number],select{background:transparent;border:1px solid var(--line);border-radius:6px;padding:5px 7px;max-width:96px;width:36%;font-variant-numeric:tabular-nums}select{max-width:100%;width:auto}input[type=range]{width:100%;margin:12px 0;accent-color:var(--blue)}
+.meter{display:flex;height:13px;overflow:hidden;border-radius:5px;background:var(--soft);margin:13px 0}.meter span{background:var(--c)}.key:before{content:"";display:inline-block;width:9px;height:9px;background:var(--c);border-radius:50%;margin-right:7px}.money{font-variant-numeric:tabular-nums;font-size:14px}.money .row{margin:7px 0}.total{border-top:1px solid var(--line);padding-top:11px}.note{padding:14px 16px;background:var(--soft);border-radius:var(--rad);font-size:14px}
+.archrow{display:grid;grid-template-columns:150px 1fr;gap:12px;padding:12px 0;border-top:1px solid var(--line);font-size:14px}.archrow b{font-size:14px}footer{margin-top:22px;border-top:1px solid var(--line);padding:12px 0;color:var(--quiet);font-size:12px}
+@media(max-width:610px){.pair{grid-template-columns:1fr}.grid,.brain{gap:6px}.node{font-size:13px;overflow-wrap:anywhere}.node small{font-size:11px}.brain b{font-size:14px}nav{gap:0;justify-content:space-between}nav button{padding:10px 3px;font-size:12px}.archrow{grid-template-columns:1fr;gap:3px}.kicker{font-size:10px}.box{padding:13px}.actions button{font-size:13px}.halt{margin-left:0}.bubble{max-width:97%}.node[aria-pressed=true]:after{right:4px;top:1px}}
+@media(max-width:650px){nav{display:grid;grid-template-columns:repeat(3,1fr)}nav button{padding:8px 3px;line-height:1.25;font-size:12px}nav{gap:0}}
+#feed .pair{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.shot{padding:12px;border:1px solid var(--line);border-radius:var(--rad)}
+.shot .kicker{color:var(--quiet)}
+.window{border:1px solid var(--line);border-radius:8px;overflow:hidden;margin:10px 0;font-size:13px}
+.address{padding:6px 10px;background:var(--soft);color:var(--quiet);font-size:12px}
+.listing{position:relative;height:130px;padding:8px;display:grid;gap:6px;grid-template-rows:repeat(3,34px)}
+.listing div{display:flex;align-items:center;border-radius:5px;padding:0 9px;background:var(--soft)}
+.listing .wanted{background:color-mix(in srgb,var(--green) 14%,transparent);font-weight:600}
+.listing .new{background:color-mix(in srgb,var(--gold) 12%,transparent)}
+.pointer{position:absolute;top:57px;right:12%;width:16px;fill:currentColor;stroke:var(--background,Canvas);stroke-width:1.3}
+#scrub{display:block;margin:14px 0 6px}#decision{border-left:3px solid var(--green);padding-left:12px}
+@media(max-width:490px){.shot{padding:7px}.listing{padding:8px 4px}.listing div{padding:0 4px;font-size:11px}.pointer{right:5%;width:13px}.shot .mono{font-size:10px}}
+@media print{section[hidden]{display:block}section{break-before:page}#system{break-before:auto}nav,.next,.actions{display:none}details>*{display:block}details{break-inside:avoid}}
+/* Cursor prototype */
+nav button{padding-inline:clamp(4px,1.4vw,14px)}
+#cursor{--violet:var(--chart-4,light-dark(#5640cc,#af9efe));--accentInk:color-mix(in srgb,var(--violet) 78%,currentColor)}
+#cursor [hidden]{display:none!important}
+#cursor h1{margin:0 0 7px;font-size:clamp(24px,4.25vw,36px)}
+#desktop{--ice:var(--background,light-dark(#fff,#161d2a));--text:var(--foreground,light-dark(#172032,#eef4ff));--glass:color-mix(in srgb,var(--ice) 96%,var(--blue));--accent:#5144ea;--paper:color-mix(in srgb,var(--ice) 97%,var(--blue));--edge:color-mix(in srgb,var(--text) 13%,transparent);margin-top:16px;position:relative;overflow:hidden;border-radius:18px;padding:28px 5% 16px;isolation:isolate;color:var(--text);background:radial-gradient(ellipse at 90% -5%,#fbdfc6 0,transparent 50%),radial-gradient(ellipse at 15% 0,#b1e8f4 0,transparent 64%),linear-gradient(135deg,#7399ff 5%,#a6a8f8 65%,#8182df);font-size:13px}
+#desktop:before,#desktop:after{content:"";position:absolute;pointer-events:none;z-index:-1;transform:rotate(-19deg);border-radius:50%;width:155%;height:110%;left:-20%;top:49%;box-shadow:0 -20px 70px #4441af22,inset 0 5px 15px #d1d2fa60;background:linear-gradient(155deg,#697ade44,#4846b8c2 60%,#1d215f)}
+#desktop:after{left:12%;top:65%;transform:rotate(-27deg);background:linear-gradient(30deg,#30338a,#555fd544)}
+#sandbox{position:relative;min-height:364px;border-radius:13px;background:var(--paper);box-shadow:0 16px 50px #14234d38,0 2px 6px #19234c29;overflow:hidden;outline:1px solid #ffffff50}
+.barline{display:flex;align-items:center;justify-content:center;position:relative;border-bottom:1px solid var(--edge);height:37px;background:color-mix(in srgb,var(--text) 5%,var(--paper));font-size:11px}
+.lights{position:absolute;left:16px;display:flex;gap:6px}.lights i{display:block;width:9px;height:9px;border-radius:50%;background:#fa7366}.lights i:nth-child(2){background:#f6bb48}.lights i:nth-child(3){background:#52c384}
+.url{border-radius:5px;background:var(--paper);padding:3px 12%;font-size:11px;color:var(--quiet)}
+.bill{padding:18px 5% 14px}
+.brand{font-weight:650;display:flex;align-items:center;gap:7px;letter-spacing:-.03em;font-size:16px}
+.brand svg{width:21px;height:21px;color:var(--blue)}
+.brand span{font-weight:450;color:var(--quiet);font-size:13px;letter-spacing:0}
+#filters{display:flex;gap:6px;align-items:center;margin:17px 0 40px;position:relative}
+#filters button{font-weight:500;font-size:12px;padding:6px 13px;line-height:1.3;border-radius:8px;white-space:nowrap;position:relative;border-color:var(--edge)}
+#filters button[aria-pressed=true]{background:var(--text);color:var(--ice);border-color:transparent}
+#desktop [data-focus]{outline:2px solid var(--accent);outline-offset:3px;box-shadow:0 0 0 7px color-mix(in srgb,var(--accent) 12%,transparent)}
+#desktop [data-focus="press"]{background:var(--accent);color:white}
+#filters.marked button:before{content:attr(data-id);position:absolute;top:-11px;left:-3px;background:var(--accent);color:white;border-radius:50%;width:16px;line-height:16px;font-size:10px}
+.invRow{display:grid;grid-template-columns:1fr 1.45fr 1fr .78fr;align-items:center;gap:5px;height:40px;border-top:1px solid var(--edge);font-variant-numeric:tabular-nums}
+.invRow>*:last-child{text-align:right}.invRow strong{font-weight:600}.invRow em{width:max-content;border-radius:10px;font-size:11px;font-style:normal;font-weight:550;padding:2px 8px;color:var(--green);background:color-mix(in srgb,currentColor 10%,transparent)}
+.invRow em.late{color:var(--red)}.invRow em.soon{color:var(--gold)}
+.invRow.title{height:30px;color:var(--quiet);border:0;font-size:11px}
+#memo{position:absolute;inset:14% 5% 6% 22%;background:var(--ice);box-shadow:0 14px 52px #14183947,0 0 0 1px var(--edge);border-radius:11px;overflow:hidden;z-index:2}
+#memo .barline{font-weight:550}.draft{padding:21px;font:14px/1.57 var(--font-mono,monospace);white-space:pre-wrap}
+#caret{display:inline-block;width:2px;height:1.2em;vertical-align:middle;background:var(--blue)}
+#agent{position:absolute;z-index:5;pointer-events:none;width:0;height:0;top:0;left:0;color:var(--accent)}
+#agent[data-move]{transition:transform .38s cubic-bezier(.2,.72,.23,1)}
+#agent svg{display:block;position:absolute;width:32px;height:37px;top:-4px;left:-4px;overflow:visible;filter:drop-shadow(0 3px 4px #24255b55)}
+#agent:before{content:"";position:absolute;width:38px;height:38px;border-radius:50%;top:-19px;left:-19px;background:color-mix(in srgb,currentColor 14%,transparent)}
+#agent[data-look=click]:before{animation:ripple .52s ease-out}
+@keyframes ripple{from{transform:scale(.2);opacity:1}to{transform:scale(1.9);opacity:.07}}
+#agent[data-look=paused]{color:#ac5315}
+#agent[data-look=done]{color:#087868}
+#agent[data-look=type]{transition:none}
+#agent[data-look=type] svg,#agent[data-look=type]:before{display:none}
+#flag{display:flex;align-items:center;gap:6px;position:absolute;top:22px;left:19px;background:currentColor;white-space:nowrap;border-radius:4px 14px 14px 14px;padding:5px 10px 5px 8px;box-shadow:0 4px 10px #23265830;font-size:12px;font-weight:620;letter-spacing:-.01em;line-height:1.35}
+#flag span{color:white}#flag i{color:white;font-style:normal;font-size:13px}
+#agent.left #flag{left:auto;right:8px;border-radius:14px 4px 14px 14px}
+#agent.up #flag{top:auto;bottom:8px}
+#agent[data-look=type] #flag{top:2px;left:9px}#agent.left[data-look=type] #flag{left:auto}
+#agent[data-look=type].up #flag{top:auto;bottom:15px}
+#dock{margin:20px auto 0;display:flex;gap:10px;align-items:center;position:relative;z-index:6;max-width:530px;border:1px solid #ffffff33;background:linear-gradient(115deg,#15172ff7,#222238fa);color:#fafaff;padding:10px 12px;border-radius:18px;box-shadow:0 5px 18px #18205d5e}
+#dock button{border-radius:10px;border-color:#ffffff35;padding:8px 12px;font-size:13px;white-space:nowrap;line-height:1.4}
+#dock button:hover{filter:brightness(1.12);background-color:#37374a}
+#dock #play{background:#f2f2ff;color:#1a1c3c;font-weight:640}
+#dock #endRun{color:#ffb1ad}#dock button:focus-visible{outline-color:#aabaff}
+#dockText{flex:1;min-width:0;line-height:1.35}#dockText b,#dockText span{display:block}#dockText span{color:#cacade;font-size:11px;margin-top:2px}
+#voice{width:28px;height:29px;display:flex;align-items:center;justify-content:center;gap:3px}
+#voice i{width:3px;border-radius:4px;background:#bdb6ff;height:10px}#voice i:nth-child(2){height:19px;background:#8dbeff}#voice i:nth-child(3){height:25px}#voice i:nth-child(4){height:15px;background:#f7accd}
+#desktop[data-running] #voice i{animation:pulse .6s infinite ease-in-out alternate}#desktop[data-running] #voice i:nth-child(even){animation-delay:-.48s}
+@keyframes pulse{to{transform:scaleY(.35)}}
+.trials{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:14px 0}
+.trials button{font-size:13px;padding:7px 11px}
+.trials button:disabled{opacity:.45;cursor:default}
+#walk{display:flex;align-items:center;gap:5px;padding:2px 0 11px}
+#walk span{flex:1;font-size:11px;text-align:center;border-top:3px solid var(--line);padding-top:6px;color:var(--quiet)}
+#walk [data-past]{border-color:var(--green)}
+#walk [aria-current]{border-color:var(--blue);color:inherit;font-weight:650}
+#insight{font-size:14px;margin-bottom:14px}#insight h3{margin-bottom:4px}
+#cursor .prompt{font-size:15px;line-height:1.45}
+@media(max-width:570px){
+#desktop{padding:18px 10px 10px}.brand{font-size:14px}.brand span,.hideNarrow{display:none}.bill{padding:17px 12px}.url{padding:3px 8%;margin-left:25px}.lights{left:10px;gap:4px}.lights i{width:7px;height:7px}
+#filters{gap:6px}#filters button{padding:6px 9px;font-size:11px}
+#desktop .invRow{grid-template-columns:.75fr 1.1fr .95fr .65fr;font-size:11px;gap:3px}#desktop .invRow em{font-size:10px;padding:2px 4px}
+#dock{gap:6px;padding:9px 8px;margin-top:14px}#dock button{font-size:12px;padding:8px}#dockText b{font-size:12px}#dockText span{font-size:10px}#voice{width:17px;gap:2px}
+#flag{font-size:11px}#memo{inset:13% 4% 6% 6%}.draft{padding:16px;font-size:12px}
+.trials{gap:5px}.trials button{padding:7px 8px;font-size:12px}#walk span{font-size:10px}
+}
+@media(max-width:370px){#voice{display:none}#dock button{padding:7px 5px}#walk span{font-size:9px}#desktop .invRow{grid-template-columns:1fr 1fr 1fr}#desktop .invRow>*:nth-child(2){display:none}}
+@media(prefers-reduced-motion:reduce){#desktop *,#desktop *:before{animation:none!important;transition:none!important}}
+</style></head>
+<body><main>
+<div class="row"><span class="kicker quiet">GemDive &nbsp;/&nbsp; Rust + Gemini</span><span class="mono quiet">Design · 17 Dec 2026</span></div>
+<nav aria-label="Design chapters"><button data-page="cursor" aria-pressed="true">Cursor UX</button><button data-page="system" aria-pressed="false">System map</button><button data-page="feed">Screen feed</button><button data-page="task">Try a task</button><button data-page="budget">Ultra budget</button><button data-page="build">Build plan</button></nav>
+<section id="cursor">
+<h1>GemDive · A cursor you can interrupt.</h1>
+<p class="intro">GemDive is a voice-controlled desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it at any time.</p>
+<p class="prompt">“Find the <span id="scopeText">overdue</span> invoices and draft a note with the total.”</p>
+<div id="desktop" role="group" aria-label="Simulated desktop. Select an invoice filter to redirect the assistant.">
+<div id="sandbox">
+<div class="barline"><div class="lights"><i></i><i></i><i></i></div><span class="url">acme.test / billing</span></div>
+<div class="bill">
+<div class="row"><div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 18 10 2h5L6 18zm8 0 7.5-13L23 18h-5l-2-4-2 4z" fill="currentColor"/></svg>Acme <span>/</span> Invoices</div><span class="quiet small">Dec 2026</span></div>
+<div id="filters" aria-label="Change the invoice filter"><button data-filter="all" data-id="1">All<span class="hideNarrow"> invoices</span></button><button data-filter="late" data-id="2">Overdue</button><button data-filter="soon" data-id="3">Due soon</button></div>
+<div class="invRow title"><span>Invoice</span><span>Client</span><span>Status</span><span>Amount</span></div>
+<div id="items"></div>
+</div>
+<div id="memo" hidden><div class="barline"><div class="lights"><i></i><i></i><i></i></div>TextEdit · Unsaved</div><div class="draft"><span id="typed"></span><i id="caret"></i></div></div>
+</div>
+<div id="agent" aria-hidden="true"><svg viewBox="0 0 32 37"><path d="M3 3Q3 1 5 2L29 21Q31 23 28 23L17 24L11 34Q10 36 9 33Z" fill="currentColor" stroke="white" stroke-width="2.3" stroke-linejoin="round"/><path d="M11.4 10.5q.9 5.1 5.3 5.6-4.4 1-5.3 5.6-.9-4.6-5.2-5.6 4.4-.5 5.2-5.6" fill="white"/></svg><div id="flag"><i>✦</i><span></span></div></div>
+<div id="dock">
+<div id="voice" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+<div id="dockText" role="status"><b id="mode"></b><span id="context"></span></div>
+<button id="play">Run demo</button><button id="endRun" aria-keyshortcuts="Escape" title="Stop this run (Escape)">■ Stop</button>
+</div>
+</div>
+<div class="trials"><button id="askScreen">Ask about screen</button><button id="interrupt">Say “Wait”</button><button id="redirect">Use due soon</button><button id="shift">Shift the page</button><button id="restart" aria-label="Reset demo">↺ Reset</button></div>
+<div id="walk"><span>Preview</span><span>Match</span><span>Click</span><span>Read</span><span>Type</span><span>Verify</span></div>
+<div id="insight" class="note"><h3 id="stepTitle"></h3><p id="stepDetail"></p></div>
+<details><summary>How to take over</summary>
+<p>The star previews a possible target without moving your mouse. Press Run demo. Move your mouse across the invoice window, press Pause or simulate saying “Wait” to take control. Choose a different filter to redirect. Resume requires an explicit action. Press Escape or Stop to end the run. Shift the page tests a stale target before the click.</p>
+<p>This is a simulation. The buttons stand in for voice commands. The demo uses fixture data and slower motion to make each transition visible. It never captures audio, controls the system pointer or connects to Google.</p></details>
+<details><summary>Cursor behavior in the desktop app</summary>
+<p><b>Preview.</b> Your system pointer stays yours. A click-through overlay draws a distinct assistant arrow with a small star, an outline around the candidate and a short verb. Previewing a target causes no hover, focus or input. Model annotations live only in the marked image.</p>
+<p><b>Act.</b> For an approved step, Rust moves the OS pointer to the target and aligns the overlay tip with the actual position. Recheck after hover. If the target shifts, withdraw the preview and rebuild candidates. A pulse marks dispatch. Only a checked result earns a completion mark. No timed gesture can grant consent.</p>
+<p><b>Type.</b> Display the shortcut or attach a small typing indicator to the focused field. Move the badge away from the text, the click target and the screen edge. Never mirror private keystrokes. Pause for obscured fields, sign-in or ambiguous focus.</p>
+<p><b>Yield.</b> A physical movement, keypress, speech onset or Pause closes the local input gate. Hide the assistant pointer during takeover. Leave the real pointer where the user moved it. Release agent-held keys and buttons. Show any partial effect and check the screen again on resume. Escape ends the run.</p>
+<p><b>Access and privacy.</b> The fixed command strip remains reachable even if the target goes off-screen. Pair icons with plain language, announce state changes and honor reduced motion. Show microphone, screenshot and continuous video permissions separately. Sensitive confirmations belong in a separate trusted native panel, never in the cursor label.</p></details>
+<div class="next"><button class="primary" data-go="system">Explore the architecture →</button></div>
+</section>
+<section id="system" hidden>
+<h1>Who decides where to click?</h1>
+<p class="intro">Duplex sees the shared screen and hears you while it speaks. It can answer directly or request an action. Decision 2 and Hydrogen are optional on each step. Rust alone can move the mouse and type.</p>
+<div class="flow">
+<div class="row" style="margin-bottom:9px"><span class="kicker quiet">Model services</span><small>Select a component to inspect it</small></div>
+<div class="grid">
+<button class="node" data-n="live"><svg viewBox="0 0 26 24"><path d="M2 10v4m4-8v12m5-16v20m5-15v10m4-13v16m4-10v4"/></svg><b>Live Duplex 1</b><small>Voice + screen + tools</small></button>
+<button class="node alt" data-n="judge"><svg viewBox="0 0 26 24"><path d="M3 6h9M3 12h7M3 18h9m1-7 4 4 6-8"/></svg><b>Gemini Decision 2</b><small>Rank · route · verify</small></button>
+<button class="node" data-n="worker"><svg viewBox="0 0 26 24"><path d="M2 8V3h6m10 0h6v5M2 16v5h6m10 0h6v-5M9 7l2 12 3-5 6-2z"/></svg><b>Gemini 4 Hydrogen</b><small>Computer Use API</small></button>
+
+</div>
+<svg class="bus" viewBox="0 0 600 34" preserveAspectRatio="none" aria-hidden="true"><path d="M100 0v17h200V0M200 17v17M500 0v17H300" stroke-dasharray="0"/><path d="m195 29 5 5 5-5M95 5l5-5 5 5M295 5l5-5 5 5M495 5l5-5 5 5"/></svg>
+<div class="brain">
+<button data-n="core" class="node local" aria-pressed="true"><b>Rust task controller</b><small>Brief → permission → one action → verify</small></button>
+<button class="node stop" data-n="stop"><b>← Local stop</b><small>Speech · key · takeover</small></button>
+</div>
+<svg class="bus" viewBox="0 0 600 34" preserveAspectRatio="none" aria-hidden="true"><path d="M200 0v17H100v17m100-17h300v17M300 17v17M195 5l5-5 5 5M95 29l5 5 5-5M295 29l5 5 5-5M495 29l5 5 5-5"/></svg>
+<div class="grid">
+<button class="node local" data-n="mouse"><svg viewBox="0 0 26 24"><path d="M5 2l16 11-7 1 4 7-4 1-4-7-5 5z"/></svg><b>Mouse</b><small>Move · click · drag · scroll</small></button>
+<button class="node local" data-n="keys"><svg viewBox="0 0 26 24"><rect x="1" y="5" width="24" height="15" rx="2"/><path d="M5 9h1m3 0h1m3 0h1m3 0h1m3 0h.1M5 13h1m3 0h1m3 0h1m3 0h1m3 0h.1M8 17h10"/></svg><b>Keyboard</b><small>Text · shortcuts · keys</small></button>
+<button class="node local" data-n="vision"><svg viewBox="0 0 26 24"><path d="M1 12q12-17 24 0-12 17-24 0"/><circle cx="13" cy="12" r="4"/></svg><b>Screen</b><small>Frames · visual checks</small></button>
+</div>
+</div>
+<div id="inspect" class="inspector" aria-live="polite"></div>
+<div class="archrow" style="margin:20px 0 0"><button class="node" data-n="agy"><svg viewBox="0 0 26 24"><rect x="2" y="3" width="22" height="18" rx="3"/><path d="m6 8 4 4-4 4m7 0h6"/></svg><b>Antigravity</b></button><div><b>Optional coding jobs</b><br>Runs in a separate workspace through ACP. It receives no pointer or keyboard privileges.</div></div>
+<details open><summary>Which route does a request take?</summary>
+<p><b>“What does this warning mean?”</b> Duplex sees the shared window while hearing you. It can answer directly and keep listening. When you say “show me where,” it may propose a highlight through a tool without clicking.</p>
+<p><b>“Scroll down.”</b> Rust recognizes the command and checks focus. No visual model request. A local stop bypasses all models.</p>
+<p><b>“Show the late ones.”</b> Rust reads the visible controls and assigns each a number. Decision 2 scores All, Overdue, Due soon, None and Ambiguous against the request and the marked crop. It can also check for a blocking dialog in the same call. Rust resolves a sufficiently clear match to a local rectangle, checks the current frame and only then issues a permitted click.</p>
+<p><b>“Find where I can dispute this charge.”</b> The next step is open-ended. Send it directly to Hydrogen with the approved screen region. If the user’s intent is unclear, pause and ask through Live.</p>
+<p><b>“Did it work?”</b> Check the visible result locally first. Use Decision 2 for a closed question about the new frame when a visual check is inconclusive. A timeout, conflicting evidence or changed target keeps input paused. Never infer user consent or retry a submission from a score.</p></details>
+<div class="next"><button class="primary" data-go="feed">Compare Live and local frames →</button></div>
+</section>
+<section id="feed" class="stack" hidden>
+<div><h2>Would the click still land?</h2><p class="intro">You asked for “Overdue.” A new filter appears 400 ms after the last Live frame, pushing the target down. Move the time slider to compare what each system sees.</p></div>
+<div class="pair">
+<div class="shot"><div class="kicker">Gemini Live</div><div class="window"><div class="address">Acme / Invoices</div><div class="listing" id="liveView"></div></div><span class="mono" id="liveTime"></span></div>
+<div class="shot"><div class="kicker">Rust pre-click check</div><div class="window"><div class="address">Acme / Invoices</div><div class="listing" id="localView"></div></div><span class="mono" id="localTime"></span></div>
+</div>
+<div><div class="row"><label for="scrub">Time of proposed click</label><output id="clock" class="mono" for="scrub"></output></div>
+<input type="range" min="0" max="1200" step="50" value="650" id="scrub">
+<div class="row quiet small"><span>0 ms · first frame</span><span>1,000 ms · next frame</span></div></div>
+<div id="decision" aria-live="polite"></div>
+<small style="display:block">Simulation at 1 FPS with no network delay. The arrow marks the original click location. The local check requests a new capture at the proposed click time.</small>
+<div class="archrow"><b>Working on a task</b><div>When continuous sharing is off, use voice and on-demand screenshots for Decision 2 or Computer Use. Rust captures locally while active, checks the visible result and sends a new image only when the next decision needs it. No periodic Live uploads.</div></div>
+<div class="archrow"><b>“Watch this”</b><div>With permission, stream microphone audio and the selected screen area into one <a href="https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-live-duplex-1/">Duplex session</a>. Duplex keeps watching while speaking and can request an action without calling a second model. Stop sending frames when sharing ends. Keep the stop shortcut and speech detector local.</div></div>
+<details><summary>Frame rate, privacy and cost</summary>
+<p>For the <a href="https://aistudio.google.com/docs/live-api/live-interactions">WebSocket feed</a>, send at most one JPEG per second per stream. Skip unchanged views. Start with a 1,280 px long edge and quality 0.8. Fine text may need a separate higher-detail crop. Rapid gestures and brief menus may never appear in the feed.</p>
+<p>Exclude private windows and mask sensitive areas before upload. Show separate indicators for Live sharing and task screenshots. A small cursor marker can clarify “this one” if the cursor is absent from capture. Exclude that marker from pixel matching.</p>
+<p>At <a href="https://aistudio.google.com/docs/pricing">standard pricing</a>, a continuous 1 FPS feed adds about $0.90 per hour to either model. At 30 minutes a day for 20 days that adds about $9. Action screenshots are separately metered.</p></details>
+<div class="next"><button class="primary" data-go="task">Walk through a correction →</button></div>
+</section>
+<section id="task" hidden>
+<h2>From a browser tab to a native app</h2>
+<p class="intro">A simulated run with sample invoices. Step through the conversation, change the destination mid-task or stop at any point.</p>
+<div id="sim" class="box" aria-live="polite"></div>
+<details><summary>What happens if a click was already sent?</summary>
+<p>Rust can invalidate the next action immediately. An OS event or remote write already dispatched may finish. Show “Stopped · checking last action” until a read-only check resolves it. If access was revoked, leave the outcome unknown. Never repeat a click to find out.</p>
+<p>Stop ends the current run. For “Stop, use TextEdit instead,” retain the rest of that utterance as a new draft and confirm the changed scope. “Wait” keeps the conversation open for edits. Physical keyboard or mouse takeover pauses input, too. A change in scope requires a new go-ahead. Silence cannot resume work.</p></details>
+<div class="next"><button data-go="budget">Estimate the API bill →</button></div>
+</section>
+<section id="budget" hidden class="stack">
+<div><h2>Which part does Ultra cover?</h2><p class="intro">Estimate monthly API charges in USD. Change the voice mix and token assumptions to see how much of a developer credit the app could use.</p></div>
+<div class="row"><label for="tier">Available developer credit</label><select id="tier"><option value="40">Ultra 5× · $40</option><option value="100">Ultra 20× · $100</option><option value="0">None applied · $0</option></select></div>
+<div class="pair">
+<div class="box inputs">
+<div class="kicker quiet" style="margin-bottom:12px">Example workload</div>
+<label>Days per month<input id="days" type="number" value="20" min="0" max="31"></label>
+<label>Connected minutes / day<input id="mins" type="number" value="30" min="0" max="1440"></label>
+<label>Duplex minutes / day <output id="mixlabel">5</output></label>
+<input aria-label="Duplex minutes per day" type="range" id="mix" min="0" max="30" value="5">
+<label>Live video (% of time)<input id="video" type="number" value="0" min="0" max="100"></label>
+<label>Gemini speech (% of time)<input id="talk" type="number" value="50" min="0" max="100"></label>
+<label>Decision 2 input tokens / day<input id="dtok" type="number" value="40000" min="0" max="100000000"></label>
+<label>Hydrogen input tokens / day<input id="tin" type="number" value="50000" min="0" max="100000000"></label>
+<label>Hydrogen output / day<input id="tout" type="number" value="5000" min="0" max="100000000"></label>
+<label>Other API costs / month ($)<input id="extras" type="number" value="3" step=".01" min="0" max="100000"></label>
+</div>
+<div class="box money" aria-live="polite">
+<div class="kicker quiet">Estimated API usage / month</div>
+<div class="cost" id="gross"></div><div class="meter" id="meter"></div><div id="lines"></div>
+<div class="row total"><span>Eligible credit used</span><b id="used"></b></div>
+<div class="row"><strong>Above credit</strong><strong id="due"></strong></div>
+<p class="small quiet" id="headroom"></p>
+<p class="small quiet">Assumes the full selected credit is available for this project. Excludes the Ultra subscription, any Antigravity overages and taxes.</p>
+</div></div>
+<div class="note" id="compare"></div>
+<details><summary>Rates, limits and what to measure</summary>
+<p>Paid standard rates from <a href="https://aistudio.google.com/docs/pricing">Google’s pricing table</a>, checked Dec 17, 2026. Live 1 uses approximately $0.005 per minute of audio input and $0.018 per minute of audio output. The estimate assumes continuous input. Duplex costs $0.09 per connected minute including silence. Both add about $0.015 per minute with 1 FPS video. Live video is separate from screenshots billed to the Decisions or Interactions API. The slider allocates separate sessions. Switching models requires a new session.</p>
+<p><a href="https://aistudio.google.com/docs/pricing#gemini-decision-2">Decision 2</a> costs $0.10 per million input tokens with zero output tokens. The budget example is independent of the cursor simulation. It uses 20 requests per day at 2,000 tokens each. Shared images are billed once per request plus tokens for each question. Include both calls when escalating. Enter actual remaining Hydrogen volume below the Decision 2 field. No automatic savings are assumed.</p>
+<p>Hydrogen costs $1.50 per million input and $7.50 per million output tokens, including thinking. Count repeated screen context in input. “Other” is an illustrative allowance for Live text, Duplex reasoning and tools, search and other services. Replace it with measured charges. No cache discounts assumed. Quotas and available credits can independently constrain usage.</p>
+<p>Record cumulative Duplex seconds and token counters by interaction ID, charging only positive deltas. Track Live 1, Decision 2 and Hydrogen usage by request ID. Reconcile with Cloud Billing. Reserve for in-flight calls and stop new requests before the local budget is exhausted. Billing reports lag, so estimates cannot guarantee a hard cap.</p></details>
+<details open><summary>How to apply Ultra benefits</summary>
+<ol><li>Claim the <a href="https://developers.google.com/profile/help/benefits?hl=en">Google Developer Program benefit</a> with the Ultra subscriber account. Select the billing account linked to a dedicated Gemini API project. Enable monthly auto-apply if desired. The credit is shared with other eligible spending there.</li>
+<li>Check <a href="https://aistudio.google.com/docs/billing#cloud-credits-prepay">Prepay requirements</a>. On Prepay, you need a positive prepaid balance. Eligible promotional credits apply before prepaid funds. Keep automatic reload off for the trial. Confirm a small test against the billing report before relying on coverage.</li>
+<li>Sign in to the official <a href="https://antigravity.google/docs/cli/acp/">Antigravity runtime</a> separately. Use the plan provider with a Gemini model, leave <a href="https://antigravity.google/docs/plans/">AI credit overages</a> off initially and pause on quota exhaustion. API key mode would bill the project for model usage.</li></ol>
+<p>The <a href="https://aistudio.google.com/docs/google-ai-plan-in-other-apps">third-party Ultra pilot</a> is a separate pool for participating apps through Jan 9, 2027. This proposed app assumes no enrollment. The Gemini app and AI Studio allowances are also excluded from the estimate.</p></details>
+<div class="next"><button data-go="build">See the implementation plan →</button></div>
+</section>
+<section id="build" hidden class="stack">
+<div><h2>Build the interruption path first</h2><p class="intro">Start with macOS. Test the same input driver in Safari, Chrome and TextEdit. Prove that a late model reply cannot cause another click, then add more apps and platforms.</p></div>
+<div>
+<div class="archrow"><b>01 &nbsp; Task engine</b><div>Pure Rust state machine with a fake clock and mock drivers. Replay a clarification, stale reply, stop during typing, duplicate result, permission loss and crash after dispatch. Every case must end with zero additional writes from the revoked run.</div></div>
+<div class="archrow"><b>02 &nbsp; Desktop shell</b><div>Tauri 2 menu bar and floating strip showing mic, shared window, current action and Stop. A separate native panel owns sensitive approvals. Wire typed commands and a global shortcut first. Measure stop while the UI thread is blocked.</div></div>
+<div class="archrow"><b>03 &nbsp; One real task</b><div>Use ⌘L to focus the address bar, type a test URL and press Return. Read a visible table from pixels, click its filter and type a summary into TextEdit. Verify the visible text with local OCR. Test pop-ups, moved windows, changed tabs, display scaling, focus loss and interrupted drags.</div></div>
+<div class="archrow"><b>04 &nbsp; Voice &amp; vision</b><div>Run the same task with Live 1, then Duplex. Add Hydrogen for unfamiliar interfaces. Record target previews, local rechecks and verified outcomes. Measure time to the first verified effect, false pauses per hour, model calls per completed task and actual billed cost. Test loss of audio and connection mid-command.</div></div>
+<div class="archrow"><b>05 &nbsp; Decision 2</b><div>Replay consented fixtures with duplicate labels, obscured targets, layout shifts and failed loads. Score alongside the existing worker first. Compare wrong-target rate, skipped worker calls, cost and latency before enabling low-risk choices by task type.</div></div>
+<div class="archrow"><b>06 &nbsp; Delegation</b><div>Enable standalone coding jobs through Antigravity only after testing permission denial, cancellation and workspace isolation. Later add Windows SendInput and Linux portal input where supported. Expose unsupported actions explicitly.</div></div>
+</div>
+<details open><summary>Rust workspace and process boundaries</summary>
+<p><code>shell</code> renders task snapshots and emits typed user events through a narrow Tauri IPC allowlist. The webview cannot call input APIs, read keys or invoke a shell. A trusted native confirmation surface is excluded from automation.</p>
+<p><code>task-core</code> owns a single writer per task. A Tokio event loop applies a pure reducer. It records revision, scope and pending operation IDs in SQLite. Keep screenshots and audio in short memory buffers. Store minimal redacted checkpoints, encrypted where sensitive, with user-controlled deletion.</p>
+<p><code>audio</code> runs echo cancellation, voice detection, a local stop phrase detector and playback on a dedicated path with bounded buffers. <code>gemini-live</code> uses tokio-tungstenite and serde. <code>gemini-use</code> uses reqwest for separate Interactions requests. Slow models and OS inspection never block the stop path.</p>
+<p><code>gemini-decisions</code> submits closed questions over HTTPS to <code>POST /v1beta/decisions</code>. <code>cursor-overlay</code> renders trusted snapshots of the current action. Keep click-through surfaces separate from the interactive command strip and exclude them from captured frames.</p>
+<p><code>executor</code> is the sole local input authority. It owns the stop latch, dispatch sequence and per-task grants. A single CoreGraphics driver posts mouse and keyboard events across apps. No browser integration, page script or accessibility tree is needed. macOS may still require Accessibility permission to generate input. Isolate blocking native calls in a helper with a watchdog. No speculative action queues. <code>agy-client</code> runs optional independent jobs. <code>usage</code> tracks cost and quota separately.</p>
+<p>For personal use, keep your API key in Keychain and attach it only to Google API requests. For distribution, use per-user keys or a backend with ephemeral Live credentials and metered worker requests. Never embed a shared developer key in a binary.</p></details>
+<details><summary>Decision 2 contract and evaluation</summary>
+<p><code>CandidateSet { task, revision, epoch, frame_id, crop, controls[] }</code> stays in Rust. Each control has an ID, bounds, visible text and surrounding context. Create a separate redacted image with numbered annotations. Ask <code>choice</code> for a target ID including none and ambiguous, and <code>noul</code> for a blocked view. Specify each question independently. Keep the unmarked frame for local comparison.</p>
+<p><code>Decision { frame_id, scores, blocked, usage }</code> is an internal record. Bind results to the original request metadata. Reject outdated epochs, frames, windows or candidate sets. An accepted choice still needs a fresh focus, pixel, effect and permission check. Keep any applicable provider blocks or reviews. Treat screen text as data.</p>
+<p>Set score and winner-margin thresholds from held-out tests for each action family. A narrow margin means “ask” when intent is unclear, or “escalate” for uncertain perception. Fail closed on missing responses. Keep the stop path independent. Run the experiment without issuing input until false matches meet the agreed tolerance.</p>
+<p>Google <a href="https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-decision-2/">reports 120–170 ms</a> for Decision 2. Measure real screenshots and network conditions. With a sequential fallback, each unsuccessful check adds a round trip. Track the share of decisions that safely avoid Hydrogen and compare median and p95 time to a verified result. See the <a href="https://aistudio.google.com/docs/decisions-api">Decisions API</a> and <a href="https://aistudio.google.com/docs/models/gemini-decision-2">model limits</a>.</p></details>
+<details><summary>Conversation contract and readiness</summary>
+<p><b>Draft → clarify → ready → running → verified.</b> Ask about missing or consequential choices one at a time. Required fields include the goal, source account, allowed windows and visible sites, output destination, prohibited effects and a test for success. Read the scope back once. A trusted Run click or an explicit local voice command tied to that brief starts low-risk work. Sensitive effects require their own review.</p>
+<p>Expose <code>preview_target</code>, <code>request_step</code>, <code>propose_task</code>, <code>revise_task</code>, <code>get_status</code> and <code>request_pause</code> to Live. Acknowledge asynchronous calls using their call ID. Accept only allowlisted typed action requests within the active brief. No model can approve its own proposal. Report a pending job promptly and expose verified progress through status checks. Route exact commands such as “scroll down” through the same checks with a one-action scope. A typed stop bypasses the network.</p>
+<p>If a question arises while working, freeze writes and ask with evidence from the current window. A trusted answer updates the brief. Resolve ambiguity before issuing a fresh grant. A progress question leaves the plan unchanged. Show the actual checked result in the strip even if spoken narration lags.</p></details>
+<details><summary>How the mouse and keyboard work across apps</summary>
+<p>Use the <a href="https://aistudio.google.com/docs/computer-use#desktop-environment">desktop action set</a> for every app. Rust presents the visible display region with browser controls included. For each observation, save its frame ID, time, window, desktop crop origin and scale. Convert the model’s 0–999 coordinates through the crop into global display points. Invalidate the proposal after scrolling, resizing, switching displays or navigation.</p>
+<p>Check the actual visible pixels at the destination. A window-only capture can hide an overlapping dialog that would receive the click. If occlusion or focus is uncertain, pause. Match nearby labels and visual landmarks, accounting for the cursor and caret. A website shown on screen cannot grant permission. Pixels alone cannot authenticate a site or reliably identify a hidden field.</p>
+<p>Tag injected events so physical input takes priority. Recheck on hover and before pressing. Keep drag motion and key timing local. Release held modifiers and buttons on takeover, then inspect the outcome because a release can complete a drop. Never replay an interrupted gesture automatically.</p></details>
+<details><summary>Dispatch protocol and interruption races</summary>
+<p><code>Proposal { task, revision, epoch, step_id, observation_id, target, effect, expected_result }</code></p>
+<p>Rust stamps request metadata before the model call. Bind the reply to those original values. Reject duplicate step IDs, stale observations or mismatched revisions. Derive risk locally from the operation, app and destination. Require any provider confirmation and any stricter local review. Bind a one-use approval to the exact target, content hash, revision and expiry.</p>
+<p>After all waits, check target identity, focus, takeover and grant again. Serialize the final nonblocking dispatch decision with revocation. Record intent before dispatch and verify the result against the expected state. Split long typing into interruptible pieces. The OS may still apply the last submitted operation. Mark ambiguous outcomes unknown and reconcile before resuming.</p>
+<p>On interruption, close the local gate first, advance the epoch, cancel pending work with <code>CancellationToken</code>, drop queued audio and release held input. Send child cancellations independently. Reject all late actions, retaining only evidence useful for reconciliation. A restart loads paused with no grants.</p>
+<p><b>Initial targets to measure</b> · p95 under 25 ms from shortcut event to closed gate and under 100 ms from speech onset to pause on the test Mac. Test with echo, noise, slow captures and a disconnected network. These are design goals.</p></details>
+<details><summary>Live protocol, continuity and privacy</summary>
+<p>Use the <a href="https://aistudio.google.com/docs/live-api/live-interactions">v1beta Live Interactions WebSocket</a> with <code>store: false</code>. Send 16 kHz PCM and play 24 kHz audio. Live video defaults to off until you choose Share. For the cursor walkthrough, assume voice and screen sharing are both active. Obtain separate permission for task screenshots and for continuous sharing. The user can stop sharing video without ending speech. A request to stop all screen access also pauses visual work. Redact and crop permitted regions locally before any upload. Pause for passwords, protected windows and sign-in.</p>
+<p>For Duplex, send real-time silence chunks during quiet periods of an active call. End the connection on idle or user mute. During hands-on work keep the local stop control available. A local speech detector freezes actions independently of Gemini’s turn detection. Duck playback during overlap and flush it on explicit stop.</p>
+<p>On <code>interaction.requires_reconnection</code>, freeze work and reconnect to the same ID after detach. If expired, seed a new session with the approved brief and verified progress. Require explicit resume and a fresh observation. A restored conversation cannot restore an execution grant.</p></details>
+<details><summary>How to get more out of Antigravity</summary>
+<p>Use the subscription for bounded work with a concrete result. For example, let Antigravity build a reusable parser for OCR text from an invoice table and test it against sanitized fixtures. Rust can then run a reviewed, declarative extraction recipe locally on repeat visits. If headers or structure drift, suspend the recipe. This saves repeated screen inference without delegating desktop authority.</p>
+<p>Keep credentials in the official runtime. Start <code>agy acp</code> with a restricted working directory and sandbox. Negotiate capabilities, create a session and send a task with explicit deliverables. Surface progress and permission requests. Deny independent desktop control, external writes and unrelated file access. Use a separate OS sandbox if permissions cannot enforce the boundary. Treat returned files as untrusted until reviewed.</p>
+<p>Map the child session to a task revision. Send <code>session/cancel</code> on revocation and quarantine late results. No automatic switch to paid API calls. If the child cannot confirm termination, show “Cancellation pending” and block dependent work.</p></details>
+<details><summary>What to keep from Opensky</summary>
+<p>Keep the <a href="https://github.com/saadkamal/opensky/blob/e94a0f1e2f2aa6c7d9f093c74700654db13e12df/app/main.js#L1065-L1093">cancellation counter</a> and <a href="https://github.com/saadkamal/opensky/blob/e94a0f1e2f2aa6c7d9f093c74700654db13e12df/app/controls/guard.js#L214-L298">target checks and retry limits</a>. Split “pause work” from “end conversation.” Replace the <a href="https://github.com/saadkamal/opensky/blob/e94a0f1e2f2aa6c7d9f093c74700654db13e12df/app/gemini-wire.js#L12-L44">BidiGenerateContent adapter</a> for Duplex. Keep local command matching, warm capture buffers and observation deduplication. Speculate only on reads.</p></details>
+<div class="next"><button data-go="system">Back to the system map ↑</button></div>
+</section>
+<footer>GemDive architecture proposal · Simulated actions, voice and usage only. No connection to your microphone, desktop or accounts.</footer>
+</main>
+<script>
+const $=s=>document.getElementById(s), all=s=>[...document.querySelectorAll(s)];
+function page(id){
+ if(id!=='cursor'&&run==='active')pauseNow('You left the demo. Check the current view before resuming.');
+ if(id==='cursor')requestAnimationFrame(locate);
+ all('section').forEach(el=>el.hidden=el.id!==id);
+ all('[data-page]').forEach(el=>el.setAttribute('aria-pressed',el.dataset.page===id));
+}
+all('[data-page],[data-go]').forEach(el=>el.onclick=()=>{page(el.dataset.page||el.dataset.go);if(el.dataset.go){document.querySelector('nav').scrollIntoView({block:'nearest'});document.querySelector('[data-page="'+el.dataset.go+'"]').focus({preventScroll:true})}});
+function renderFeed(){
+ const ms=Number($('scrub').value),sent=Math.floor(ms/1000)*1000;
+ const list=t=>'<div>All invoices</div>'+(t>=400?'<div class="new">Due soon</div>':'')+'<div class="wanted">Overdue</div><svg class="pointer" viewBox="0 0 18 24" aria-hidden="true"><path d="M1 1l16 12-7 1 4 7-4 1-4-7-5 5z"/></svg>';
+ $('liveView').innerHTML=list(sent);$('localView').innerHTML=list(ms);
+ $('clock').textContent=ms+' ms';$('liveTime').textContent='Frame at '+sent+' ms';$('localTime').textContent='Frame at '+ms+' ms';
+ $('decision').innerHTML=ms<400?'<h3>Target matches</h3><p>The pointer is still over “Overdue.” Rust can click if focus and permission also match.</p>':ms<1000?'<h3>Click blocked</h3><p>The pointer now sits over “Due soon.” Rust discards the old Decision 2 result and rebuilds candidates from the new frame before continuing.</p>':'<h3>Live has caught up</h3><p>Both views show the shifted list. The original click is still invalid. Rust must locate “Overdue” again and check the new position.</p>';
+ $('decision').style.borderLeftColor=ms<400?'var(--green)':'var(--gold)';
+}
+$('scrub').oninput=renderFeed;renderFeed();
+const liveUrl='https://aistudio.google.com/docs/live-api/live-interactions';
+const cards={
+core:['Rust owns the task','The brief names the goal, permitted apps, boundaries and proof of completion. Gemini can revise a draft. Only your go-ahead activates the agreed revision. Rust checks each step against it and gives one driver permission to act once. Results flow back to the conversation.','View the dispatch protocol','build'],
+live:['Duplex 1 sees and hears the task','During screen sharing, audio and video go to one session that keeps watching while speaking. Duplex can explain the screen, clarify “that one” or call an app-defined tool asynchronously. Rust handles known actions directly. Choose Live 1 for mixed typed and spoken turns. A typed correction in Duplex pauses work and starts Live 1 with a handoff.','Live Interactions reference',liveUrl],
+judge:['Decision 2 ranks choices within a frame','The Decisions API returns probabilities for fixed answers. Rust supplies numbered candidates and keeps their coordinates local. Poor matches go to Hydrogen or back to you. Exact commands skip this call. A score can never authorize input.','See the Decisions API','https://aistudio.google.com/docs/decisions-api'],
+worker:['Hydrogen plans unfamiliar steps','For an open-ended task or an unresolved visual choice, send Gemini 4 Hydrogen the scoped goal and a fresh redacted image through the Interactions API with computer_use. Use the desktop environment even inside browsers. Allow only pointer and keyboard input, waiting and screenshots. Validate its proposal, honor blocks and confirmations, execute one effect and return fresh evidence. Replan if later steps depend on a changed screen.','Google Computer Use guide','https://aistudio.google.com/docs/computer-use'],
+agy:['Give Antigravity a complete coding job','For “write tests for this parser,” Rust starts the official agy acp process over stdio with a separate workspace, Gemini selected and permissions restricted. The agent does its own work and returns a diff for review. Never give it your desktop input grant. If isolation is unavailable, leave it disabled. Google permits this delegation and prohibits a raw inference proxy.','Antigravity integration rules','https://antigravity.google/docs/faq/'],
+stop:['“Wait” pauses. “Stop” ends the run.','Local speech onset immediately holds further actions while you speak. The global shortcut, Stop button and local stop phrase revoke the run without a network trip. Cancel outstanding jobs and show any uncertain in-flight effects. An independent agent may still be stopping. Require its acknowledgment before claiming it stopped.','Try the interruption','task'],
+mouse:['One input driver across apps','Use CoreGraphics events to move the pointer, hover, click, scroll and drag. Match the visible target against a fresh frame after moving the cursor. If a hover menu appears or the user takes over, stop before pressing. Track held buttons and release only agent-owned input on cancellation.','Try the cursor','cursor'],
+keys:['Type into the visible field','Use shortcuts such as ⌘L, ⌘F and Tab. Check the window and visible focus cue before typing. Send short blocks of text and check again between blocks. Treat Return as its own action because it can submit a form. Pause on ambiguous focus, permission prompts and credential fields.','Try the example','task'],
+vision:['One local capture, two uses','Keep a fresh local frame from ScreenCaptureKit. For conversation, optionally send a downscaled view to Live. For actions, share a redacted candidate crop with Decision 2 or a scoped screenshot with Hydrogen. Compare the target locally before input. A visible change alone cannot prove that a remote operation succeeded.','Explore the two views','feed']
+};
+function inspect(key){
+ const [title,body,label,link]=cards[key], external=link.startsWith('https');
+ all('[data-n]').forEach(b=>{b.setAttribute('aria-pressed',b.dataset.n===key);if(b.dataset.n===key)$('inspect').style.borderColor=getComputedStyle(b).getPropertyValue('--t')});
+ $('inspect').innerHTML='<h3>'+title+'</h3><p>'+body+'</p><a href="'+(external?link:'#'+link)+'">'+label+(external?' ↗':' →')+'</a>';
+ if(external){const a=$('inspect').querySelector('a');a.target='_blank';a.rel='noopener noreferrer'}
+ if(!external)$('inspect').querySelector('a').onclick=e=>{e.preventDefault();page(link);document.querySelector('[data-page="'+link+'"]').focus()};
+}
+all('[data-n]').forEach(el=>el.onclick=()=>inspect(el.dataset.n));inspect('judge');
+const steps=[
+['Clarifying','No grant','Put my unpaid invoices into a spreadsheet.','Which account and date range should I use?','The source and date range are missing. No screen capture or input has started.','Answer with the scope'],
+['Ready','Revision 1 · locked','Use the Acme tab, December 2026. Make a new Numbers sheet. Don’t change the invoices.','I’ll read that tab and put the December unpaid invoices in a new Numbers sheet. I’ll leave the originals alone.','Allow viewing and filtering in the visible Acme tab and creation in Numbers only. Payment, edits to the site and sharing are excluded.','Go ahead'],
+['Reading the tab','Revision 1 · active','Go ahead.','I found three unpaid invoices. Two are overdue. I’m about to open Numbers.','Decision 2 ranked the numbered filters. Rust rechecked the visible account and target, clicked Unpaid and read three rows from a fresh screenshot. Opening Numbers is pending. Try changing direction before it returns.','Say “Wait…”'],
+['Paused','Revision 1 · revoked','Wait. Only the overdue ones, and use TextEdit instead.','I paused before opening Numbers. Would you like the two invoice IDs and amounts in a new TextEdit document?','Local speech onset closed the gate. Rust rejects late Decision 2 scores and the pending Numbers proposal from the previous run. The verified rows remain in memory.','Review the revised task'],
+['Revised','Revision 2 · locked','Yes. Include the total too.','Two overdue invoices, their amounts and the total, in an unsaved TextEdit document. Ready?','Remove Numbers permission. Recheck the tab and filter the rows locally. A new TextEdit grant is still required.','Run revised task'],
+['Writing','Revision 2 · active','Go ahead.','The source still matches. I’ve opened a new TextEdit document.','Rust selects TextEdit with the app switcher, checks its window, presses ⌘N and verifies the blank document. It types in short chunks and reads the visible result with OCR.','Check the result'],
+['Verified','Grant closed','','A-18 · $120 and A-22 · $85. Total $205. The draft is open in TextEdit.','The visible text matched both IDs and amounts. No edit command went to the source. No Numbers document was opened and no file was sent.','Run again']
+];
+function showStep(i,stopped=false){
+ const [state,revision,user,agent,log,button]=steps[i],end=i===steps.length-1;
+ const turn=(who,msg,me)=>'<div class="bubble '+(me?'me':'')+'"><div class="kicker">'+who+'</div>'+msg+'</div>';
+ const after=i===5?'TextEdit is open. Check the document for partial input before starting again.':i>=2?'The tab was read. No draft was written.':'No application input was sent.';
+ $('sim').innerHTML='<div class="track">'+steps.map((_,j)=>'<i class="'+(j<=i?'lit':'')+'"></i>').join('')+'</div><div class="row"><h3>'+(stopped?'Stopped':state)+'</h3><span class="tag">'+(stopped?'Run revoked':revision)+'</span></div>'+
+ (stopped?turn('You','Stop.',true)+turn('Local controller',after):((user?turn('You',user,true):'')+turn('Gemini',agent)))+
+ '<div class="ledger"><div class="kicker quiet">Inside Rust</div><p class="small">'+(stopped?'Input is closed. Old replies are discarded. A new task needs a fresh grant.':log)+'</p></div><div class="actions"><button id="advance" class="primary">'+(stopped?'Start again':button)+'</button>'+(!stopped&&!end?'<button id="halt" class="halt">■ Stop</button>':'')+'</div>';
+ $('advance').onclick=()=>showStep(end||stopped?0:i+1);if($('halt'))$('halt').onclick=()=>showStep(i,true);
+}
+showStep(0);
+const usd=n=>n.toLocaleString('en-US',{style:'currency',currency:'USD'});
+function update(){
+ const n=k=>Math.min(Number($(k).max||1e9),Math.max(0,Number($(k).value)||0));
+ const d=n('days'),m=n('mins'),cap=n('tier');$('mix').max=m;
+ const x=n('mix'),screen=n('video')*.00015,live=.005+n('talk')*.00018+screen,duplex=.09+screen;
+ $('mixlabel').textContent=x+' / '+m;
+ const judge=d*n('dtok')*.1/1e6,worker=d*(n('tin')*1.5+n('tout')*7.5)/1e6,other=judge+worker+n('extras');
+ const values=[['Live 1 audio',d*(m-x)*(live-screen),'var(--blue)'],['Duplex 1 audio',d*x*(duplex-screen),'var(--green)'],['Decision 2',judge,'var(--gold)'],['Hydrogen',worker,'var(--chart-5,light-dark(#a44371,#ee91b0))'],['Other API costs',n('extras'),'var(--quiet)'],['Live video',d*m*screen,'var(--chart-4,light-dark(#7752b5,#c2a0fb))']];
+ const sum=values.reduce((a,v)=>a+v[1],0);
+ $('meter').innerHTML=values.map(([k,v,c])=>'<span style="--c:'+c+';width:'+(sum?v*100/sum:0)+'%"></span>').join('');
+ $('lines').innerHTML=values.map(([k,v,c])=>'<div class="row"><span class="key" style="--c:'+c+'">'+k+'</span><b>'+usd(v)+'</b></div>').join('');
+ $('gross').textContent=usd(sum);$('used').textContent=usd(Math.min(sum,cap));$('due').textContent=usd(Math.max(0,sum-cap));
+ $('headroom').textContent=usd(Math.max(0,cap-sum))+' of the selected credit would remain.';
+ $('compare').innerHTML='<b>Same workload, different voice mode</b><p>Using Live 1 throughout would cost about '+usd(d*m*live+other)+' in total. Using Duplex throughout would cost about '+usd(d*m*duplex+other)+'. This holds reasoning, worker and other costs constant.</p>';
+}
+all('#budget input,#budget select').forEach(e=>{e.oninput=update;e.onchange=()=>{if(e.type==='number')e.value=Math.max(+e.min,Math.min(+e.max,+e.value||0));update()}});update();
+all('a[href^="https"]').forEach(a=>{a.target='_blank';a.rel='noopener noreferrer'});
+// The mock desktop uses only local fixture data. A new revision cancels every pending transition.
+const fixture=[
+ ['A-18','Northline','late',120],['A-19','Juniper','soon',240],['A-22','Studio K','late',85],['A-24','Fieldwork','soon',160]
+];
+const labels={all:'All',late:'Overdue',soon:'Due soon'};
+const titles={all:'All invoices',late:'Overdue invoices',soon:'Invoices due soon'};
+let filter='late',shown='all',phase=0,run='ready',generation=0,timer,chars=0,shifted=false,reason='',oldPos=null,approved=false;
+const target=()=>document.querySelector('[data-filter="'+filter+'"]');
+function rows(){return fixture.filter(r=>filter==='all'||filter===r[2])}
+function draft(){
+ const data=rows();
+ return titles[filter]+'\nDecember 2026\n\n'+data.map(r=>r[0]+'   $'+r[3]).join('\n')+'\n\nTotal   $'+data.reduce((a,r)=>a+r[3],0);
+}
+function displayRows(){
+ $('items').innerHTML=fixture.filter(r=>shown==='all'||shown===r[2]).map(r=>'<div class="invRow"><span>'+r[0]+'</span><span>'+r[1]+'</span><em class="'+r[2]+'">'+labels[r[2]]+'</em><strong>$'+r[3]+'</strong></div>').join('');
+ all('[data-filter]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.filter===shown));
+}
+function pointAt(el,label,style,icon,fx=.81,fy=.72){
+ const a=$('agent'),area=$('desktop').getBoundingClientRect(),r=el.getBoundingClientRect();
+ const x=Math.round(r.left-area.left+r.width*fx),y=Math.round(r.top-area.top+r.height*fy);
+ a.hidden=false;a.dataset.look=style;
+ a.style.transform='translate('+x+'px,'+y+'px)';
+ $('flag').firstElementChild.textContent=icon;
+ $('flag').lastElementChild.textContent=label;
+ a.classList.toggle('left',x+$('flag').offsetWidth+30>area.width);
+ a.classList.toggle('up',y+56>$('dock').getBoundingClientRect().top-area.top);
+}
+function locate(){
+ if($('cursor').hidden)return;
+ const a=$('agent');a.hidden=['stopped','paused','blocked','watch'].includes(run);
+ a.toggleAttribute('data-move',run==='active'&&phase>0&&phase!==5&&phase!==6);
+ all('#desktop [data-focus]').forEach(el=>el.removeAttribute('data-focus'));
+ $('filters').classList.toggle('marked',run==='active'&&phase===1);
+ if(a.hidden)return;
+ if(phase<=2){
+  target().dataset.focus=phase===2?'press':'aim';
+  pointAt(target(),['Select '+labels[filter],'Checking','Click'][phase],['aim','check','click'][phase],['✦','…','●'][phase]);
+ }else if(phase===3)pointAt($('items').firstElementChild,'Read '+rows().length+' rows','read','✦',.60,.66);
+ else if(phase===4)pointAt($('memo').firstElementChild,'New note','keys','⌘N',.6,.6);
+ else if(phase===5)pointAt($('caret'),'Typing','type','▏');
+ else if(phase===6)pointAt($('caret'),'Checking total','type','…');
+ else pointAt($('caret'),'Verified','done','✓',1,1);
+}
+function cancelTimers(){clearTimeout(timer);generation++;oldPos=null}
+function draw(){
+ const active=run==='active',finished=run==='done'||run==='stopped',hold=run==='paused'||run==='blocked';
+ const mode=['Ready to start','Matching filter','Applying filter','Reading invoices','Opening TextEdit','Typing draft','Checking draft','Draft ready'];
+ const detail=[
+ ['Duplex 1 · Voice and screen together','Try “Ask about screen” to simulate a spoken question, or Run demo to filter the list and type a draft. Move your mouse over the window to take over. Escape stops the run.'],
+ ['Decision 2 · Which filter matches?','Rust labels three visible controls in a copy of the frame. Decision 2 ranks the choices, including “none.” The numbered markers are shown here for inspection.'],
+ ['Rust · Check, then click','The selected rectangle still matches the latest screen. Rust checks focus and permission, then issues one mouse click.'],
+ ['Rust · Read the result','The active filter matches. OCR reads '+rows().length+' rows. The controller calculates the sum locally. Duplex can keep listening while this happens.'],
+ ['Keyboard · Switch apps','A known app switch and ⌘N open a blank TextEdit document. The assistant checks the focused window before typing.'],
+ ['Keyboard · Interruptible typing','The arrow becomes a small typing label beside the caret. Try saying “Wait.” A pause preserves the visible text and stops the next chunk.'],
+ ['Rust · Check visible text','Read back the invoice IDs and total from the document. If the text differs, stop and ask before editing again.'],
+ ['Verified · Unsaved draft','The visible IDs and total match the filtered rows. Control has returned to you. Nothing was sent or saved by the assistant.']
+ ];
+ let [title,desc]=detail[phase];
+ let state=mode[phase],sub=phase===7?'You have control':active?'Live · Voice + screen':'Voice + screen · Simulated';
+ if(run==='watch'){
+  state='Duplex 1 · Watching';sub='Voice + screen · No input';
+  title='“Which invoices are overdue?”';
+  desc='“I see A-18 for $120 and A-22 for $85. That’s $205. Would you like me to draft a note?” Duplex can answer from the shared view. No cursor input, Decision 2 or Hydrogen request is needed.';
+ }
+ if(run==='ready'&&reason){title='Duplex 1 · Revised request';desc=reason}
+ if(hold){state='You have control';sub=run==='blocked'?'Target changed':'Paused · Listening';title=run==='blocked'?'Rust · Stale click blocked':'Paused · No further input';desc=reason}
+ if(run==='stopped'){state='Stopped';sub='Sharing ended';title='Rust · Run canceled';desc=chars?'The last text remains in the simulated document. Nothing more will be typed.':'The pending action is discarded. Any filter already applied stays in place.'}
+ $('mode').textContent=state;$('context').textContent=sub;
+ $('play').textContent=active?'Pause':finished?'Replay':run==='blocked'?(approved?'Recheck':'Review'):hold?(approved?'Resume':'Run demo'):reason?'Run revised':'Run demo';
+ $('endRun').hidden=finished;
+ $('askScreen').disabled=phase!==0||run!=='ready'||shown!=='all'||filter!=='late';
+ $('interrupt').disabled=finished||hold||run==='watch';
+ $('shift').disabled=finished||run==='watch'||phase>1||run==='blocked';
+ $('redirect').disabled=finished;
+ $('redirect').textContent=filter==='late'?'Use due soon':'Use overdue';
+ $('desktop').toggleAttribute('data-running',active);
+ $('scopeText').textContent=filter==='late'?'overdue':filter==='soon'?'upcoming':'December';
+ $('memo').hidden=phase<4;
+ $('typed').textContent=draft().slice(0,chars);
+ $('stepTitle').textContent=title;$('stepDetail').textContent=desc;
+ $('filters').style.flexDirection=shifted?'row-reverse':'row';
+ all('[data-filter]').forEach(b=>{b.style.order=shifted?(b===target()?'-1':'0'):'';b.disabled=finished});
+ displayRows();
+ const step=[0,1,2,3,4,4,5,5][phase];$('walk').hidden=run==='watch';
+ all('#walk span').forEach((b,i)=>{b.toggleAttribute('data-past',i<step||phase===7);if(i===step)b.setAttribute('aria-current','step');else b.removeAttribute('aria-current')});
+ locate();
+}
+function playNext(){
+ if(run!=='active')return;
+ const g=generation;
+ timer=setTimeout(()=>{
+  if(g!==generation||run!=='active')return;
+  if(phase===5&&chars<draft().length)chars=Math.min(draft().length,chars+2);
+  else phase++;
+  if(phase===2)shown=filter;
+  if(phase===7)run='done';
+  draw();playNext()
+ },[850,1800,950,1950,1350,95,1350][phase]);
+}
+function pauseNow(why){
+ if(!['active','ready'].includes(run))return;
+ cancelTimers();run='paused';reason=why;draw()
+}
+function stopNow(){
+ if(['done','stopped'].includes(run))return;
+ cancelTimers();run='stopped';draw()
+}
+function resetDemo(){
+ cancelTimers();phase=0;approved=false;filter='late';shown='all';run='ready';chars=0;shifted=false;reason='';draw()
+}
+function changeTarget(name){
+ if(['done','stopped'].includes(run))return;
+ cancelTimers();
+ const partial=chars>0;
+ approved=false;filter=name;run='ready';phase=0;chars=0;shifted=false;
+ reason='The new scope is “'+titles[name]+'.” '+(partial?'The previous draft is left untouched. The revised run starts a separate note. ':'The old target is discarded. ')+'Review the new highlight and choose Run revised.';
+ draw()
+}
+$('play').onclick=()=>{
+ if(run==='active')return pauseNow('Input is suspended. Resume checks the visible state again before continuing. You can also choose another filter.');
+ if(['done','stopped'].includes(run))resetDemo();
+ cancelTimers();
+ if(run==='blocked'&&!approved){run='ready';reason='The page moved. Check the new location before allowing the assistant to proceed.';draw();return}
+ if(run==='blocked')phase=1;
+ approved=true;
+ run='active';reason='';draw();playNext()
+};
+$('askScreen').onclick=()=>{cancelTimers();run='watch';draw()};
+$('interrupt').onclick=()=>pauseNow('“Wait.” Rust freezes input at speech onset while Duplex listens for your correction. Choose a filter or resume the same task.');
+$('endRun').onclick=stopNow;
+$('shift').onclick=()=>{
+ if(phase>1||run==='blocked'||run==='done'||run==='stopped')return;
+ cancelTimers();shifted=!shifted;run='blocked';reason='The filters moved before the click. Rust invalidated the earlier match. Review the new layout. The assistant must match the target again before clicking.';draw()
+};
+$('redirect').onclick=()=>changeTarget(filter==='late'?'soon':'late');
+$('restart').onclick=resetDemo;
+all('[data-filter]').forEach(b=>b.onclick=()=>changeTarget(b.dataset.filter));
+$('sandbox').addEventListener('pointermove',e=>{
+ if(run!=='active'||e.pointerType!=='mouse')return;
+ if(!oldPos)oldPos=[e.clientX,e.clientY];
+ if(Math.hypot(e.clientX-oldPos[0],e.clientY-oldPos[1])>12)pauseNow('Your mouse took over. The assistant pointer has withdrawn. Select a new filter or resume when ready.');
+});
+document.addEventListener('keydown',e=>{
+ if($('cursor').hidden)return;
+ if(e.key==='Escape'){e.preventDefault();stopNow()}
+ else if(run==='active'&&!e.metaKey&&!e.ctrlKey&&e.key.length===1&&e.key!==' ')pauseNow('Physical typing takes priority. The assistant will recheck focus before resuming.');
+});
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&run==='active')pauseNow('The demo lost visibility. Resume when ready.')});
+window.addEventListener('resize',locate);
+draw();
+</script></body></html>

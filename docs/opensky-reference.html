@@ -1,0 +1,1812 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Opensky Architecture &amp; Latency Walkthrough</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        font-family: var(--font-sans);
+        color: var(--foreground);
+        line-height: 1.5;
+        font-size: 14px;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .wrap {
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      /* Navigation / Stepper */
+      .nav-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 10px;
+      }
+
+      .tabs {
+        display: flex;
+        gap: 4px;
+        flex-wrap: wrap;
+        flex: 1 1 auto;
+      }
+
+      .tab {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted-foreground);
+        font-family: var(--font-sans);
+        font-size: 12.5px;
+        font-weight: 500;
+        padding: 6px 10px;
+        border-radius: var(--radius);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+      }
+
+      .tab:hover {
+        color: var(--foreground);
+        background: var(--secondary);
+      }
+
+      .tab[aria-selected="true"] {
+        color: var(--foreground);
+        background: var(--card);
+        border-color: var(--border);
+        font-weight: 600;
+      }
+
+      .tab-num {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        color: var(--muted-foreground);
+      }
+
+      .tab[aria-selected="true"] .tab-num {
+        color: var(--chart-1);
+      }
+
+      .step-controls {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .step-btn {
+        appearance: none;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--foreground);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 500;
+        padding: 5px 9px;
+        border-radius: var(--radius);
+        cursor: pointer;
+      }
+
+      .step-btn:hover:not(:disabled) {
+        background: var(--secondary);
+      }
+
+      .step-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+
+      .panel {
+        display: none;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .panel.active {
+        display: flex;
+      }
+
+      /* KPI row */
+      .kpis {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      .kpi {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .kpi-val {
+        font-family: var(--font-mono);
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: var(--foreground);
+      }
+
+      .kpi-label {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--foreground);
+      }
+
+      .kpi-sub {
+        font-size: 11px;
+        color: var(--muted-foreground);
+      }
+
+      /* Cards */
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px;
+      }
+
+      .card-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--foreground);
+      }
+
+      .card-hint {
+        font-size: 11.5px;
+        color: var(--muted-foreground);
+      }
+
+      /* Pill selector */
+      .pills {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-bottom: 12px;
+      }
+
+      .pill {
+        appearance: none;
+        border: 1px solid var(--border);
+        background: var(--secondary);
+        color: var(--secondary-foreground);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 500;
+        padding: 5px 10px;
+        border-radius: 999px;
+        cursor: pointer;
+        transition: all 0.12s ease;
+      }
+
+      .pill:hover {
+        border-color: var(--ring);
+      }
+
+      .pill.active {
+        background: var(--accent-surface);
+        border-color: var(--chart-1);
+        color: var(--foreground);
+        font-weight: 600;
+      }
+
+      /* SVG diagram container */
+      .svg-scroll {
+        width: 100%;
+        overflow-x: auto;
+      }
+
+      svg.arch {
+        width: 100%;
+        min-width: 600px;
+        height: 350px;
+        display: block;
+      }
+
+      .node {
+        cursor: pointer;
+        transition: opacity 0.15s ease;
+      }
+
+      .node rect.box {
+        fill: var(--secondary);
+        stroke: var(--border);
+        stroke-width: 1.25;
+        rx: 8;
+        transition: stroke 0.15s ease, fill 0.15s ease, stroke-width 0.15s ease;
+      }
+
+      .node:hover rect.box {
+        stroke: var(--ring);
+      }
+
+      .node.selected rect.box {
+        fill: var(--accent-surface);
+        stroke: var(--chart-1);
+        stroke-width: 2;
+      }
+
+      .node.hl-t1 rect.box {
+        stroke: var(--chart-2);
+        stroke-width: 2.2;
+      }
+
+      .node.hl-t2 rect.box {
+        stroke: var(--chart-1);
+        stroke-width: 2.2;
+      }
+
+      .node.hl-t3 rect.box {
+        stroke: var(--chart-3);
+        stroke-width: 2.2;
+      }
+
+      .node.dim {
+        opacity: 0.34;
+      }
+
+      .node text.nt {
+        fill: var(--foreground);
+        font-family: var(--font-sans);
+        font-size: 11.5px;
+        font-weight: 600;
+      }
+
+      .node text.ns {
+        fill: var(--muted-foreground);
+        font-family: var(--font-mono);
+        font-size: 9.5px;
+      }
+
+      .edge {
+        fill: none;
+        stroke: var(--muted-foreground);
+        opacity: 0.42;
+        stroke-width: 1.5;
+        transition: stroke 0.15s ease, opacity 0.15s ease, stroke-width 0.15s ease;
+      }
+
+      .edge.dim {
+        opacity: 0.12;
+      }
+
+      .edge.hl-t1 {
+        stroke: var(--chart-2);
+        opacity: 1;
+        stroke-width: 2.4;
+      }
+
+      .edge.hl-t2 {
+        stroke: var(--chart-1);
+        opacity: 1;
+        stroke-width: 2.4;
+      }
+
+      .edge.hl-t3 {
+        stroke: var(--chart-3);
+        opacity: 1;
+        stroke-width: 2.4;
+      }
+
+      .layer-lbl {
+        fill: var(--muted-foreground);
+        font-family: var(--font-mono);
+        font-size: 9.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+
+      .inspector {
+        margin-top: 12px;
+        padding: 12px 14px;
+        background: var(--secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .inspector-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .inspector-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--foreground);
+      }
+
+      .code-tag {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        background: var(--code-background);
+        color: var(--foreground);
+        border: 1px solid var(--border);
+        padding: 2px 6px;
+        border-radius: 5px;
+      }
+
+      .inspector-body {
+        font-size: 12.5px;
+        color: var(--muted-foreground);
+        margin: 0;
+      }
+
+      .route-badges {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 2px;
+      }
+
+      .badge {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--foreground);
+      }
+
+      .badge.yes {
+        border-color: var(--chart-2);
+        background: var(--accent-surface);
+      }
+
+      .badge.no {
+        color: var(--muted-foreground);
+      }
+
+      .badge.warn {
+        border-color: var(--warning);
+        background: var(--warning-surface);
+      }
+
+      /* Timeline waterfall */
+      svg.timeline {
+        width: 100%;
+        min-width: 560px;
+        height: 226px;
+        display: block;
+      }
+
+      .tl-axis {
+        stroke: var(--border);
+        stroke-width: 1;
+      }
+
+      .tl-grid {
+        stroke: var(--border);
+        stroke-width: 1;
+        stroke-dasharray: 3 3;
+        opacity: 0.65;
+      }
+
+      .tl-tick {
+        fill: var(--muted-foreground);
+        font-family: var(--font-mono);
+        font-size: 10px;
+      }
+
+      .tl-row-lbl {
+        fill: var(--foreground);
+        font-family: var(--font-sans);
+        font-size: 11.5px;
+        font-weight: 500;
+      }
+
+      .tl-bar-lbl {
+        fill: var(--primary-foreground);
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 600;
+      }
+
+      .tl-bar-lbl-out {
+        fill: var(--foreground);
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 600;
+      }
+
+      .scrubber-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-top: 10px;
+        flex-wrap: wrap;
+      }
+
+      .scrubber-row label {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 600;
+        min-width: 82px;
+      }
+
+      .scrubber-row input[type="range"] {
+        flex: 1 1 200px;
+        accent-color: var(--chart-1);
+        cursor: pointer;
+      }
+
+      .milestones {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        margin-top: 10px;
+      }
+
+      .ms {
+        appearance: none;
+        text-align: left;
+        border: 1px solid var(--border);
+        background: var(--secondary);
+        border-radius: var(--radius);
+        padding: 9px 11px;
+        cursor: pointer;
+        color: var(--foreground);
+        font-family: var(--font-sans);
+      }
+
+      .ms.active {
+        border-color: var(--chart-1);
+        background: var(--accent-surface);
+      }
+
+      .ms-t {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--chart-1);
+      }
+
+      .ms-h {
+        font-size: 12px;
+        font-weight: 600;
+        margin: 2px 0;
+      }
+
+      .ms-p {
+        font-size: 11px;
+        color: var(--muted-foreground);
+        line-height: 1.35;
+      }
+
+      /* 6 Levers accordion/grid */
+      .levers {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .lever {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        overflow: hidden;
+      }
+
+      .lever-btn {
+        width: 100%;
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: var(--foreground);
+        font-family: var(--font-sans);
+        padding: 13px 16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        cursor: pointer;
+        text-align: left;
+      }
+
+      .lever-btn:hover {
+        background: var(--secondary);
+      }
+
+      .lever-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .lever-idx {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--accent-surface);
+        color: var(--foreground);
+        border: 1px solid var(--chart-1);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+
+      .lever-title {
+        font-size: 13.5px;
+        font-weight: 600;
+      }
+
+      .lever-stat {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--muted-foreground);
+        white-space: nowrap;
+      }
+
+      .lever-body {
+        display: none;
+        padding: 0 16px 14px 48px;
+        font-size: 12.5px;
+        color: var(--muted-foreground);
+        border-top: 1px solid var(--border);
+        padding-top: 12px;
+      }
+
+      .lever.open .lever-body {
+        display: block;
+      }
+
+      .lever-body ul {
+        margin: 0;
+        padding-left: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .lever-body strong {
+        color: var(--foreground);
+      }
+
+      .lever-body code {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        background: var(--code-background);
+        color: var(--foreground);
+        padding: 1px 4px;
+        border-radius: 4px;
+      }
+
+      /* Benchmark chart */
+      .bench-list {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .bench-row {
+        display: grid;
+        grid-template-columns: 205px minmax(0, 1fr) 108px;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .bench-name {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--foreground);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .bench-sub {
+        display: block;
+        font-size: 10.5px;
+        color: var(--muted-foreground);
+      }
+
+      .bench-track {
+        height: 18px;
+        background: var(--secondary);
+        border-radius: 5px;
+        overflow: hidden;
+        position: relative;
+        border: 1px solid var(--border);
+      }
+
+      .bench-fill {
+        height: 100%;
+        border-radius: 4px;
+        min-width: 3px;
+        transition: width 0.25s ease;
+      }
+
+      .bench-val {
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        font-weight: 600;
+        text-align: right;
+        color: var(--foreground);
+        white-space: nowrap;
+      }
+
+      .bench-hit {
+        font-size: 10px;
+        font-weight: 500;
+        color: var(--muted-foreground);
+        display: block;
+      }
+
+      .bench-hit.miss {
+        color: var(--destructive);
+        font-weight: 600;
+      }
+
+      /* Safety delays */
+      .delay-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      .delay-item {
+        background: var(--secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 10px 12px;
+      }
+
+      .delay-ms {
+        font-family: var(--font-mono);
+        font-size: 14px;
+        font-weight: 700;
+        color: var(--warning);
+      }
+
+      .delay-lbl {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--foreground);
+        margin-top: 2px;
+      }
+
+      .delay-why {
+        font-size: 11px;
+        color: var(--muted-foreground);
+        margin-top: 2px;
+      }
+
+      .callout {
+        background: var(--warning-surface);
+        border: 1px solid var(--warning);
+        border-radius: var(--radius);
+        padding: 14px 16px;
+        font-size: 12.5px;
+        color: var(--foreground);
+      }
+
+      .callout strong {
+        display: block;
+        margin-bottom: 4px;
+      }
+
+      /* Guard flow */
+      .flow {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        gap: 6px;
+      }
+
+      .flow-step {
+        background: var(--secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 10px 9px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .flow-n {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 700;
+        color: var(--chart-1);
+      }
+
+      .flow-t {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--foreground);
+        line-height: 1.25;
+      }
+
+      .flow-d {
+        font-size: 10.5px;
+        color: var(--muted-foreground);
+        line-height: 1.3;
+      }
+
+      /* Tables */
+      .table-wrap {
+        width: 100%;
+        overflow-x: auto;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+        min-width: 540px;
+      }
+
+      th,
+      td {
+        text-align: left;
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }
+
+      th {
+        font-weight: 600;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted-foreground);
+        background: var(--secondary);
+      }
+
+      td code {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        background: var(--code-background);
+        padding: 1px 4px;
+        border-radius: 4px;
+      }
+
+      tr:last-child td {
+        border-bottom: 0;
+      }
+
+      .legend {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: 11px;
+        color: var(--muted-foreground);
+        margin-top: 8px;
+      }
+
+      .leg-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .leg-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 2px;
+        display: inline-block;
+      }
+
+      @media (max-width: 620px) {
+        .kpis {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .milestones,
+        .delay-grid {
+          grid-template-columns: 1fr;
+        }
+        .flow {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .bench-row {
+          grid-template-columns: 135px minmax(0, 1fr) 74px;
+          gap: 6px;
+        }
+        .lever-stat {
+          display: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <nav class="nav-bar" aria-label="Walkthrough sections">
+        <div class="tabs" role="tablist">
+          <button class="tab" role="tab" aria-selected="true" data-tab="arch">
+            <span class="tab-num">01</span>Architecture
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="voice">
+            <span class="tab-num">02</span>266 ms Voice
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="levers">
+            <span class="tab-num">03</span>Why It’s Fast
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="bench">
+            <span class="tab-num">04</span>Benchmarks
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="safety">
+            <span class="tab-num">05</span>Safety &amp; OS
+          </button>
+        </div>
+        <div class="step-controls">
+          <button class="step-btn" id="prevBtn" disabled>← Prev</button>
+          <button class="step-btn" id="nextBtn">Next →</button>
+        </div>
+      </nav>
+
+      <!-- TAB 1: ARCHITECTURE -->
+      <section class="panel active" id="panel-arch" role="tabpanel">
+        <div class="kpis">
+          <div class="kpi">
+            <span class="kpi-val">266 ms</span>
+            <span class="kpi-label">Warm scroll median</span>
+            <span class="kpi-sub">6 ms past 260 ms VAD pause</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-val">7.7 ms</span>
+            <span class="kpi-label">Overlay DOM update</span>
+            <span class="kpi-sub">p95: 10.1 ms (resident window)</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-val">5</span>
+            <span class="kpi-label">Runtime npm deps</span>
+            <span class="kpi-sub">koffi, ws, tesseract-wasm…</span>
+          </div>
+          <div class="kpi">
+            <span class="kpi-val">0</span>
+            <span class="kpi-label">Build / transpile step</span>
+            <span class="kpi-sub">Plain CJS · 104 app / 76 test</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Interactive System Map (v0.9.1)</h2>
+            <span class="card-hint">Trace a request or click any box</span>
+          </div>
+
+          <div class="pills" id="routePills">
+            <button class="pill active" data-route="none">All components</button>
+            <button class="pill" data-route="t1">Trace: “scroll down” (Tier 1)</button>
+            <button class="pill" data-route="t2">Trace: “point to Save” (Tier 2)</button>
+            <button class="pill" data-route="t3">Trace: “open the review” (Tier 3)</button>
+          </div>
+
+          <div class="svg-scroll">
+            <svg class="arch" viewBox="0 0 696 350" role="img" aria-label="Opensky architecture diagram">
+              <defs>
+                <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+                </marker>
+                <marker id="arr1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-2)" />
+                </marker>
+                <marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-1)" />
+                </marker>
+                <marker id="arr3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-3)" />
+                </marker>
+              </defs>
+
+              <!-- Edges (drawn behind nodes) -->
+              <!-- Bar -> Speech -->
+              <path class="edge" data-routes="t1 t2 t3" d="M 98 74 L 98 126" marker-end="url(#arr)" />
+              <!-- Capture -> Tier 3 (routed cleanly down the gap at x=372) -->
+              <path class="edge" data-routes="t3" d="M 285 74 L 285 96 L 372 96 L 372 204 L 388 204" marker-end="url(#arr)" />
+              <!-- Speech -> Tier 1 -->
+              <path class="edge" data-routes="t1 t2 t3" d="M 185 154 L 214 154" marker-end="url(#arr)" />
+              <!-- Tier 1 -> Tier 2 -->
+              <path class="edge" data-routes="t2" d="M 358 152 L 388 152" marker-end="url(#arr)" />
+              <!-- Tier 1 -> Tier 3 -->
+              <path class="edge" data-routes="t3" d="M 358 164 L 366 164 L 366 218 L 388 218" marker-end="url(#arr)" />
+              <!-- Speech -> Bundled Servers (Whisper) via channel y=246 -->
+              <path class="edge" data-routes="t1 t2 t3" d="M 98 182 L 98 246 L 604 246 L 604 282" marker-end="url(#arr)" />
+              <!-- Tier 1 -> Desktop Actuation -->
+              <path class="edge" data-routes="t1" d="M 254 182 L 254 222 L 112 222 L 112 282" marker-end="url(#arr)" />
+              <!-- Tier 2 -> AX Adapters (via gap at x=378) -->
+              <path class="edge" data-routes="t2" d="M 388 170 L 378 170 L 378 234 L 300 234 L 300 282" marker-end="url(#arr)" />
+              <!-- Tier 2 -> Overlay -->
+              <path class="edge" data-routes="t2" d="M 466 126 L 466 74" marker-end="url(#arr)" />
+              <!-- Tier 3 -> Guard -->
+              <path class="edge" data-routes="t3" d="M 544 210 L 568 210" marker-end="url(#arr)" />
+              <!-- Guard -> Review Panel -->
+              <path class="edge" data-routes="t3" d="M 627 176 L 627 74" marker-end="url(#arr)" />
+              <!-- Guard -> Desktop Actuation via bottom channel y=256 -->
+              <path class="edge" data-routes="t3" d="M 627 232 L 627 256 L 160 256 L 160 282" marker-end="url(#arr)" />
+              <!-- Tier 3 -> OCR Worker -->
+              <path class="edge" data-routes="t3" d="M 447 234 L 447 282" marker-end="url(#arr)" />
+
+              <!-- Layer labels with subtle backing pills so edges never obscure text -->
+              <text class="layer-lbl" x="10" y="16">1 · Sandboxed Renderers</text>
+              <rect x="6" y="102" width="290" height="16" rx="4" fill="var(--card)" />
+              <text class="layer-lbl" x="10" y="114">2 · Main Process (main.js) &amp; 3-Tier Router</text>
+              <rect x="6" y="261" width="318" height="16" rx="4" fill="var(--card)" />
+              <text class="layer-lbl" x="10" y="273">3 · Native Actuation, Workers &amp; Local Servers</text>
+
+              <!-- Row 1: Renderers -->
+              <g class="node" data-id="bar" data-routes="t1 t2 t3">
+                <rect class="box" x="10" y="26" width="190" height="48" />
+                <text class="nt" x="22" y="46">Floating Bar &amp; Mic</text>
+                <text class="ns" x="22" y="61">bar.js · audio.js (20ms PCM)</text>
+              </g>
+              <g class="node" data-id="capture" data-routes="t3">
+                <rect class="box" x="212" y="26" width="146" height="48" />
+                <text class="nt" x="224" y="46">Screen Capture</text>
+                <text class="ns" x="224" y="61">24fps · 1440px JPEG</text>
+              </g>
+              <g class="node" data-id="overlay" data-routes="t2">
+                <rect class="box" x="374" y="26" width="174" height="48" />
+                <text class="nt" x="386" y="46">Click-Through Overlay</text>
+                <text class="ns" x="386" y="61">overlay.js · 7.7ms DOM</text>
+              </g>
+              <g class="node" data-id="review" data-routes="t3">
+                <rect class="box" x="562" y="26" width="124" height="48" />
+                <text class="nt" x="574" y="46">Review Panel</text>
+                <text class="ns" x="574" y="61">controls/review.js</text>
+              </g>
+
+              <!-- Row 2: Main process -->
+              <g class="node" data-id="speech" data-routes="t1 t2 t3">
+                <rect class="box" x="10" y="126" width="175" height="56" />
+                <text class="nt" x="22" y="148">Speech VAD &amp; Buffer</text>
+                <text class="ns" x="22" y="163">speech.js · 13/18 blocks</text>
+                <text class="ns" x="22" y="174">speculative @ 120ms</text>
+              </g>
+              <g class="node" data-id="tier1" data-routes="t1 t2 t3">
+                <rect class="box" x="214" y="126" width="144" height="56" />
+                <text class="nt" x="226" y="148">Tier 1 · Local Parser</text>
+                <text class="ns" x="226" y="163">commands.js · phrases</text>
+                <text class="ns" x="226" y="174">workflows · numbers</text>
+              </g>
+              <g class="node" data-id="tier2" data-routes="t2">
+                <rect class="box" x="388" y="126" width="156" height="54" />
+                <text class="nt" x="400" y="147">Tier 2 · AX Pointing</text>
+                <text class="ns" x="400" y="162">guard.point() · map.js</text>
+                <text class="ns" x="400" y="173">zero screenshot</text>
+              </g>
+              <g class="node" data-id="tier3" data-routes="t3">
+                <rect class="box" x="388" y="190" width="156" height="44" />
+                <text class="nt" x="400" y="210">Tier 3 · AI Providers</text>
+                <text class="ns" x="400" y="224">Local · Live WS · Codex</text>
+              </g>
+              <g class="node" data-id="guard" data-routes="t3">
+                <rect class="box" x="568" y="176" width="118" height="56" />
+                <text class="nt" x="580" y="198">Guard &amp; Verify</text>
+                <text class="ns" x="580" y="213">controls/guard.js</text>
+                <text class="ns" x="580" y="224">patchMatches</text>
+              </g>
+
+              <!-- Row 3: Workers / Native / Servers -->
+              <g class="node" data-id="native" data-routes="t1 t3">
+                <rect class="box" x="10" y="282" width="204" height="54" />
+                <text class="nt" x="22" y="303">Desktop Actuation</text>
+                <text class="ns" x="22" y="317">native.js (koffi) · linux.js</text>
+                <text class="ns" x="22" y="328">pointer.js (borrowed cursor)</text>
+              </g>
+              <g class="node" data-id="ax" data-routes="t2">
+                <rect class="box" x="228" y="282" width="144" height="54" />
+                <text class="nt" x="240" y="303">AX Adapters</text>
+                <text class="ns" x="240" y="317">mac worker · Win UIA</text>
+                <text class="ns" x="240" y="328">Linux AT-SPI2</text>
+              </g>
+              <g class="node" data-id="ocr" data-routes="t3">
+                <rect class="box" x="386" y="282" width="122" height="54" />
+                <text class="nt" x="398" y="303">OCR Worker</text>
+                <text class="ns" x="398" y="317">label-worker.js</text>
+                <text class="ns" x="398" y="328">tesseract-wasm</text>
+              </g>
+              <g class="node" data-id="servers" data-routes="t1 t2 t3">
+                <rect class="box" x="522" y="282" width="164" height="54" />
+                <text class="nt" x="534" y="303">Bundled Servers</text>
+                <text class="ns" x="534" y="317">whisper-server (q5_1)</text>
+                <text class="ns" x="534" y="328">llama-server (2B Q4)</text>
+              </g>
+            </svg>
+          </div>
+
+          <div class="inspector" id="nodeInspector">
+            <div class="inspector-top">
+              <span class="inspector-title" id="insTitle">Select a component or trace above</span>
+              <span class="code-tag" id="insFile">app/main.js</span>
+            </div>
+            <p class="inspector-body" id="insBody">
+              Every backend shares one unified <code>desktop</code> tool using resolution-independent <code>[0, 1000]</code> coordinates, up to 8 ordered steps per batch, 14 actions, and a required <code>effect</code> risk tag. All windows run with <code>sandbox: true</code>, <code>contextIsolation: true</code>, and a narrow IPC allowlist in <code>preload.js</code>.
+            </p>
+            <div class="route-badges" id="insBadges"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: 266 MS VOICE PIPELINE -->
+      <section class="panel" id="panel-voice" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">How “Scroll down” Hits 266 ms</h2>
+            <span class="card-hint">t = 0 is delivery of the last loud 20 ms block</span>
+          </div>
+
+          <div class="pills" id="voicePills">
+            <button class="pill active" data-mode="overlap">Speculative overlap (266 ms)</button>
+            <button class="pill" data-mode="before">Before overlap (309–369 ms)</button>
+            <button class="pill" data-mode="resume">User resumes talking @ 180 ms</button>
+            <button class="pill" data-mode="remote">Remote path (no Whisper, 360 ms VAD)</button>
+          </div>
+
+          <div class="svg-scroll">
+            <svg class="timeline" id="tlSvg" viewBox="0 0 660 226" role="img" aria-label="Voice pipeline timeline"></svg>
+          </div>
+
+          <div class="scrubber-row" id="scrubberRow">
+            <label for="tSlider">t = <span id="tVal">120</span> ms</label>
+            <input type="range" id="tSlider" min="0" max="280" step="1" value="120" />
+            <span class="code-tag" id="tBlock">6 quiet blocks</span>
+          </div>
+
+          <div class="milestones" id="milestones"></div>
+        </div>
+
+        <div class="callout">
+          <strong>Key insight: 260 ms of the 266 ms is deliberate silence.</strong>
+          The energy-based VAD (<code>speech.js</code>) waits 13 quiet 20 ms blocks so a brief breath doesn’t split a sentence. By starting Whisper at block 6 (120 ms) and parking the bar at the same instant, transcription finishes <em>inside</em> the remaining 140 ms window—leaving only ~6 ms from end-of-pause to first changed pixel.
+        </div>
+      </section>
+
+      <!-- TAB 3: WHY IT'S FAST -->
+      <section class="panel" id="panel-levers" role="tabpanel">
+        <div class="levers" id="leverList"></div>
+      </section>
+
+      <!-- TAB 4: BENCHMARKS -->
+      <section class="panel" id="panel-bench" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Published Median Latencies (M3 Max)</h2>
+            <span class="card-hint">Bars measure different clocks—see subtitles</span>
+          </div>
+
+          <div class="pills" id="benchPills">
+            <button class="pill active" data-bmode="all">All tasks (scroll → vision)</button>
+            <button class="pill" data-bmode="local">Local vision · 7-control pointing</button>
+          </div>
+
+          <div class="bench-list" id="benchList"></div>
+
+          <div class="legend">
+            <span class="leg-item"><span class="leg-dot" style="background:var(--chart-2)"></span>Local (no LLM)</span>
+            <span class="leg-item"><span class="leg-dot" style="background:var(--chart-1)"></span>Live WebSocket</span>
+            <span class="leg-item"><span class="leg-dot" style="background:var(--chart-3)"></span>Local VLM (Ollama / Studio)</span>
+            <span class="leg-item"><span class="leg-dot" style="background:var(--chart-4)"></span>Cloud turn-based (Linux)</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Deliberate Safety &amp; Settle Delays</h2>
+            <span class="card-hint">Where milliseconds are intentionally spent</span>
+          </div>
+          <div class="delay-grid">
+            <div class="delay-item">
+              <div class="delay-ms">55 ms</div>
+              <div class="delay-lbl">Bar hide settle</div>
+              <div class="delay-why"><code>main.js:1650</code> — overlapped during VAD pause when speaking</div>
+            </div>
+            <div class="delay-item">
+              <div class="delay-ms">85 ms</div>
+              <div class="delay-lbl">Post-approval pause</div>
+              <div class="delay-why"><code>guard.js:248</code> — wait after user clicks Allow before re-check</div>
+            </div>
+            <div class="delay-item">
+              <div class="delay-ms">15 + 30 ms</div>
+              <div class="delay-lbl">Pointer borrow</div>
+              <div class="delay-why"><code>pointer.js:30,38</code> — hover settle before click, hold before restore</div>
+            </div>
+            <div class="delay-item">
+              <div class="delay-ms">120 ms</div>
+              <div class="delay-lbl">Win10 overlay fade</div>
+              <div class="delay-why"><code>pointer.js:69</code> — only when <code>setContentProtection</code> unsupported</div>
+            </div>
+            <div class="delay-item">
+              <div class="delay-ms">120 ms</div>
+              <div class="delay-lbl">Unchanged-frame retry</div>
+              <div class="delay-why"><code>guard.js:332</code> — second capture if first post-action frame matched</div>
+            </div>
+            <div class="delay-item">
+              <div class="delay-ms">≤ 600 ms</div>
+              <div class="delay-lbl">Click-settle loop</div>
+              <div class="delay-why"><code>guard.js:339</code> — up to 6×100 ms so focus-ring fades finish</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="callout">
+          <strong>Honest caveats on the 266 ms headline</strong>
+          Measured from the last loud 20 ms block of a <em>synthetic</em> clip to the first paint in a 500×352 <em>offscreen</em> Electron window on an M3 Max with a warm Whisper server. It excludes microphone hardware, OS input injection, physical display scanout, and never calls an LLM. Real visual/cloud turns take 1.1–3.5+ s (plus 0.83–3.47 s initial WebSocket connect on Gemini Live).
+        </div>
+      </section>
+
+      <!-- TAB 5: SAFETY & PLATFORM MATRIX -->
+      <section class="panel" id="panel-safety" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Guard Execution Pipeline</h2>
+            <span class="card-hint">controls/guard.js — no blind retries</span>
+          </div>
+          <div class="flow">
+            <div class="flow-step">
+              <span class="flow-n">STEP 1</span>
+              <span class="flow-t">Validate batch</span>
+              <span class="flow-d">Check all 1–8 steps, coords [0..1000], and schema upfront.</span>
+            </div>
+            <div class="flow-step">
+              <span class="flow-n">STEP 2</span>
+              <span class="flow-t">Risk &amp; consent</span>
+              <span class="flow-d"><code>matters</code> / <code>all</code> / <code>never</code>. Isolated Review window.</span>
+            </div>
+            <div class="flow-step">
+              <span class="flow-n">STEP 3</span>
+              <span class="flow-t">Re-check target</span>
+              <span class="flow-d">Verify <code>patchMatches</code> pixels &amp; AX control identity.</span>
+            </div>
+            <div class="flow-step">
+              <span class="flow-n">STEP 4</span>
+              <span class="flow-t">Takeover guard</span>
+              <span class="flow-d">Abort on Stop, typing, focus change, or epoch bump.</span>
+            </div>
+            <div class="flow-step">
+              <span class="flow-n">STEP 5</span>
+              <span class="flow-t">Actuate once</span>
+              <span class="flow-d">Native AX <code>press</code> or brief <code>Pointer.borrow()</code>.</span>
+            </div>
+            <div class="flow-step">
+              <span class="flow-n">STEP 6</span>
+              <span class="flow-t">Verify &amp; cache</span>
+              <span class="flow-d">Check screen diff; cache frame 180 ms via <code>takeFrame()</code>.</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Cross-Platform Stack</h2>
+            <span class="card-hint">macOS, Windows &amp; Linux</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Subsystem</th>
+                  <th>macOS</th>
+                  <th>Windows</th>
+                  <th>Linux</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Input injection</strong></td>
+                  <td><code>koffi</code> → Quartz <code>CGEvent*</code> (in-process)</td>
+                  <td><code>koffi</code> → <code>user32.dll</code> <code>SendInput</code></td>
+                  <td><code>execFile</code>: <code>xdotool</code>, Hyprland, GNOME portal</td>
+                </tr>
+                <tr>
+                  <td><strong>Accessibility</strong></td>
+                  <td><code>worker_threads</code> + <code>AXUIElement</code> + SAB abort (310 ms)</td>
+                  <td>Persistent PowerShell / .NET UIA (2000 ms)</td>
+                  <td>Python D-Bus AT-SPI2 helper (900 ms)</td>
+                </tr>
+                <tr>
+                  <td><strong>Shared pointer</strong></td>
+                  <td>Blue overlay + borrow cursor + hand-delta</td>
+                  <td>Blue overlay + <code>ClipCursor</code> pin + restore</td>
+                  <td>Single OS cursor (moving it takes over)</td>
+                </tr>
+                <tr>
+                  <td><strong>Overlay hiding</strong></td>
+                  <td><code>setContentProtection(true)</code></td>
+                  <td>Win11: content protection · Win10: 120 ms fade</td>
+                  <td>Bar hides before capture / compositor</td>
+                </tr>
+                <tr>
+                  <td><strong>Bundled servers</strong></td>
+                  <td><code>whisper-server</code> + <code>llama-server</code></td>
+                  <td>Both (+ <code>whisper-server-compat.exe</code>)</td>
+                  <td>None bundled (user-run Whisper / Ollama)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Model Providers</h2>
+            <span class="card-hint">Unified behind main.js connect()</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Provider</th>
+                  <th>Transport</th>
+                  <th>Latency Optimization</th>
+                  <th>Default Model</th>
+                  <th>File</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>On-device / Ollama / Studio</strong></td>
+                  <td>HTTP (loopback)</td>
+                  <td><code>think: false</code>, <code>max_tokens</code> 80/384, Q4_K_M</td>
+                  <td><code>qwen3-vl-2b</code></td>
+                  <td><code>local-vision.js</code></td>
+                </tr>
+                <tr>
+                  <td><strong>ChatGPT (Codex)</strong></td>
+                  <td>JSON-RPC stdio</td>
+                  <td>Warm on 1st keystroke, nav bypass, SHA-256 frame dedup, <code>effort: low</code></td>
+                  <td>Account catalog</td>
+                  <td><code>codex.js</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Gemini Live</strong></td>
+                  <td>WebSocket</td>
+                  <td>260 ms VAD, <code>NON_BLOCKING</code> tools, inline images, <code>sessionResumption</code>, OCR</td>
+                  <td><code>gemini-4-live</code></td>
+                  <td><code>gemini.js</code></td>
+                </tr>
+                <tr>
+                  <td><strong>OpenAI Realtime</strong></td>
+                  <td>WebSocket</td>
+                  <td>No deflate, 270 ms VAD, 350 ms prefetch, early <code>output_item.done</code></td>
+                  <td><code>gpt-realtime-2.1</code></td>
+                  <td><code>realtime.js</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Chat APIs</strong></td>
+                  <td>HTTP SSE</td>
+                  <td>Cancels stream reader immediately on completion</td>
+                  <td><code>gpt-6.1-terra</code> / etc.</td>
+                  <td><code>chat-completions.js</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      (function () {
+        // ---- Tabs & Stepper ----
+        const tabOrder = ["arch", "voice", "levers", "bench", "safety"];
+        const tabs = Array.from(document.querySelectorAll(".tab"));
+        const panels = Array.from(document.querySelectorAll(".panel"));
+        const prevBtn = document.getElementById("prevBtn");
+        const nextBtn = document.getElementById("nextBtn");
+        let activeTab = "arch";
+
+        function setTab(id) {
+          activeTab = id;
+          tabs.forEach((t) =>
+            t.setAttribute("aria-selected", t.dataset.tab === id ? "true" : "false"),
+          );
+          panels.forEach((p) =>
+            p.classList.toggle("active", p.id === "panel-" + id),
+          );
+          const idx = tabOrder.indexOf(id);
+          prevBtn.disabled = idx === 0;
+          nextBtn.disabled = idx === tabOrder.length - 1;
+        }
+
+        tabs.forEach((t) => t.addEventListener("click", () => setTab(t.dataset.tab)));
+        prevBtn.addEventListener("click", () => {
+          const i = tabOrder.indexOf(activeTab);
+          if (i > 0) setTab(tabOrder[i - 1]);
+        });
+        nextBtn.addEventListener("click", () => {
+          const i = tabOrder.indexOf(activeTab);
+          if (i < tabOrder.length - 1) setTab(tabOrder[i + 1]);
+        });
+
+        // ---- Tab 1: Architecture Map ----
+        const nodeInfo = {
+          bar: {
+            title: "Floating Bar & Microphone",
+            file: "app/bar.js · app/audio.js",
+            body: "Resident Electron BrowserWindow (show: false, backgroundThrottling: false). An AudioWorkletProcessor emits 20 ms mono PCM16 chunks at the provider’s native sample rate (16 or 24 kHz). Typing the very first character sends a 'warm' IPC message to pre-boot Codex.",
+          },
+          capture: {
+            title: "Screen Capture & Canvas",
+            file: "app/bar.js:454-530",
+            body: "Reuses one getDisplayMedia video track (24 fps) and a single shared <canvas> element. Full frames are scaled to at most 1440 px on the long edge and encoded as JPEG 0.78—avoiding per-screenshot OS subprocesses.",
+          },
+          overlay: {
+            title: "Click-Through Overlay",
+            file: "app/overlay.js · app/main.js:2186",
+            body: "Full-screen transparent, non-focusable window with setIgnoreMouseEvents(true) for drawing labels, boxes, lines, and Opensky’s blue pointer. Warm label submission to DOM update takes 7.7 ms median (10.1 ms p95).",
+          },
+          review: {
+            title: "Isolated Review Panel",
+            file: "app/controls/review.js:130",
+            body: "Separate BrowserWindow for action approvals (pay, delete, send, move, record, or all actions). Keeps consent isolated from the bar and enables setContentProtection(true). Paying and deleting require a click or key, never voice alone.",
+          },
+          speech: {
+            title: "Speech VAD & Prefix Buffer",
+            file: "app/speech.js",
+            body: "Energy-based voice activity detector processing 20 ms blocks with a 14-block prefix buffer so the first syllable isn’t clipped. Ends after 13 quiet blocks (260 ms) locally or 18 (360 ms) remotely. Launches speculative Whisper at pauseBlocks - 7 (120 ms).",
+          },
+          tier1: {
+            title: "Tier 1 · Local Command Parser",
+            file: "app/commands.js · app/workflows.js",
+            body: "Matches scroll, open, press, type, label, click, record, multilingual aliases (phrases.json), saved workflows, numbered control badges, and 15 s 'a little more' scroll follow-ups. Produces an action directly with zero screenshot or model call.",
+          },
+          tier2: {
+            title: "Tier 2 · Local Accessibility Pointing",
+            file: "app/controls/guard.js:165 · map.js",
+            body: "Handles 'point to X' by searching the active window’s accessibility snapshot and re-verifying the control identity before drawing a label on the overlay. Skips screenshots and vision models entirely.",
+          },
+          tier3: {
+            title: "Tier 3 · AI Providers",
+            file: "app/main.js:1630-1680",
+            body: "Routes complex requests to LocalVision (llama-server / Ollama / Studio), MiniCPM, Gemini Live, OpenAI Realtime, Codex app-server (ChatGPT), or OpenAI-compatible SSE chat APIs. All share one desktop tool schema ([0..1000]², ≤8 steps).",
+          },
+          guard: {
+            title: "Guard & Verification",
+            file: "app/controls/guard.js",
+            body: "Validates full batches upfront, runs AX snapshots off the critical path when shareControls is off, verifies pixel patches (patchMatches) and AX identity before input, checks for user takeover, and caches the post-action frame for 180 ms via takeFrame().",
+          },
+          native: {
+            title: "Desktop Actuation & Shared Pointer",
+            file: "app/native.js · app/linux.js · app/pointer.js",
+            body: "macOS and Windows bind Quartz CGEvent* and user32.dll SendInput once via koffi FFI—zero shell forks. Pointer.borrow() moves the real cursor for 15 ms hover + click + 30 ms, then restores it with hand-delta compensation. Linux uses unprivileged execFile helpers.",
+          },
+          ax: {
+            title: "Platform Accessibility Adapters",
+            file: "app/controls/platform.js · worker.js",
+            body: "Kept off Electron’s UI thread so hung apps never freeze Opensky. macOS runs a worker_threads worker with SharedArrayBuffer/Atomics synchronous cancellation (310 ms snapshot limit); Windows uses persistent PowerShell .NET UIA; Linux uses Python D-Bus AT-SPI2.",
+          },
+          ocr: {
+            title: "Persistent OCR Worker",
+            file: "app/pointing.js · app/label-worker.js",
+            body: "Runs tesseract-wasm in a reusable worker thread (700 ms timeout, 120 s idle eviction) with a summed-area table (Uint32Array) contrast mask to find white UI text on colored buttons. Started speculatively on Gemini Live transcript fragments.",
+          },
+          servers: {
+            title: "Bundled Local Servers",
+            file: "app/whisper.js · app/on-device.js",
+            body: "PackagedServer spawns whisper-server (ggml-base-q5_1.bin) and llama-server (Qwen3VL-2B-Instruct-Q4_K_M.gguf) on 127.0.0.1 with a random 16-byte secret path and stdin-pipe lifetime coupling. Whisper warms itself with 1 s of silence on start.",
+          },
+        };
+
+        const routeInfo = {
+          none: {
+            title: "All components",
+            file: "app/main.js",
+            body: "Every backend shares one unified desktop tool using resolution-independent [0, 1000] coordinates, up to 8 ordered steps per batch, 14 actions, and a required effect risk tag. Click any node above to inspect its module.",
+            badges: [],
+          },
+          t1: {
+            title: "Tier 1 · “scroll down” (266 ms warm median)",
+            file: "speech.js → commands.js → native.js",
+            body: "Audio streams in 20 ms blocks. At 120 ms of silence, Whisper runs speculatively. At 260 ms, 'scroll down' hits LocalCommands → { action: 'scroll', dy: 600 } and fires straight to koffi CGEvent / SendInput. Zero screenshot, zero LLM.",
+            badges: [
+              { t: "Whisper (overlapped)", c: "yes" },
+              { t: "Screenshot: NO", c: "no" },
+              { t: "LLM call: NO", c: "no" },
+              { t: "Approval: NO", c: "no" },
+            ],
+          },
+          t2: {
+            title: "Tier 2 · “point to Save” (local AX lookup)",
+            file: "speech.js → guard.point() → overlay.js",
+            body: "After transcription skips Tier 1, guard.point() queries the active window’s accessibility worker, re-verifies the exact matched control, and draws a label on the overlay window. No screenshot is captured or uploaded.",
+            badges: [
+              { t: "Whisper (overlapped)", c: "yes" },
+              { t: "AX worker: YES", c: "yes" },
+              { t: "Screenshot: NO", c: "no" },
+              { t: "LLM call: NO", c: "no" },
+            ],
+          },
+          t3: {
+            title: "Tier 3 · “open the review” (vision + action)",
+            file: "bar.js → provider → guard.js → native.js",
+            body: "Captures a 1440 px JPEG (or reuses the 180 ms cached frame), calls the active model (with optional AX hints and speculative OCR on Gemini Live), validates the batch in Guard, shows the Review panel if required, verifies patchMatches, executes via Pointer.borrow(), and checks for a visual change.",
+            badges: [
+              { t: "Screenshot: YES", c: "warn" },
+              { t: "LLM call: YES", c: "warn" },
+              { t: "Guard verify: YES", c: "yes" },
+              { t: "Review if sensitive", c: "yes" },
+            ],
+          },
+        };
+
+        const nodes = Array.from(document.querySelectorAll(".node"));
+        const edges = Array.from(document.querySelectorAll(".edge"));
+        const insTitle = document.getElementById("insTitle");
+        const insFile = document.getElementById("insFile");
+        const insBody = document.getElementById("insBody");
+        const insBadges = document.getElementById("insBadges");
+
+        function showInspector(data) {
+          insTitle.textContent = data.title;
+          insFile.textContent = data.file;
+          insBody.textContent = data.body;
+          insBadges.innerHTML = (data.badges || [])
+            .map((b) => `<span class="badge ${b.c}">${b.t}</span>`)
+            .join("");
+        }
+
+        function setRoute(route) {
+          document.querySelectorAll("#routePills .pill").forEach((p) =>
+            p.classList.toggle("active", p.dataset.route === route),
+          );
+          const marker =
+            route === "t1"
+              ? "url(#arr1)"
+              : route === "t2"
+                ? "url(#arr2)"
+                : route === "t3"
+                  ? "url(#arr3)"
+                  : "url(#arr)";
+          nodes.forEach((n) => {
+            n.classList.remove("selected", "hl-t1", "hl-t2", "hl-t3", "dim");
+            if (route === "none") return;
+            const list = (n.dataset.routes || "").split(" ");
+            if (list.includes(route)) n.classList.add("hl-" + route);
+            else n.classList.add("dim");
+          });
+          edges.forEach((e) => {
+            e.classList.remove("hl-t1", "hl-t2", "hl-t3", "dim");
+            if (route === "none") {
+              e.setAttribute("marker-end", "url(#arr)");
+              return;
+            }
+            const list = (e.dataset.routes || "").split(" ");
+            if (list.includes(route)) {
+              e.classList.add("hl-" + route);
+              e.setAttribute("marker-end", marker);
+            } else {
+              e.classList.add("dim");
+              e.setAttribute("marker-end", "url(#arr)");
+            }
+          });
+          showInspector(routeInfo[route]);
+        }
+
+        document.getElementById("routePills").addEventListener("click", (e) => {
+          const btn = e.target.closest(".pill");
+          if (btn) setRoute(btn.dataset.route);
+        });
+
+        nodes.forEach((n) => {
+          n.addEventListener("click", () => {
+            nodes.forEach((x) => x.classList.remove("selected"));
+            n.classList.add("selected");
+            showInspector(nodeInfo[n.dataset.id]);
+          });
+        });
+
+        // ---- Tab 2: Timeline Waterfall ----
+        const tlSvg = document.getElementById("tlSvg");
+        const tSlider = document.getElementById("tSlider");
+        const tVal = document.getElementById("tVal");
+        const tBlock = document.getElementById("tBlock");
+        const scrubberRow = document.getElementById("scrubberRow");
+        const milestonesEl = document.getElementById("milestones");
+        let voiceMode = "overlap";
+
+        const overlapMilestones = [
+          { t: 0, h: "Last loud block", p: "speech.js starts counting quiet 20 ms PCM16 blocks." },
+          { t: 120, h: "Block 6 · Speculate", p: "pauseBlocks - 7: fires Whisper early & calls prepare() to hide bar." },
+          { t: 175, h: "Bar settled", p: "55 ms settle delay finishes well before end-of-speech." },
+          { t: 229, h: "Whisper finishes", p: "~109 ms warm inference completes inside the pause window." },
+          { t: 260, h: "Block 13 · Commit", p: "Utterance ends. Cached transcript resolves immediately." },
+          { t: 266, h: "First changed pixel", p: "Dispatch at 260.5 ms; wheel paint at 266 ms median." },
+        ];
+
+        function renderTimeline(cursorMs) {
+          const maxMs = voiceMode === "remote" || voiceMode === "before" ? 420 : 300;
+          const x0 = 148;
+          const w = 486;
+          const sx = (ms) => x0 + (ms / maxMs) * w;
+          const step = maxMs > 300 ? 100 : 50;
+          let svg = "";
+
+          // Grid & axis
+          for (let m = 0; m <= maxMs; m += step) {
+            const x = sx(m);
+            svg += `<line class="tl-grid" x1="${x}" y1="22" x2="${x}" y2="196" />`;
+            svg += `<text class="tl-tick" x="${x}" y="212" text-anchor="middle">${m} ms</text>`;
+          }
+          svg += `<line class="tl-axis" x1="${x0}" y1="196" x2="${x0 + w}" y2="196" />`;
+
+          let rows = [];
+          if (voiceMode === "overlap") {
+            rows = [
+              { lbl: "VAD quiet count", bars: [{ s: 0, e: 260, c: "var(--chart-1)", t: "13 × 20 ms = 260 ms" }] },
+              { lbl: "Whisper (speculative)", bars: [{ s: 120, e: 229, c: "var(--chart-2)", t: "~109 ms (140 ms window)" }] },
+              { lbl: "Bar hide (prepare)", bars: [{ s: 120, e: 175, c: "var(--chart-5)", t: "55 ms" }] },
+              { lbl: "Parse & dispatch", bars: [{ s: 260, e: 264, c: "var(--chart-3)", out: "260.5 ms" }] },
+              { lbl: "Paint (60 fps)", bars: [{ s: 260.5, e: 266, c: "var(--chart-2)", out: "266 ms total" }] },
+            ];
+          } else if (voiceMode === "before") {
+            rows = [
+              { lbl: "VAD quiet count", bars: [{ s: 0, e: 260, c: "var(--chart-1)", t: "260 ms pause" }] },
+              { lbl: "Whisper (after pause)", bars: [{ s: 260, e: 369, c: "var(--chart-4)", t: "+109 ms" }, { s: 369, e: 369, c: "transparent", out: "369 ms" }] },
+              { lbl: "Repeat run (warm)", bars: [{ s: 260, e: 309, c: "var(--chart-2)", out: "309 ms" }] },
+              { lbl: "Cold 1st request", bars: [{ s: 260, e: 420, c: "var(--destructive)", t: "778 ms (off scale →)" }] },
+            ];
+          } else if (voiceMode === "resume") {
+            rows = [
+              { lbl: "VAD quiet count", bars: [{ s: 0, e: 180, c: "var(--chart-1)", t: "9 quiet" }, { s: 180, e: 280, c: "var(--chart-2)", t: "speech resumes" }] },
+              { lbl: "Whisper attempt #1", bars: [{ s: 120, e: 180, c: "var(--destructive)", t: "aborted" }] },
+              { lbl: "Retry budget", bars: [{ s: 180, e: 280, c: "var(--secondary)", out: "1 attempt left (max 2, ≤3 s)", stroke: "var(--border)" }] },
+              { lbl: "Actions / screenshot", bars: [{ s: 0, e: 280, c: "var(--secondary)", out: "none triggered", stroke: "var(--border)" }] },
+            ];
+          } else {
+            rows = [
+              { lbl: "VAD quiet count", bars: [{ s: 0, e: 360, c: "var(--chart-4)", t: "18 × 20 ms = 360 ms" }] },
+              { lbl: "Bar hide (prepare)", bars: [{ s: 220, e: 275, c: "var(--chart-5)", t: "55 ms" }] },
+              { lbl: "Speculative Whisper", bars: [{ s: 0, e: 360, c: "var(--secondary)", out: "disabled on remote path", stroke: "var(--border)" }] },
+              { lbl: "Send WAV + frame", bars: [{ s: 360, e: 420, c: "var(--chart-4)", t: "LLM →" }] },
+            ];
+          }
+
+          rows.forEach((r, i) => {
+            const y = 34 + i * 32;
+            svg += `<text class="tl-row-lbl" x="${x0 - 10}" y="${y + 15}" text-anchor="end">${r.lbl}</text>`;
+            r.bars.forEach((b) => {
+              const bx = sx(b.s);
+              const bw = Math.max(4, sx(b.e) - sx(b.s));
+              const st = b.stroke ? `stroke="${b.stroke}" stroke-width="1"` : "";
+              svg += `<rect x="${bx}" y="${y}" width="${bw}" height="21" rx="4" fill="${b.c}" ${st} />`;
+              if (b.t) {
+                svg += `<text class="tl-bar-lbl" x="${bx + 6}" y="${y + 14}">${b.t}</text>`;
+              }
+              if (b.out) {
+                const ox = b.stroke ? bx + 8 : bx + bw + 6;
+                svg += `<text class="tl-bar-lbl-out" x="${ox}" y="${y + 14}">${b.out}</text>`;
+              }
+            });
+          });
+
+          if (voiceMode === "overlap") {
+            const cx = sx(cursorMs);
+            svg += `<line x1="${cx}" y1="18" x2="${cx}" y2="198" stroke="var(--foreground)" stroke-width="1.5" />`;
+            svg += `<circle cx="${cx}" cy="18" r="3.5" fill="var(--foreground)" />`;
+          }
+
+          tlSvg.innerHTML = svg;
+        }
+
+        function updateMilestones(ms) {
+          tVal.textContent = ms;
+          const blocks = Math.min(13, Math.floor(ms / 20));
+          tBlock.textContent = ms >= 260 ? "13 blocks (done)" : `${blocks} quiet blocks`;
+          let best = 0;
+          overlapMilestones.forEach((m, i) => {
+            if (ms >= m.t) best = i;
+          });
+          milestonesEl.innerHTML = overlapMilestones
+            .map(
+              (m, i) => `<button class="ms ${i === best ? "active" : ""}" data-t="${m.t}">
+                <div class="ms-t">t = ${m.t} ms</div>
+                <div class="ms-h">${m.h}</div>
+                <div class="ms-p">${m.p}</div>
+              </button>`,
+            )
+            .join("");
+        }
+
+        milestonesEl.addEventListener("click", (e) => {
+          const btn = e.target.closest(".ms");
+          if (!btn) return;
+          const t = Number(btn.dataset.t);
+          tSlider.value = t;
+          updateMilestones(t);
+          renderTimeline(t);
+        });
+
+        tSlider.addEventListener("input", () => {
+          const t = Number(tSlider.value);
+          updateMilestones(t);
+          renderTimeline(t);
+        });
+
+        document.getElementById("voicePills").addEventListener("click", (e) => {
+          const btn = e.target.closest(".pill");
+          if (!btn) return;
+          voiceMode = btn.dataset.mode;
+          document.querySelectorAll("#voicePills .pill").forEach((p) =>
+            p.classList.toggle("active", p.dataset.mode === voiceMode),
+          );
+          const isOverlap = voiceMode === "overlap";
+          scrubberRow.style.display = isOverlap ? "flex" : "none";
+          milestonesEl.style.display = isOverlap ? "grid" : "none";
+          renderTimeline(Number(tSlider.value));
+        });
+
+        updateMilestones(120);
+        renderTimeline(120);
+
+        // ---- Tab 3: 6 Levers ----
+        const levers = [
+          {
+            title: "Aggressive local bypass",
+            stat: "0 screenshots · 0 LLM calls",
+            items: [
+              "<strong>Tier 1 parser:</strong> Exact commands, multilingual aliases, saved workflows, numbered controls, and 15 s <code>\"a little more\"</code> follow-ups bypass models completely (<code>commands.js</code>).",
+              "<strong>ChatGPT shortcut:</strong> <code>navigation()</code> in <code>codex.js:157</code> runs single scroll/open/shortcut steps locally even while signed into ChatGPT.",
+              "<strong>Local AX pointing:</strong> <code>guard.point()</code> locates controls via the accessibility tree without capturing a frame.",
+              "<strong>No-frame follow-ups &amp; early close:</strong> <code>conversation.js</code> answers meta-questions from text history; Gemini Live closes <code>single</code> commands without waiting for a narration round trip (<code>gemini.js:515</code>).",
+            ],
+          },
+          {
+            title: "Speculative transcription inside the VAD pause",
+            stat: "140 ms head start",
+            items: [
+              "<strong>Overlap:</strong> Local VAD waits 13 × 20 ms (260 ms), but launches Whisper at block 6 (<code>pauseBlocks - 7</code> = 120 ms) in <code>speech.js:118</code>.",
+              "<strong>Bar hide overlapped:</strong> <code>prepare()</code> parks the bar at the same instant, absorbing its 55 ms settle inside the silence window.",
+              "<strong>Bounded speculation:</strong> Capped at clips ≤ 3 s (150 blocks) and at most 2 attempts per utterance; <code>AbortController</code> discards the run if speech resumes.",
+            ],
+          },
+          {
+            title: "Pre-warming & keeping everything resident",
+            stat: "7.7 ms overlay · 90 s keep-alive",
+            items: [
+              "<strong>Resident Electron windows:</strong> <code>bar</code> and <code>overlay</code> stay loaded with <code>show: false</code> and <code>backgroundThrottling: false</code> (<code>main.js:2092</code>).",
+              "<strong>Whisper silence warm-up:</strong> <code>WhisperServer.warm()</code> transcribes 1 s of silence at startup to compile Metal/GPU shaders and load weights (<code>whisper.js:164</code>).",
+              "<strong>First-keystroke Codex warm:</strong> Typing the first character sends <code>warm</code> to spawn and initialize <code>codex app-server</code> while you finish typing (<code>bar.js:287</code>, <code>main.js:1862</code>).",
+              "<strong>90 s idle keep-alive &amp; persistent workers:</strong> Model connections survive 90 s after typed turns; <code>tesseract-wasm</code> (120 s TTL) and macOS AX workers stay warm; screen capture reuses one 24 fps <code>getDisplayMedia</code> stream and one <code>&lt;canvas&gt;</code>.",
+            ],
+          },
+          {
+            title: "Direct in-process native FFI",
+            stat: "0 subprocess forks (Mac/Win)",
+            items: [
+              "<strong>Bind once:</strong> <code>native.js</code> loads macOS Quartz (<code>CGEvent*</code>) and Windows <code>user32.dll</code> (<code>SendInput</code>, <code>SetCursorPos</code>, <code>ClipCursor</code>) via <code>koffi</code>.",
+              "<strong>No per-action shell:</strong> Avoids the 20–100+ ms overhead of spawning <code>osascript</code>, PowerShell, or Python on every click, scroll, or keypress.",
+              "<strong>Shared pointer:</strong> <code>Pointer.borrow()</code> lets users keep moving their mouse while Opensky briefly borrows the OS cursor and restores it with hand-delta compensation.",
+            ],
+          },
+          {
+            title: "Streaming, pipelining & deduplication",
+            stat: "180 ms frame cache · SHA-256 dedup",
+            items: [
+              "<strong>Frame reuse:</strong> <code>Guard.takeFrame()</code> caches the post-action verification frame for 180 ms so the next turn skips re-capture (<code>guard.js:198</code>).",
+              "<strong>Deduplication:</strong> Gemini’s <code>ScreenStream</code> skips identical frames; Codex hashes inline screenshots with SHA-256 (<code>frameHash</code>) and omits unchanged ones.",
+              "<strong>OpenAI Realtime:</strong> <code>perMessageDeflate: false</code>, 270 ms VAD, screenshot upload on <code>speech_started</code> + 350 ms local prefetch, and early tool dispatch on <code>response.output_item.done</code> (<code>realtime.js</code>).",
+              "<strong>Gemini Live:</strong> <code>NON_BLOCKING</code> tools, inline JPEGs attached to tool results, <code>contextWindowCompression</code> + idle <code>sessionResumption</code>, and speculative per-turn OCR on transcript fragments.",
+              "<strong>Non-blocking AX snapshot:</strong> <code>Guard.observe()</code> runs the accessibility read concurrently with LLM inference unless <code>shareControls</code> is enabled.",
+            ],
+          },
+          {
+            title: "Action batching & tight model budgets",
+            stat: "≤ 8 steps/call · thinking off",
+            items: [
+              "<strong>Batching:</strong> Up to 8 ordered actions per tool call (4 in strict on-device mode) cuts expensive screenshot round trips.",
+              "<strong>No wasted reasoning tokens:</strong> <code>enable_thinking: false</code> / <code>think: false</code> for local VLMs; <code>effort: \"low\"</code> for Codex and OpenAI Realtime.",
+              "<strong>Compact outputs &amp; payloads:</strong> <code>max_tokens: 80</code> for pointing, <code>384</code> for actions/answers; frames capped at 1440 px JPEG 0.78; quantized <code>q5_1</code> Whisper &amp; <code>Q4_K_M</code> Qwen3-VL 2B.",
+              "<strong>Immediate stream teardown:</strong> <code>chat-stream.js:75</code> cancels the SSE reader as soon as the reply finishes instead of waiting for trailing accounting frames.",
+            ],
+          },
+        ];
+
+        const leverList = document.getElementById("leverList");
+        leverList.innerHTML = levers
+          .map(
+            (l, i) => `<div class="lever ${i < 2 ? "open" : ""}">
+              <button class="lever-btn" aria-expanded="${i < 2 ? "true" : "false"}">
+                <span class="lever-left">
+                  <span class="lever-idx">${i + 1}</span>
+                  <span class="lever-title">${l.title}</span>
+                </span>
+                <span class="lever-stat">${l.stat}</span>
+              </button>
+              <div class="lever-body">
+                <ul>${l.items.map((x) => `<li>${x}</li>`).join("")}</ul>
+              </div>
+            </div>`,
+          )
+          .join("");
+
+        leverList.addEventListener("click", (e) => {
+          const btn = e.target.closest(".lever-btn");
+          if (!btn) return;
+          const card = btn.parentElement;
+          const open = card.classList.toggle("open");
+          btn.setAttribute("aria-expanded", String(open));
+        });
+
+        // ---- Tab 4: Benchmarks ----
+        const allBench = [
+          { name: "Overlay warm label", sub: "Submit → DOM update", ms: 7.7, fmt: "7.7 ms", hit: "p95 10.1 ms", c: "var(--chart-2)" },
+          { name: "Scroll · Whisper + ChatGPT", sub: "Last loud block → paint", ms: 266, fmt: "266 ms", hit: "10/10", c: "var(--chart-2)" },
+          { name: "Scroll · Whisper alone", sub: "Last loud block → paint", ms: 267, fmt: "267 ms", hit: "10/10", c: "var(--chart-2)" },
+          { name: "Scroll · no overlap (old)", sub: "Last loud block → action", ms: 369, fmt: "369 ms", hit: "repeat 309 ms", c: "var(--chart-2)" },
+          { name: "Qwen3-VL 2B · Ollama", sub: "In-memory PNG → point", ms: 1142, fmt: "1.14 s", hit: "7/7", c: "var(--chart-3)" },
+          { name: "Gemini 3.8 Live · OpenRouter", sub: "End of speech → action", ms: 1160, fmt: "1.16 s", hit: "4/4 (+3.47s conn)", c: "var(--chart-1)" },
+          { name: "Gemini 4 Live · Google AI", sub: "End of speech → action", ms: 1310, fmt: "1.31 s", hit: "4/4 (+0.83s conn)", c: "var(--chart-1)" },
+          { name: "GPT-6.3 Astra Fast · Linux", sub: "Real desktop, 6 tasks", ms: 3470, fmt: "3.47 s", hit: "first action", c: "var(--chart-4)" },
+        ];
+
+        const localBench = [
+          { name: "Qwen3-VL 2B · Ollama", sub: "1,074–1,164 ms (default)", ms: 1142, fmt: "1.14 s", hit: "7/7 hits", c: "var(--chart-2)" },
+          { name: "Gemma 3 4B · Ollama", sub: "1,411–1,652 ms", ms: 1576, fmt: "1.58 s", hit: "1/7 hits", miss: true, c: "var(--destructive)" },
+          { name: "Qwen4 35B-A3B · Studio", sub: "685–2,158 ms (4-bit MLX)", ms: 1772, fmt: "1.77 s", hit: "7/7 hits", c: "var(--chart-3)" },
+          { name: "Qwen3-VL 4B · Ollama", sub: "2,215–2,496 ms", ms: 2333, fmt: "2.33 s", hit: "7/7 hits", c: "var(--chart-3)" },
+          { name: "Qwen3-VL 8B · Ollama", sub: "3,811–5,192 ms", ms: 4937, fmt: "4.94 s", hit: "7/7 hits", c: "var(--chart-3)" },
+        ];
+
+        const benchList = document.getElementById("benchList");
+        function renderBench(mode) {
+          const data = mode === "all" ? allBench : localBench;
+          const max = Math.max(...data.map((d) => d.ms));
+          benchList.innerHTML = data
+            .map((d) => {
+              const pct = Math.max(0.8, (d.ms / max) * 100);
+              return `<div class="bench-row">
+                <div class="bench-name" title="${d.name}">${d.name}<span class="bench-sub">${d.sub}</span></div>
+                <div class="bench-track"><div class="bench-fill" style="width:${pct}%;background:${d.c}"></div></div>
+                <div class="bench-val">${d.fmt}<span class="bench-hit ${d.miss ? "miss" : ""}">${d.hit}</span></div>
+              </div>`;
+            })
+            .join("");
+        }
+
+        document.getElementById("benchPills").addEventListener("click", (e) => {
+          const btn = e.target.closest(".pill");
+          if (!btn) return;
+          document.querySelectorAll("#benchPills .pill").forEach((p) =>
+            p.classList.toggle("active", p === btn),
+          );
+          renderBench(btn.dataset.bmode);
+        });
+        renderBench("all");
+      })();
+    </script>
+  </body>
+</html>

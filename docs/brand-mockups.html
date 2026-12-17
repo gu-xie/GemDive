@@ -1,0 +1,2026 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GemDive · Visual Branding &amp; Identity Mockups</title>
+    <style>
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        font-family: var(--font-sans);
+        color: var(--foreground);
+        line-height: 1.48;
+        font-size: 14px;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .wrap {
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      /* GemDive brand theme variables (applied inside .brand-scope) */
+      .brand-scope[data-mood="sapphire"] {
+        --gd-bg: #0A1230;
+        --gd-bg-2: #0F1E54;
+        --gd-surface: #F1F7FF;
+        --gd-surface-2: #E2EEFF;
+        --gd-primary: #164BFF;
+        --gd-primary-ink: #FFFFFF;
+        --gd-accent: #43F0F7;
+        --gd-accent-ink: #0A1230;
+        --gd-ink: #0A1230;
+        --gd-ink-muted: #465475;
+        --gd-dock-bg: rgba(10, 18, 48, 0.86);
+        --gd-dock-border: rgba(67, 240, 247, 0.28);
+        --gd-dock-ink: #F1F7FF;
+        --gd-dock-muted: rgba(241, 247, 255, 0.68);
+        --gd-wall-dark: radial-gradient(ellipse at 85% 10%, rgba(67, 240, 247, 0.34), transparent 46%),
+          radial-gradient(ellipse at 18% 85%, rgba(22, 75, 255, 0.45), transparent 52%),
+          linear-gradient(135deg, #060B1E 0%, #0A1230 48%, #0E1F59 100%);
+        --gd-wall-light: radial-gradient(ellipse at 82% 8%, rgba(67, 240, 247, 0.32), transparent 45%),
+          radial-gradient(ellipse at 16% 88%, rgba(22, 75, 255, 0.18), transparent 50%),
+          linear-gradient(135deg, #F6FAFF 0%, #E7F1FF 52%, #D7E7FF 100%);
+        --gd-facet-1: #164BFF;
+        --gd-facet-2: #43F0F7;
+        --gd-facet-3: #0C2580;
+        --gd-stop: #FF4D5E;
+        --gd-warn: #F5B041;
+        --gd-ok: #2EE59D;
+      }
+
+      .brand-scope[data-mood="obsidian"] {
+        --gd-bg: #07090F;
+        --gd-bg-2: #111622;
+        --gd-surface: #F4F6FA;
+        --gd-surface-2: #E6EAF2;
+        --gd-primary: #2563EB;
+        --gd-primary-ink: #FFFFFF;
+        --gd-accent: #38BDF8;
+        --gd-accent-ink: #07090F;
+        --gd-ink: #0B0F1A;
+        --gd-ink-muted: #525B70;
+        --gd-dock-bg: rgba(11, 14, 22, 0.92);
+        --gd-dock-border: rgba(255, 255, 255, 0.14);
+        --gd-dock-ink: #F8FAFC;
+        --gd-dock-muted: rgba(248, 250, 252, 0.62);
+        --gd-wall-dark: radial-gradient(ellipse at 80% 15%, rgba(56, 189, 248, 0.2), transparent 42%),
+          linear-gradient(145deg, #05070B 0%, #0C1018 55%, #121826 100%);
+        --gd-wall-light: linear-gradient(145deg, #F8FAFC 0%, #EEF2F7 60%, #E2E8F0 100%);
+        --gd-facet-1: #1D4ED8;
+        --gd-facet-2: #38BDF8;
+        --gd-facet-3: #0F172A;
+        --gd-stop: #F43F5E;
+        --gd-warn: #F59E0B;
+        --gd-ok: #34D399;
+      }
+
+      .brand-scope[data-mood="daylight"] {
+        --gd-bg: #10204A;
+        --gd-bg-2: #1A3378;
+        --gd-surface: #FFFFFF;
+        --gd-surface-2: #EEF4FF;
+        --gd-primary: #164BFF;
+        --gd-primary-ink: #FFFFFF;
+        --gd-accent: #00D4E8;
+        --gd-accent-ink: #081533;
+        --gd-ink: #0D1B3E;
+        --gd-ink-muted: #4D5E82;
+        --gd-dock-bg: rgba(255, 255, 255, 0.88);
+        --gd-dock-border: rgba(22, 75, 255, 0.22);
+        --gd-dock-ink: #0A1230;
+        --gd-dock-muted: rgba(10, 18, 48, 0.62);
+        --gd-wall-dark: radial-gradient(ellipse at 78% 12%, rgba(0, 212, 232, 0.26), transparent 45%),
+          linear-gradient(135deg, #0C193D 0%, #142B66 55%, #1B3B8C 100%);
+        --gd-wall-light: radial-gradient(ellipse at 85% 5%, rgba(67, 240, 247, 0.28), transparent 44%),
+          radial-gradient(ellipse at 10% 90%, rgba(22, 75, 255, 0.14), transparent 50%),
+          linear-gradient(135deg, #FFFFFF 0%, #F1F7FF 55%, #E0ECFF 100%);
+        --gd-facet-1: #164BFF;
+        --gd-facet-2: #43F0F7;
+        --gd-facet-3: #1E40AF;
+        --gd-stop: #E11D48;
+        --gd-warn: #D97706;
+        --gd-ok: #059669;
+      }
+
+      /* Chrome / Navigation */
+      .nav-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 10px;
+      }
+
+      .tabs {
+        display: flex;
+        gap: 4px;
+        flex-wrap: wrap;
+        flex: 1 1 auto;
+      }
+
+      .tab {
+        appearance: none;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted-foreground);
+        font-family: var(--font-sans);
+        font-size: 12.5px;
+        font-weight: 500;
+        padding: 6px 10px;
+        border-radius: var(--radius);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+      }
+
+      .tab:hover {
+        color: var(--foreground);
+        background: var(--secondary);
+      }
+
+      .tab[aria-selected="true"] {
+        color: var(--foreground);
+        background: var(--card);
+        border-color: var(--border);
+        font-weight: 600;
+      }
+
+      .tab-num {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        color: var(--muted-foreground);
+      }
+
+      .tab[aria-selected="true"] .tab-num {
+        color: var(--chart-1);
+      }
+
+      .step-controls {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .step-btn {
+        appearance: none;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--foreground);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 500;
+        padding: 5px 9px;
+        border-radius: var(--radius);
+        cursor: pointer;
+      }
+
+      .step-btn:hover:not(:disabled) {
+        background: var(--secondary);
+      }
+
+      .step-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+
+      .panel {
+        display: none;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .panel.active {
+        display: flex;
+      }
+
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 16px;
+      }
+
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 12px;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+
+      .card-hint {
+        font-size: 11.5px;
+        color: var(--muted-foreground);
+      }
+
+      .pills {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .pill {
+        appearance: none;
+        border: 1px solid var(--border);
+        background: var(--secondary);
+        color: var(--secondary-foreground);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 500;
+        padding: 5px 10px;
+        border-radius: 999px;
+        cursor: pointer;
+        transition: all 0.12s ease;
+      }
+
+      .pill:hover {
+        border-color: var(--ring);
+      }
+
+      .pill.active {
+        background: var(--accent-surface);
+        border-color: var(--chart-1);
+        color: var(--foreground);
+        font-weight: 600;
+      }
+
+      /* TAB 1: BRAND HERO */
+      .hero-stage {
+        position: relative;
+        border-radius: calc(var(--radius) - 2px);
+        overflow: hidden;
+        background: var(--gd-bg);
+        padding: 28px 28px 24px;
+        color: #F1F7FF;
+        min-height: 184px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        isolation: isolate;
+      }
+
+      .hero-facets {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        z-index: -1;
+        pointer-events: none;
+      }
+
+      .hero-logo {
+        height: 44px;
+        width: auto;
+        display: block;
+      }
+
+      .hero-tag {
+        margin: 10px 0 0;
+        font-size: 16px;
+        font-weight: 400;
+        color: rgba(241, 247, 255, 0.86);
+        letter-spacing: -0.01em;
+      }
+
+      .hero-desc {
+        margin: 10px 0 0;
+        max-width: 420px;
+        font-size: 12px;
+        color: rgba(241, 247, 255, 0.66);
+      }
+
+      .sig-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 10px;
+      }
+
+      .sig-box {
+        border-radius: calc(var(--radius) - 2px);
+        padding: 18px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        border: 1px solid var(--border);
+      }
+
+      .sig-box.light {
+        background: #FFFFFF;
+        color: #0A1230;
+      }
+
+      .sig-box.dark {
+        background: var(--gd-bg);
+        color: #F1F7FF;
+      }
+
+      .sig-lbl {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        opacity: 0.62;
+      }
+
+      .sig-img {
+        height: 30px;
+        width: auto;
+        align-self: flex-start;
+      }
+
+      .swatches {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      .swatch {
+        appearance: none;
+        border: 1px solid var(--border);
+        border-radius: calc(var(--radius) - 2px);
+        overflow: hidden;
+        padding: 0;
+        text-align: left;
+        cursor: pointer;
+        background: var(--secondary);
+        font-family: var(--font-sans);
+      }
+
+      .swatch-color {
+        height: 58px;
+        padding: 8px 10px;
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 600;
+      }
+
+      .swatch-meta {
+        padding: 8px 10px;
+        background: var(--secondary);
+        color: var(--foreground);
+      }
+
+      .swatch-name {
+        font-size: 12px;
+        font-weight: 600;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+
+      .swatch-hex {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--muted-foreground);
+      }
+
+      .swatch-use {
+        font-size: 10.5px;
+        color: var(--muted-foreground);
+        margin-top: 2px;
+      }
+
+      .type-grid {
+        display: grid;
+        grid-template-columns: 1.3fr 1fr;
+        gap: 12px;
+      }
+
+      .type-box {
+        background: var(--secondary);
+        border: 1px solid var(--border);
+        border-radius: calc(var(--radius) - 2px);
+        padding: 12px 14px;
+      }
+
+      .type-sample {
+        font-size: 22px;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+        margin: 4px 0;
+      }
+
+      .type-mono {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--foreground);
+        margin: 6px 0 4px;
+      }
+
+      /* TAB 2: DESKTOP MOCKUP */
+      .desktop-frame {
+        position: relative;
+        height: 418px;
+        border-radius: calc(var(--radius) + 2px);
+        overflow: hidden;
+        background: var(--gd-wall-dark);
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        user-select: none;
+      }
+
+      .desktop-frame.light-wall {
+        background: var(--gd-wall-light);
+      }
+
+      .menubar {
+        height: 26px;
+        padding: 0 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        font-weight: 500;
+        background: rgba(10, 18, 48, 0.56);
+        color: #F1F7FF;
+        backdrop-filter: blur(10px);
+        z-index: 4;
+      }
+
+      .desktop-frame.light-wall .menubar {
+        background: rgba(255, 255, 255, 0.72);
+        color: #0A1230;
+        border-bottom: 1px solid rgba(10, 18, 48, 0.08);
+      }
+
+      .mb-left,
+      .mb-right {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .mb-item {
+        opacity: 0.85;
+      }
+
+      .mb-item.bold {
+        font-weight: 700;
+        opacity: 1;
+      }
+
+      .mb-gd {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 6px;
+        border-radius: 5px;
+        background: rgba(22, 75, 255, 0.25);
+        font-size: 10.5px;
+        font-weight: 600;
+      }
+
+      .desktop-frame.light-wall .mb-gd {
+        background: rgba(22, 75, 255, 0.12);
+        color: #164BFF;
+      }
+
+      .mb-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--gd-accent);
+      }
+
+      .mb-dot.acting {
+        background: var(--gd-primary);
+        box-shadow: 0 0 0 3px rgba(67, 240, 247, 0.35);
+      }
+
+      .mb-dot.paused {
+        background: var(--gd-warn);
+      }
+
+      .mb-dot.idle {
+        opacity: 0.45;
+      }
+
+      .app-win {
+        position: relative;
+        width: 82%;
+        max-width: 540px;
+        margin: 18px auto 0;
+        background: #FFFFFF;
+        color: #0F172A;
+        border-radius: 10px;
+        box-shadow: 0 18px 48px rgba(4, 9, 28, 0.42);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        overflow: hidden;
+        font-size: 12px;
+        z-index: 2;
+      }
+
+      .win-bar {
+        height: 32px;
+        padding: 0 12px;
+        background: #F4F7FB;
+        border-bottom: 1px solid #E2E8F0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .tl-dots {
+        display: flex;
+        gap: 5px;
+      }
+
+      .tl-dots i {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        display: block;
+      }
+
+      .win-url {
+        flex: 1;
+        text-align: center;
+        background: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        border-radius: 5px;
+        padding: 2px 10px;
+        font-size: 10.5px;
+        color: #64748B;
+        font-family: var(--font-mono);
+      }
+
+      .win-body {
+        padding: 14px 16px 16px;
+        position: relative;
+      }
+
+      .win-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+
+      .win-h {
+        font-weight: 700;
+        font-size: 13.5px;
+        color: #0A1230;
+      }
+
+      .win-filters {
+        display: flex;
+        gap: 6px;
+      }
+
+      .wf {
+        font-size: 11px;
+        padding: 3px 9px;
+        border-radius: 6px;
+        border: 1px solid #CBD5E1;
+        background: #FFFFFF;
+        color: #334155;
+        font-weight: 500;
+        transition: all 0.2s ease;
+      }
+
+      .wf.target-ring {
+        border-color: var(--gd-primary);
+        box-shadow: 0 0 0 3px rgba(22, 75, 255, 0.26);
+        background: #EEF4FF;
+        color: #0A1230;
+        font-weight: 600;
+      }
+
+      .wf.selected {
+        background: var(--gd-primary);
+        border-color: var(--gd-primary);
+        color: #FFFFFF;
+      }
+
+      .inv-row {
+        display: grid;
+        grid-template-columns: 78px 1fr 78px 66px;
+        padding: 7px 8px;
+        border-bottom: 1px solid #EEF2F7;
+        font-size: 11.5px;
+        align-items: center;
+      }
+
+      .inv-row.hdr {
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #64748B;
+        font-weight: 600;
+        padding-top: 2px;
+      }
+
+      .inv-row:last-child {
+        border-bottom: 0;
+      }
+
+      .inv-tag {
+        font-size: 10px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 999px;
+        width: fit-content;
+      }
+
+      .inv-tag.late {
+        background: #FEE2E2;
+        color: #B91C1C;
+      }
+
+      .inv-tag.paid {
+        background: #DCFCE7;
+        color: #15803D;
+      }
+
+      .inv-tag.soon {
+        background: #FEF3C7;
+        color: #B45309;
+      }
+
+      .search-box {
+        margin-top: 10px;
+        border: 1px solid #CBD5E1;
+        border-radius: 6px;
+        padding: 6px 9px;
+        font-size: 11px;
+        color: #64748B;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        background: #F8FAFC;
+      }
+
+      .search-box.typing {
+        border-color: var(--gd-primary);
+        box-shadow: 0 0 0 3px rgba(22, 75, 255, 0.22);
+        background: #FFFFFF;
+        color: #0A1230;
+      }
+
+      .caret {
+        display: inline-block;
+        width: 1.5px;
+        height: 12px;
+        background: var(--gd-primary);
+        vertical-align: -2px;
+        margin-left: 1px;
+        animation: blink 0.9s steps(1) infinite;
+      }
+
+      @keyframes blink {
+        50% { opacity: 0; }
+      }
+
+      /* Animated GemDive cursor */
+      .gd-cursor-wrap {
+        position: absolute;
+        left: 332px;
+        top: 146px;
+        z-index: 6;
+        pointer-events: none;
+        display: flex;
+        align-items: flex-start;
+        gap: 3px;
+        transition: left 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+          top 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+          opacity 0.2s ease,
+          transform 0.2s ease;
+      }
+
+      .gd-cursor-wrap.hidden-cur {
+        opacity: 0;
+        transform: scale(0.85);
+      }
+
+      .gd-cursor-img {
+        width: 28px;
+        height: 28px;
+        filter: drop-shadow(0 3px 6px rgba(4, 9, 28, 0.4));
+      }
+
+      .gd-cursor-pill {
+        margin-top: 16px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 600;
+        background: var(--gd-primary);
+        color: #FFFFFF;
+        box-shadow: 0 4px 12px rgba(22, 75, 255, 0.42);
+        white-space: nowrap;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .gd-cursor-pill.glacier {
+        background: var(--gd-accent);
+        color: var(--gd-accent-ink);
+        box-shadow: 0 4px 12px rgba(67, 240, 247, 0.35);
+      }
+
+      .gd-cursor-pill.paused {
+        background: var(--gd-warn);
+        color: #0A1230;
+        box-shadow: 0 4px 12px rgba(245, 176, 65, 0.35);
+      }
+
+      .gd-pulse {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+
+      /* Floating Command Dock */
+      .gd-dock {
+        position: absolute;
+        left: 50%;
+        bottom: 16px;
+        transform: translateX(-50%);
+        width: min(92%, 500px);
+        background: var(--gd-dock-bg);
+        border: 1px solid var(--gd-dock-border);
+        color: var(--gd-dock-ink);
+        backdrop-filter: blur(18px);
+        border-radius: 999px;
+        padding: 7px 8px 7px 14px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        box-shadow: 0 14px 36px rgba(4, 9, 28, 0.45);
+        z-index: 5;
+      }
+
+      .wave {
+        display: inline-flex;
+        align-items: center;
+        gap: 2.5px;
+        height: 20px;
+        width: 24px;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+
+      .wave i {
+        display: block;
+        width: 2.5px;
+        height: 6px;
+        border-radius: 2px;
+        background: var(--gd-accent);
+        transition: height 0.2s ease, opacity 0.2s ease;
+      }
+
+      .wave.live i {
+        animation: eq 0.9s ease-in-out infinite;
+      }
+
+      .wave.live i:nth-child(2) { animation-delay: 0.15s; }
+      .wave.live i:nth-child(3) { animation-delay: 0.3s; }
+      .wave.live i:nth-child(4) { animation-delay: 0.45s; }
+      .wave.live i:nth-child(5) { animation-delay: 0.2s; }
+
+      .wave.idle i {
+        height: 4px;
+        opacity: 0.45;
+      }
+
+      .wave.paused i {
+        height: 4px;
+        background: var(--gd-warn);
+      }
+
+      @keyframes eq {
+        0%, 100% { height: 5px; }
+        50% { height: 18px; }
+      }
+
+      .dock-copy {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .dock-mode {
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--gd-accent);
+        display: block;
+        line-height: 1.1;
+      }
+
+      .brand-scope[data-mood="daylight"] .dock-mode {
+        color: var(--gd-primary);
+      }
+
+      .dock-text {
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: block;
+      }
+
+      .dock-stop {
+        appearance: none;
+        border: 0;
+        background: var(--gd-stop);
+        color: #FFFFFF;
+        font-family: var(--font-sans);
+        font-size: 11px;
+        font-weight: 700;
+        padding: 6px 12px;
+        border-radius: 999px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+
+      .dock-stop.muted {
+        background: rgba(148, 163, 184, 0.25);
+        color: var(--gd-dock-ink);
+      }
+
+      .state-note {
+        margin-top: 10px;
+        padding: 10px 13px;
+        border-radius: var(--radius);
+        background: var(--secondary);
+        border: 1px solid var(--border);
+        font-size: 12.5px;
+        color: var(--muted-foreground);
+      }
+
+      .state-note strong {
+        color: var(--foreground);
+      }
+
+      /* TAB 3: APP SURFACES */
+      .surfaces-grid {
+        display: grid;
+        grid-template-columns: 1.15fr 0.85fr;
+        gap: 12px;
+        align-items: start;
+      }
+
+      .mock-sheet {
+        background: #FFFFFF;
+        color: #0A1230;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        box-shadow: 0 12px 30px rgba(4, 9, 28, 0.16);
+        overflow: hidden;
+        font-size: 12px;
+      }
+
+      .sheet-top {
+        padding: 12px 14px;
+        background: #F1F7FF;
+        border-bottom: 1px solid #DCE7F8;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .sheet-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-weight: 700;
+        font-size: 12px;
+      }
+
+      .sheet-brand img {
+        width: 18px;
+        height: 18px;
+      }
+
+      .risk-pill {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 700;
+        text-transform: uppercase;
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: #FEE2E2;
+        color: #B91C1C;
+      }
+
+      .risk-pill.send {
+        background: #DBEAFE;
+        color: #1D4ED8;
+      }
+
+      .sheet-body {
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .sheet-q {
+        font-size: 14px;
+        font-weight: 700;
+        margin: 0;
+      }
+
+      .sheet-crop {
+        border: 1px dashed #94A3B8;
+        background: #F8FAFC;
+        border-radius: 8px;
+        padding: 10px 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11.5px;
+      }
+
+      .crop-btn {
+        background: #164BFF;
+        color: #FFFFFF;
+        font-weight: 600;
+        padding: 5px 11px;
+        border-radius: 6px;
+        font-size: 11px;
+        box-shadow: 0 0 0 3px rgba(22, 75, 255, 0.25);
+      }
+
+      .sheet-quote {
+        font-size: 11.5px;
+        color: #334155;
+        background: #F1F7FF;
+        border-left: 3px solid #164BFF;
+        padding: 7px 10px;
+        border-radius: 0 6px 6px 0;
+      }
+
+      .sheet-rule {
+        font-size: 10.5px;
+        color: #64748B;
+        font-family: var(--font-mono);
+      }
+
+      .sheet-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 2px;
+      }
+
+      .sa-btn {
+        font-size: 11.5px;
+        font-weight: 600;
+        padding: 6px 12px;
+        border-radius: 7px;
+        border: 1px solid #CBD5E1;
+        background: #FFFFFF;
+        color: #0A1230;
+      }
+
+      .sa-btn.primary {
+        background: #164BFF;
+        border-color: #164BFF;
+        color: #FFFFFF;
+      }
+
+      .popover {
+        background: var(--gd-bg);
+        color: #F1F7FF;
+        border-radius: 12px;
+        border: 1px solid rgba(67, 240, 247, 0.22);
+        padding: 12px;
+        font-size: 11.5px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        box-shadow: 0 12px 30px rgba(4, 9, 28, 0.34);
+      }
+
+      .pop-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .pop-modes {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 4px;
+        background: rgba(255, 255, 255, 0.06);
+        padding: 3px;
+        border-radius: 8px;
+      }
+
+      .pm {
+        text-align: center;
+        padding: 5px 4px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 600;
+        color: rgba(241, 247, 255, 0.68);
+      }
+
+      .pm.on {
+        background: var(--gd-primary);
+        color: #FFFFFF;
+      }
+
+      .pop-models {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        padding: 8px 0;
+      }
+
+      .pm-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+      }
+
+      .pm-status {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        color: var(--gd-accent);
+      }
+
+      .pm-status.dim {
+        color: rgba(241, 247, 255, 0.5);
+      }
+
+      .pop-foot {
+        display: flex;
+        justify-content: space-between;
+        font-size: 10.5px;
+        color: rgba(241, 247, 255, 0.6);
+        font-family: var(--font-mono);
+      }
+
+      .onboard {
+        position: relative;
+        border-radius: 12px;
+        overflow: hidden;
+        background: var(--gd-bg);
+        color: #F1F7FF;
+        padding: 20px 22px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+        isolation: isolate;
+      }
+
+      .onboard-cta {
+        background: var(--gd-primary);
+        color: #FFFFFF;
+        font-weight: 600;
+        font-size: 12.5px;
+        padding: 9px 16px;
+        border-radius: 8px;
+        border: 0;
+        white-space: nowrap;
+      }
+
+      /* TAB 4: CURSOR & ICONS */
+      .cur-matrix {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+      }
+
+      .cur-surface {
+        border-radius: 10px;
+        padding: 14px;
+        border: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .cur-surface.light {
+        background: #F1F7FF;
+        color: #0A1230;
+      }
+
+      .cur-surface.dark {
+        background: #0A1230;
+        color: #F1F7FF;
+      }
+
+      .cur-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .cur-sample {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        position: relative;
+      }
+
+      .hotspot-dot {
+        position: absolute;
+        left: 1px;
+        top: 1px;
+        width: 5px;
+        height: 5px;
+        border-radius: 50%;
+        background: #FF4D5E;
+        box-shadow: 0 0 0 2px #FFFFFF;
+        display: none;
+      }
+
+      .show-hotspot .hotspot-dot {
+        display: block;
+      }
+
+      .cur-name {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        opacity: 0.72;
+      }
+
+      .dock-preview {
+        background: var(--gd-wall-dark);
+        border-radius: 10px;
+        padding: 18px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .mac-dock {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 14px;
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.14);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        backdrop-filter: blur(14px);
+      }
+
+      .dock-tile {
+        width: 44px;
+        height: 44px;
+        border-radius: 11px;
+        background: rgba(255, 255, 255, 0.18);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 18px;
+        color: rgba(255, 255, 255, 0.7);
+      }
+
+      .dock-tile.gd {
+        background: transparent;
+        position: relative;
+      }
+
+      .dock-tile.gd img {
+        width: 46px;
+        height: 46px;
+        filter: drop-shadow(0 4px 10px rgba(4, 9, 28, 0.45));
+      }
+
+      .dock-tile.gd::after {
+        content: "";
+        position: absolute;
+        bottom: -6px;
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        background: #FFFFFF;
+      }
+
+      .icon-sizes {
+        display: flex;
+        align-items: flex-end;
+        gap: 18px;
+        flex-wrap: wrap;
+        margin-top: 12px;
+      }
+
+      .isz {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 5px;
+        font-family: var(--font-mono);
+        font-size: 10px;
+        color: var(--muted-foreground);
+      }
+
+      .mono-pair {
+        display: inline-flex;
+        gap: 8px;
+        align-items: center;
+      }
+
+      .mono-chip {
+        width: 34px;
+        height: 34px;
+        border-radius: 8px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 1px solid var(--border);
+      }
+
+      .mono-chip.l { background: #FFFFFF; }
+      .mono-chip.d { background: #0A1230; }
+
+      /* TAB 5: GITHUB */
+      .gh-card {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        overflow: hidden;
+        background: var(--secondary);
+      }
+
+      .gh-banner {
+        width: 100%;
+        height: auto;
+        display: block;
+      }
+
+      .gh-meta {
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .gh-repo {
+        font-weight: 700;
+        font-size: 13.5px;
+      }
+
+      .gh-desc {
+        font-size: 12px;
+        color: var(--muted-foreground);
+        margin: 0;
+      }
+
+      .gh-badges {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 6px;
+      }
+
+      .gh-badge {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--foreground);
+      }
+
+      .checklist {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        font-size: 12.5px;
+      }
+
+      .checklist li {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        color: var(--muted-foreground);
+      }
+
+      .checklist strong {
+        color: var(--foreground);
+      }
+
+      .checklist code {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        background: var(--code-background);
+        color: var(--foreground);
+        padding: 1px 4px;
+        border-radius: 4px;
+      }
+
+      .chk {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--chart-2);
+      }
+
+      .chk.todo {
+        color: var(--chart-1);
+      }
+
+      @media (max-width: 620px) {
+        .swatches {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .sig-grid,
+        .type-grid,
+        .surfaces-grid,
+        .cur-matrix {
+          grid-template-columns: 1fr;
+        }
+        .app-win {
+          width: 94%;
+        }
+        .inv-row {
+          grid-template-columns: 60px 1fr 64px 56px;
+          font-size: 10.5px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap brand-scope" id="scope" data-mood="sapphire">
+      <nav class="nav-bar" aria-label="Brand mockup sections">
+        <div class="tabs" role="tablist">
+          <button class="tab" role="tab" aria-selected="true" data-tab="brand">
+            <span class="tab-num">01</span>Identity
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="desktop">
+            <span class="tab-num">02</span>Desktop
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="surfaces">
+            <span class="tab-num">03</span>Surfaces
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="icons">
+            <span class="tab-num">04</span>Cursors
+          </button>
+          <button class="tab" role="tab" aria-selected="false" data-tab="github">
+            <span class="tab-num">05</span>GitHub
+          </button>
+        </div>
+        <div class="step-controls">
+          <button class="step-btn" id="prevBtn" disabled>← Prev</button>
+          <button class="step-btn" id="nextBtn">Next →</button>
+        </div>
+      </nav>
+
+      <!-- TAB 1: BRAND IDENTITY -->
+      <section class="panel active" id="panel-brand" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Visual Direction</h2>
+            <div class="pills" id="moodPills">
+              <button class="pill active" data-mood="sapphire">Sapphire Facet (Kit)</button>
+              <button class="pill" data-mood="obsidian">Obsidian Prism</button>
+              <button class="pill" data-mood="daylight">Daylight Glass</button>
+            </div>
+          </div>
+
+          <div class="hero-stage">
+            <svg class="hero-facets" viewBox="0 0 680 190" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+              <polygon points="400,0 680,0 680,100 565,78" fill="var(--gd-facet-1)" opacity="0.9" />
+              <polygon points="400,0 565,78 680,136 680,100" fill="var(--gd-facet-2)" opacity="0.78" />
+              <polygon points="565,78 680,136 680,190 595,190" fill="var(--gd-facet-3)" opacity="0.95" />
+              <polygon points="565,78 595,190 468,190" fill="var(--gd-facet-1)" opacity="0.72" />
+              <polygon points="400,0 565,78 468,190 360,190" fill="var(--gd-bg-2)" opacity="0.45" />
+            </svg>
+            <div>
+              <img class="hero-logo" src="../assets/brand/svg/gemdive-white.svg" alt="GemDive logo" />
+              <p class="hero-tag">Your computer, in conversation.</p>
+            </div>
+            <p class="hero-desc">
+              A voice-controlled desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it at any time.
+            </p>
+          </div>
+
+          <div class="sig-grid">
+            <div class="sig-box light">
+              <span class="sig-lbl">Light surface · gemdive-ink.svg</span>
+              <img class="sig-img" src="../assets/brand/svg/gemdive-ink.svg" alt="GemDive dark signature" />
+            </div>
+            <div class="sig-box dark">
+              <span class="sig-lbl">Dark surface · gemdive-white.svg</span>
+              <img class="sig-img" src="../assets/brand/svg/gemdive-white.svg" alt="GemDive white signature" />
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Color System</h2>
+            <span class="card-hint" id="copyHint">From assets/brand/ · click a swatch to copy hex</span>
+          </div>
+          <div class="swatches" id="swatchGrid">
+            <button class="swatch" data-hex="#0A1230">
+              <div class="swatch-color" style="background:#0A1230;color:#F1F7FF;"><span>AAA</span><span>17.4:1</span></div>
+              <div class="swatch-meta">
+                <div class="swatch-name">Midnight</div>
+                <div class="swatch-hex">#0A1230</div>
+                <div class="swatch-use">Text, dark surfaces</div>
+              </div>
+            </button>
+            <button class="swatch" data-hex="#164BFF">
+              <div class="swatch-color" style="background:#164BFF;color:#FFFFFF;"><span>AA</span><span>5.8:1</span></div>
+              <div class="swatch-meta">
+                <div class="swatch-name">Cobalt</div>
+                <div class="swatch-hex">#164BFF</div>
+                <div class="swatch-use">Active UI, cursor pill</div>
+              </div>
+            </button>
+            <button class="swatch" data-hex="#43F0F7">
+              <div class="swatch-color" style="background:#43F0F7;color:#0A1230;"><span>AAA</span><span>13.2:1</span></div>
+              <div class="swatch-meta">
+                <div class="swatch-name">Glacier</div>
+                <div class="swatch-hex">#43F0F7</div>
+                <div class="swatch-use">Live voice &amp; highlights</div>
+              </div>
+            </button>
+            <button class="swatch" data-hex="#F1F7FF">
+              <div class="swatch-color" style="background:#F1F7FF;color:#0A1230;border-bottom:1px solid #DCE7F8;"><span>AAA</span><span>17.4:1</span></div>
+              <div class="swatch-meta">
+                <div class="swatch-name">Frost</div>
+                <div class="swatch-hex">#F1F7FF</div>
+                <div class="swatch-use">Light backgrounds</div>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Typography &amp; Mark Rules</h2>
+            <span class="card-hint">Zero bundled webfont bloat</span>
+          </div>
+          <div class="type-grid">
+            <div class="type-box">
+              <span class="sig-lbl">UI &amp; Supporting Copy</span>
+              <div class="type-sample">Helvetica Neue / SF Pro</div>
+              <span class="card-hint">Paired with custom vector GemDive lettering (diamond-dotted <strong>i</strong> echoes the faceted cursor mark). Below 120 px width, use the mark alone.</span>
+            </div>
+            <div class="type-box">
+              <span class="sig-lbl">Telemetry &amp; Shortcuts</span>
+              <div class="type-mono">Menlo · ⌃ Space · Esc · (2, 2)</div>
+              <span class="card-hint">Used for keyboard chords, latency readouts, model state tags, and hotspot coordinates.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: DESKTOP & CURSOR MOCKUP -->
+      <section class="panel" id="panel-desktop" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <div class="pills" id="statePills">
+              <button class="pill" data-st="idle">Idle</button>
+              <button class="pill" data-st="listening">Listening (Talk)</button>
+              <button class="pill" data-st="watching">Watching (1 FPS)</button>
+              <button class="pill active" data-st="preview">Preview target</button>
+              <button class="pill" data-st="typing">Acting / Typing</button>
+              <button class="pill" data-st="paused">Paused / Takeover</button>
+            </div>
+            <button class="step-btn" id="wallToggle">Light wallpaper</button>
+          </div>
+
+          <div class="desktop-frame" id="deskFrame">
+            <div class="menubar">
+              <div class="mb-left">
+                <span class="mb-item bold"></span>
+                <span class="mb-item bold">Safari</span>
+                <span class="mb-item">File</span>
+                <span class="mb-item">Edit</span>
+                <span class="mb-item">View</span>
+              </div>
+              <div class="mb-right">
+                <span class="mb-gd">
+                  <img id="mbIcon" src="../assets/brand/svg/mark-white.svg" alt="" width="12" height="12" />
+                  <img id="mbIconInk" src="../assets/brand/svg/mark-ink.svg" alt="" width="12" height="12" hidden />
+                  <span class="mb-dot acting" id="mbDot"></span>
+                  <span id="mbLabel">Do</span>
+                </span>
+                <span class="mb-item">Thu 5:15 PM</span>
+              </div>
+            </div>
+
+            <div class="app-win">
+              <div class="win-bar">
+                <div class="tl-dots">
+                  <i style="background:#FF5F56"></i>
+                  <i style="background:#FFBD2E"></i>
+                  <i style="background:#27C93F"></i>
+                </div>
+                <div class="win-url">billing.acme.example/invoices</div>
+              </div>
+              <div class="win-body">
+                <div class="win-head">
+                  <span class="win-h">December Invoices</span>
+                  <div class="win-filters">
+                    <span class="wf" id="wfAll">All</span>
+                    <span class="wf target-ring" id="wfLate">Overdue</span>
+                    <span class="wf" id="wfSoon">Due soon</span>
+                  </div>
+                </div>
+                <div class="inv-row hdr"><span>ID</span><span>Client</span><span>Status</span><span style="text-align:right">Amount</span></div>
+                <div class="inv-row"><span>INV-1042</span><span>Northwind Labs</span><span><span class="inv-tag late">Overdue</span></span><span style="text-align:right">$1,420</span></div>
+                <div class="inv-row"><span>INV-1043</span><span>Kestrel Studio</span><span><span class="inv-tag soon">Due soon</span></span><span style="text-align:right">$860</span></div>
+                <div class="inv-row"><span>INV-1044</span><span>Cinder Works</span><span><span class="inv-tag late">Overdue</span></span><span style="text-align:right">$2,150</span></div>
+                <div class="inv-row"><span>INV-1045</span><span>Loomis Co.</span><span><span class="inv-tag paid">Paid</span></span><span style="text-align:right">$640</span></div>
+                <div class="search-box" id="searchBox">
+                  <span id="searchTxt">Filter by client or invoice…</span>
+                  <span style="font-size:10px;opacity:0.6;">⌘F</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="gd-cursor-wrap" id="gdCursor">
+              <img class="gd-cursor-img" src="../assets/brand/svg/cursor.svg" alt="GemDive cursor" />
+              <span class="gd-cursor-pill" id="gdPill"><span class="gd-pulse"></span><span id="gdPillTxt">Click “Overdue”</span></span>
+            </div>
+
+            <div class="gd-dock">
+              <div class="wave live" id="dockWave"><i></i><i></i><i></i><i></i><i></i></div>
+              <div class="dock-copy">
+                <span class="dock-mode" id="dockMode">Do · Previewing click</span>
+                <span class="dock-text" id="dockText">“Filtering to overdue December invoices…”</span>
+              </div>
+              <button class="dock-stop" id="dockStop">■ Stop · Esc</button>
+            </div>
+          </div>
+
+          <div class="state-note" id="stateNote"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: APP SURFACES -->
+      <section class="panel" id="panel-surfaces" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Isolated Consent Sheet &amp; Menu Bar Popover</h2>
+            <div class="pills" id="sheetPills">
+              <button class="pill active" data-sk="send">Send email</button>
+              <button class="pill" data-sk="pay">Pay $1,420</button>
+            </div>
+          </div>
+
+          <div class="surfaces-grid">
+            <div class="mock-sheet">
+              <div class="sheet-top">
+                <span class="sheet-brand">
+                  <img src="../assets/brand/svg/app-icon.svg" alt="" />
+                  GemDive · Review
+                </span>
+                <span class="risk-pill send" id="riskPill">effect: send</span>
+              </div>
+              <div class="sheet-body">
+                <p class="sheet-q" id="sheetQ">Send reply to Northwind Labs?</p>
+                <div class="sheet-crop">
+                  <span id="cropLabel">Target in Mail.app (1×)</span>
+                  <span class="crop-btn" id="cropBtn">Send</span>
+                </div>
+                <div class="sheet-quote" id="sheetQuote">
+                  “Hi team — following up on invoice INV-1042 ($1,420), now past due. Could you confirm payment timing?”
+                </div>
+                <span class="sheet-rule" id="sheetRule">Say “Allow” or click · re-checks pixel patch before click</span>
+                <div class="sheet-actions">
+                  <button class="sa-btn">Cancel</button>
+                  <button class="sa-btn primary" id="allowBtn">Allow once</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="popover">
+              <div class="pop-head">
+                <img src="../assets/brand/svg/gemdive-white.svg" alt="GemDive" height="16" />
+                <span style="font-family:var(--font-mono);font-size:10px;opacity:0.6;">v0.1 · Rust</span>
+              </div>
+              <div class="pop-modes">
+                <div class="pm">Talk</div>
+                <div class="pm">Watch</div>
+                <div class="pm on">Do</div>
+              </div>
+              <div class="pop-models">
+                <div class="pm-row">
+                  <span>Gemini Live Duplex 1</span>
+                  <span class="pm-status">● 1 FPS</span>
+                </div>
+                <div class="pm-row">
+                  <span>Gemini Decision 2</span>
+                  <span class="pm-status">● Ready</span>
+                </div>
+                <div class="pm-row">
+                  <span>Gemini 4 Hydrogen</span>
+                  <span class="pm-status dim">○ Standby</span>
+                </div>
+                <div class="pm-row">
+                  <span>Antigravity ACP</span>
+                  <span class="pm-status dim">○ Linked</span>
+                </div>
+              </div>
+              <div class="pop-foot">
+                <span>Toggle: ⌃ Space</span>
+                <span>Stop: Esc</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Onboarding Welcome Card</h2>
+            <span class="card-hint">First-launch Tauri window</span>
+          </div>
+          <div class="onboard">
+            <svg class="hero-facets" viewBox="0 0 680 120" preserveAspectRatio="xMaxYMid slice" aria-hidden="true">
+              <polygon points="480,0 680,0 680,75 590,55" fill="var(--gd-facet-1)" opacity="0.85" />
+              <polygon points="480,0 590,55 680,120 680,75" fill="var(--gd-facet-2)" opacity="0.7" />
+              <polygon points="590,55 680,120 530,120" fill="var(--gd-facet-3)" opacity="0.9" />
+            </svg>
+            <div>
+              <img src="../assets/brand/svg/gemdive-white.svg" alt="GemDive" height="28" style="display:block;margin-bottom:6px;" />
+              <div style="font-size:13.5px;font-weight:500;">Your computer, in conversation.</div>
+              <div style="font-size:11.5px;color:rgba(241,247,255,0.68);margin-top:2px;">Connect Gemini, grant macOS Accessibility &amp; Screen Recording, and try a spoken command.</div>
+            </div>
+            <button class="onboard-cta">Get started →</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: CURSOR & ICONS -->
+      <section class="panel" id="panel-icons" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Cursor States · Light vs. Dark Contrast</h2>
+            <button class="step-btn" id="hotspotBtn">Show (2, 2) hotspot</button>
+          </div>
+          <div class="cur-matrix" id="curMatrix">
+            <div class="cur-surface light" id="curLight"></div>
+            <div class="cur-surface dark" id="curDark"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">macOS Dock &amp; Icon Scale</h2>
+            <span class="card-hint">GemDive.icns · app-icon.svg · monochrome template marks</span>
+          </div>
+          <div class="dock-preview">
+            <div class="mac-dock">
+              <div class="dock-tile">☺</div>
+              <div class="dock-tile">◎</div>
+              <div class="dock-tile gd">
+                <img src="../assets/brand/svg/app-icon.svg" alt="GemDive app icon" />
+              </div>
+              <div class="dock-tile">✉</div>
+              <div class="dock-tile">&gt;_</div>
+            </div>
+          </div>
+          <div class="icon-sizes">
+            <div class="isz">
+              <img src="../assets/brand/svg/app-icon.svg" width="56" height="56" alt="" />
+              <span>56 px</span>
+            </div>
+            <div class="isz">
+              <img src="../assets/brand/svg/app-icon.svg" width="32" height="32" alt="" />
+              <span>32 px</span>
+            </div>
+            <div class="isz">
+              <img src="../assets/brand/svg/app-icon.svg" width="20" height="20" alt="" />
+              <span>20 px</span>
+            </div>
+            <div class="isz">
+              <div class="mono-pair">
+                <span class="mono-chip l"><img src="../assets/brand/svg/mark-ink.svg" width="16" height="16" alt="" /></span>
+                <span class="mono-chip d"><img src="../assets/brand/svg/mark-white.svg" width="16" height="16" alt="" /></span>
+              </div>
+              <span>Menu bar (16 px template)</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: GITHUB & REPO -->
+      <section class="panel" id="panel-github" role="tabpanel">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">GitHub Social Preview (1280 × 640)</h2>
+            <span class="card-hint">png/github-preview.png</span>
+          </div>
+          <div class="gh-card">
+            <img class="gh-banner" src="../assets/brand/png/github-preview.png" alt="GemDive GitHub social preview" />
+            <div class="gh-meta">
+              <span class="gh-repo">gu-xie/GemDive</span>
+              <p class="gh-desc">GemDive is a voice-controlled desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it at any time.</p>
+              <div class="gh-badges">
+                <span class="gh-badge">Rust + Tauri 2</span>
+                <span class="gh-badge">Gemini Live Duplex 1</span>
+                <span class="gh-badge">Decision 2</span>
+                <span class="gh-badge">macOS first</span>
+                <span class="gh-badge">MIT License</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Repo Prep Checklist</h2>
+            <span class="card-hint">Staged in GemDive/</span>
+          </div>
+          <ul class="checklist">
+            <li><span class="chk">[✓]</span><span><strong>Clone repository</strong> — <code>https://github.com/gu-xie/GemDive</code> cloned cleanly.</span></li>
+            <li><span class="chk">[✓]</span><span><strong>Stage brand assets</strong> — moved to <code>assets/brand/</code> (SVGs, PNGs, <code>GemDive.icns</code>, 1×/2× outlined cursors, social preview).</span></li>
+            <li><span class="chk">[✓]</span><span><strong>Rename architecture prototype</strong> — updated to GemDive at <code>docs/architecture.html</code> alongside <code>docs/brand-mockups.html</code>.</span></li>
+            <li><span class="chk todo">[ ]</span><span><strong>Install Rust toolchain</strong> — install <code>rustup</code> (<code>rustc</code> / <code>cargo</code> not yet present) and scaffold Tauri 2 workspace crates.</span></li>
+          </ul>
+        </div>
+      </section>
+    </div>
+
+    <script>
+      (function () {
+        const order = ["brand", "desktop", "surfaces", "icons", "github"];
+        const tabs = Array.from(document.querySelectorAll(".tab"));
+        const panels = Array.from(document.querySelectorAll(".panel"));
+        const prevBtn = document.getElementById("prevBtn");
+        const nextBtn = document.getElementById("nextBtn");
+        let curTab = "brand";
+
+        function setTab(id) {
+          curTab = id;
+          tabs.forEach((t) =>
+            t.setAttribute("aria-selected", t.dataset.tab === id ? "true" : "false"),
+          );
+          panels.forEach((p) => p.classList.toggle("active", p.id === "panel-" + id));
+          const i = order.indexOf(id);
+          prevBtn.disabled = i === 0;
+          nextBtn.disabled = i === order.length - 1;
+        }
+        tabs.forEach((t) => t.addEventListener("click", () => setTab(t.dataset.tab)));
+        prevBtn.addEventListener("click", () => {
+          const i = order.indexOf(curTab);
+          if (i > 0) setTab(order[i - 1]);
+        });
+        nextBtn.addEventListener("click", () => {
+          const i = order.indexOf(curTab);
+          if (i < order.length - 1) setTab(order[i + 1]);
+        });
+
+        // Mood switcher
+        const scope = document.getElementById("scope");
+        document.getElementById("moodPills").addEventListener("click", (e) => {
+          const btn = e.target.closest(".pill");
+          if (!btn) return;
+          scope.dataset.mood = btn.dataset.mood;
+          document.querySelectorAll("#moodPills .pill").forEach((p) =>
+            p.classList.toggle("active", p === btn),
+          );
+        });
+
+        // Copy swatch hex
+        const copyHint = document.getElementById("copyHint");
+        document.getElementById("swatchGrid").addEventListener("click", (e) => {
+          const sw = e.target.closest(".swatch");
+          if (!sw) return;
+          const hex = sw.dataset.hex;
+          navigator.clipboard?.writeText(hex).catch(() => {});
+          copyHint.textContent = "Copied " + hex;
+          setTimeout(() => {
+            copyHint.textContent = "From assets/brand/ · click a swatch to copy hex";
+          }, 1600);
+        });
+
+        // Desktop cursor states
+        const states = {
+          idle: {
+            x: 110, y: 120, hide: true,
+            pill: "", pillCls: "",
+            mbDot: "idle", mbLbl: "Ready",
+            wave: "idle", mode: "Standby · ⌃ Space",
+            text: "Press Ctrl + Space to talk or type a task",
+            stop: "Ask", stopMuted: true,
+            ring: false, selected: false, typing: false,
+            note: "<strong>Idle:</strong> Assistant cursor is hidden, microphone and screen sharing are off. Only the monochrome menu bar mark remains active.",
+          },
+          listening: {
+            x: 310, y: 170, hide: true,
+            pill: "", pillCls: "",
+            mbDot: "", mbLbl: "Talk",
+            wave: "live", mode: "Talk · Listening",
+            text: "“Find my overdue December invoices for Acme…”",
+            stop: "■ Stop · Esc", stopMuted: false,
+            ring: false, selected: false, typing: false,
+            note: "<strong>Talk (Listening):</strong> Duplex 1 listens with live Glacier waveform feedback. Screen sharing stays off until Watch or Do is active.",
+          },
+          watching: {
+            x: 430, y: 165, hide: false,
+            pill: "Watching · 1 FPS", pillCls: "glacier",
+            mbDot: "", mbLbl: "Watch",
+            wave: "live", mode: "Watch · Sharing screen",
+            text: "“I see two overdue invoices totaling $3,570. Want to filter?”",
+            stop: "■ Stop · Esc", stopMuted: false,
+            ring: false, selected: false, typing: false,
+            note: "<strong>Watch (1 FPS):</strong> Duplex 1 sees your screen while you talk. The Glacier pill signals observation only—no clicks or keystrokes can be sent.",
+          },
+          preview: {
+            x: 478, y: 112, hide: false,
+            pill: "Click “Overdue”", pillCls: "",
+            mbDot: "acting", mbLbl: "Do",
+            wave: "live", mode: "Do · Previewing click",
+            text: "“Filtering to overdue December invoices…”",
+            stop: "■ Stop · Esc", stopMuted: false,
+            ring: true, selected: false, typing: false,
+            note: "<strong>Preview target:</strong> GemDive highlights the intended button before borrowing the real OS cursor. Rust verifies the pixel patch hasn’t shifted before clicking.",
+          },
+          typing: {
+            x: 256, y: 274, hide: false,
+            pill: "Typing in Safari", pillCls: "",
+            mbDot: "acting", mbLbl: "Do",
+            wave: "live", mode: "Do · Typing",
+            text: "“Searching for Northwind Labs…”",
+            stop: "■ Stop · Esc", stopMuted: false,
+            ring: false, selected: true, typing: true,
+            note: "<strong>Acting / Typing:</strong> The cursor stays anchored beside the active field with a Cobalt action pill. Any physical keypress immediately pauses execution.",
+          },
+          paused: {
+            x: 478, y: 112, hide: false,
+            pill: "Paused · Your mouse", pillCls: "paused",
+            mbDot: "paused", mbLbl: "Paused",
+            wave: "paused", mode: "Paused · Interrupted",
+            text: "“Got it—stopped before clicking. What should I change?”",
+            stop: "Resume", stopMuted: true,
+            ring: false, selected: false, typing: false,
+            note: "<strong>Paused / Takeover:</strong> Moving your mouse, pressing a key, or saying “Wait” closes the local Rust input gate in <100 ms. Resume always requires explicit confirmation.",
+          },
+        };
+
+        const gdCursor = document.getElementById("gdCursor");
+        const gdPill = document.getElementById("gdPill");
+        const gdPillTxt = document.getElementById("gdPillTxt");
+        const mbDot = document.getElementById("mbDot");
+        const mbLabel = document.getElementById("mbLabel");
+        const dockWave = document.getElementById("dockWave");
+        const dockMode = document.getElementById("dockMode");
+        const dockText = document.getElementById("dockText");
+        const dockStop = document.getElementById("dockStop");
+        const wfLate = document.getElementById("wfLate");
+        const searchBox = document.getElementById("searchBox");
+        const searchTxt = document.getElementById("searchTxt");
+        const stateNote = document.getElementById("stateNote");
+
+        function setState(key) {
+          const s = states[key];
+          document.querySelectorAll("#statePills .pill").forEach((p) =>
+            p.classList.toggle("active", p.dataset.st === key),
+          );
+          gdCursor.style.left = s.x + "px";
+          gdCursor.style.top = s.y + "px";
+          gdCursor.classList.toggle("hidden-cur", !!s.hide);
+          gdPill.className = "gd-cursor-pill " + s.pillCls;
+          gdPillTxt.textContent = s.pill;
+          mbDot.className = "mb-dot " + s.mbDot;
+          mbLabel.textContent = s.mbLbl;
+          dockWave.className = "wave " + s.wave;
+          dockMode.textContent = s.mode;
+          dockText.textContent = s.text;
+          dockStop.textContent = s.stop;
+          dockStop.classList.toggle("muted", !!s.stopMuted);
+          wfLate.classList.toggle("target-ring", !!s.ring);
+          wfLate.classList.toggle("selected", !!s.selected);
+          searchBox.classList.toggle("typing", !!s.typing);
+          searchTxt.innerHTML = s.typing
+            ? 'Northwind<span class="caret"></span>'
+            : "Filter by client or invoice…";
+          stateNote.innerHTML = s.note;
+        }
+
+        document.getElementById("statePills").addEventListener("click", (e) => {
+          const btn = e.target.closest(".pill");
+          if (btn) setState(btn.dataset.st);
+        });
+        dockStop.addEventListener("click", () => {
+          setState(dockStop.classList.contains("muted") ? "preview" : "paused");
+        });
+        setState("preview");
+
+        // Wallpaper toggle
+        const deskFrame = document.getElementById("deskFrame");
+        const wallToggle = document.getElementById("wallToggle");
+        const mbIcon = document.getElementById("mbIcon");
+        const mbIconInk = document.getElementById("mbIconInk");
+        const cursorSrc = document.querySelector(".gd-cursor-img").src;
+        wallToggle.addEventListener("click", () => {
+          const light = deskFrame.classList.toggle("light-wall");
+          wallToggle.textContent = light ? "Dark wallpaper" : "Light wallpaper";
+          mbIcon.hidden = light;
+          mbIconInk.hidden = !light;
+        });
+
+        // Sheet toggle
+        const sheetData = {
+          send: {
+            pill: "effect: send", cls: "send",
+            q: "Send reply to Northwind Labs?",
+            crop: "Target in Mail.app (1×)", btn: "Send",
+            quote: "“Hi team — following up on invoice INV-1042 ($1,420), now past due. Could you confirm payment timing?”",
+            rule: "Say “Allow” or click · re-checks pixel patch before click",
+            allow: "Allow once",
+          },
+          pay: {
+            pill: "effect: pay", cls: "",
+            q: "Submit payment of $1,420.00?",
+            crop: "Target in Safari · billing.acme.example", btn: "Pay $1,420",
+            quote: "Account: Operating •••• 4821 · Invoice INV-1042 · Northwind Labs LLC",
+            rule: "Click or key required · voice approval disabled for payments",
+            allow: "Confirm & pay",
+          },
+        };
+        document.getElementById("sheetPills").addEventListener("click", (e) => {
+          const btn = e.target.closest(".pill");
+          if (!btn) return;
+          const d = sheetData[btn.dataset.sk];
+          document.querySelectorAll("#sheetPills .pill").forEach((p) =>
+            p.classList.toggle("active", p === btn),
+          );
+          const rp = document.getElementById("riskPill");
+          rp.textContent = d.pill;
+          rp.className = "risk-pill " + d.cls;
+          document.getElementById("sheetQ").textContent = d.q;
+          document.getElementById("cropLabel").textContent = d.crop;
+          document.getElementById("cropBtn").textContent = d.btn;
+          document.getElementById("sheetQuote").textContent = d.quote;
+          document.getElementById("sheetRule").textContent = d.rule;
+          document.getElementById("allowBtn").textContent = d.allow;
+        });
+
+        // Cursor matrix
+        const curSpecs = [
+          { lbl: "GemDive", cls: "", name: "default / active" },
+          { lbl: "Watching · 1 FPS", cls: "glacier", name: "observe only" },
+          { lbl: "Click “Overdue”", cls: "", name: "preview target" },
+          { lbl: "Typing…", cls: "", name: "keyboard entry" },
+          { lbl: "Paused · Your mouse", cls: "paused", name: "takeover / halt" },
+        ];
+        function fillMatrix(el, title) {
+          el.innerHTML =
+            `<span class="sig-lbl">${title}</span>` +
+            curSpecs
+              .map(
+                (c) => `<div class="cur-row">
+                  <span class="cur-sample">
+                    <span class="hotspot-dot"></span>
+                    <img src="${cursorSrc}" width="24" height="24" alt="" />
+                    <span class="gd-cursor-pill ${c.cls}" style="margin-top:8px;font-size:10px;padding:2px 8px;">${c.lbl}</span>
+                  </span>
+                  <span class="cur-name">${c.name}</span>
+                </div>`,
+              )
+              .join("");
+        }
+        fillMatrix(document.getElementById("curLight"), "Light background (#F1F7FF)");
+        fillMatrix(document.getElementById("curDark"), "Dark background (#0A1230)");
+
+        const curMatrix = document.getElementById("curMatrix");
+        const hotspotBtn = document.getElementById("hotspotBtn");
+        hotspotBtn.addEventListener("click", () => {
+          const on = curMatrix.classList.toggle("show-hotspot");
+          hotspotBtn.textContent = on ? "Hide (2, 2) hotspot" : "Show (2, 2) hotspot";
+        });
+      })();
+    </script>
+  </body>
+</html>
