@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GemDive Menu</title>
+  </head>
+  <body>
+    <div class="popover">
+      <header class="pop-head">
+        <img id="brandLogo" alt="GemDive" height="18" />
+        <span class="mono version">v0.1 · Rust</span>
+      </header>
+
+      <div class="seg" role="group" aria-label="Assistant mode">
+        <button data-mode="talk" type="button">Talk</button>
+        <button data-mode="watch" type="button">Watch</button>
+        <button data-mode="do" type="button">Do</button>
+      </div>
+
+      <section class="engines" id="engines"></section>
+
+      <section class="perms">
+        <div class="perm-row">
+          <span>Accessibility</span>
+          <button class="perm-badge mono" id="permAx" type="button">Checking</button>
+        </div>
+        <div class="perm-row">
+          <span>Screen Recording</span>
+          <button class="perm-badge mono" id="permScreen" type="button">Checking</button>
+        </div>
+      </section>
+
+      <section class="dev-panel" id="devPanel" hidden>
+        <div class="dev-title mono">DEV · OVERLAY &amp; INPUT</div>
+        <div class="dev-grid" id="devStates">
+          <button data-st="idle" type="button">Idle</button>
+          <button data-st="listening" type="button">Talk</button>
+          <button data-st="watching" type="button">Watch</button>
+          <button data-st="preview" type="button">Preview</button>
+          <button data-st="typing" type="button">Typing</button>
+          <button data-st="paused" type="button">Paused</button>
+        </div>
+        <div class="dev-actions">
+          <button id="devNudge" type="button">CGEvent nudge</button>
+          <button id="devConsentPay" type="button">Test pay sheet</button>
+        </div>
+        <div class="dev-status mono" id="devStatus"></div>
+      </section>
+
+      <footer class="pop-foot mono">
+        <span>Toggle: ⌃ Space</span>
+        <span>Stop: Esc</span>
+      </footer>
+      <div class="pop-links">
+        <button id="openOnboard" type="button">Setup &amp; permissions…</button>
+        <button id="quitBtn" type="button">Quit</button>
+      </div>
+    </div>
+    <script type="module" src="/src/tray.ts"></script>
+  </body>
+</html>

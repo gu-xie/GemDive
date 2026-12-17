@@ -1,0 +1,9 @@
+[package]
+name = "gemdive-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gemdive-core.workspace = true
+serde.workspace = true

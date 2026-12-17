@@ -1,0 +1,67 @@
+/* Approved Sapphire Facet brand tokens (assets/brand/README.md & docs/brand-mockups.html) */
+:root {
+  --gd-bg: #0A1230;
+  --gd-bg-2: #0F1E54;
+  --gd-surface: #F1F7FF;
+  --gd-surface-2: #E2EEFF;
+  --gd-primary: #164BFF;
+  --gd-primary-ink: #FFFFFF;
+  --gd-accent: #43F0F7;
+  --gd-accent-ink: #0A1230;
+  --gd-ink: #0A1230;
+  --gd-ink-muted: #465475;
+  --gd-dock-bg: rgba(10, 18, 48, 0.88);
+  --gd-dock-border: rgba(67, 240, 247, 0.28);
+  --gd-dock-ink: #F1F7FF;
+  --gd-dock-muted: rgba(241, 247, 255, 0.68);
+  --gd-stop: #FF4D5E;
+  --gd-warn: #F5B041;
+  --gd-ok: #2EE59D;
+
+  --gd-font-sans: "Helvetica Neue", -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  --gd-font-mono: Menlo, "SF Mono", ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--gd-dock-ink);
+  font-family: var(--gd-font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+}
+
+button:focus-visible {
+  outline: 2px solid var(--gd-accent);
+  outline-offset: 2px;
+}
+
+.mono {
+  font-family: var(--gd-font-mono);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

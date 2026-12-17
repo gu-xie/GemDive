@@ -1,0 +1,100 @@
+/// <reference types="vite/client" />
+
+export type Mode = "talk" | "watch" | "do";
+export type TaskPhase =
+  | "idle"
+  | "draft"
+  | "clarify"
+  | "ready"
+  | "running"
+  | "paused"
+  | "stopped"
+  | "verified";
+
+export type OverlayVisualState =
+  | "idle"
+  | "listening"
+  | "watching"
+  | "preview"
+  | "typing"
+  | "paused";
+
+export type PillTone = "cobalt" | "glacier" | "paused";
+export type EngineStatus = "ready" | "active" | "standby" | "linked" | "offline";
+export type EffectKind = "read" | "navigate" | "edit" | "send" | "pay" | "delete";
+export type ApprovalChannel = "click" | "key" | "voice";
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OverlayState {
+  visual: OverlayVisualState;
+  cursorVisible: boolean;
+  x: number;
+  y: number;
+  pill: string | null;
+  pillTone: PillTone;
+  targetRing: Rect | null;
+  typingCaret: Point | null;
+}
+
+export interface EngineCard {
+  id: string;
+  name: string;
+  status: EngineStatus;
+  detail: string;
+}
+
+export interface PermissionsState {
+  accessibility: boolean;
+  screenRecording: boolean;
+  microphone: boolean;
+}
+
+export interface Proposal {
+  taskId: string;
+  revision: number;
+  epoch: number;
+  stepId: string;
+  observationId: string;
+  label: string;
+  target: Rect | null;
+  effect: EffectKind;
+  expectedResult: string;
+}
+
+export interface ConsentRequest {
+  id: string;
+  proposal: Proposal;
+  targetContext: string;
+  summary: string;
+  expiresAtMs: number;
+  voiceAllowed: boolean;
+}
+
+export interface TaskSnapshot {
+  mode: Mode;
+  phase: TaskPhase;
+  standby: boolean;
+  epoch: number;
+  revision: number;
+  gateOpen: boolean;
+  statusTitle: string;
+  statusSubtitle: string;
+  lastInterrupt: string | null;
+  overlay: OverlayState;
+  pendingConsent: ConsentRequest | null;
+  permissions: PermissionsState;
+  engines: EngineCard[];
+  completedSteps: number;
+  devMode: boolean;
+}

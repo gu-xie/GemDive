@@ -1,0 +1,98 @@
+@import "./tokens.css";
+
+html,
+body,
+.overlay-root {
+  width: 100vw;
+  height: 100vh;
+  position: relative;
+  pointer-events: none;
+  background: transparent;
+}
+
+.target-ring {
+  position: fixed;
+  border-radius: 8px;
+  border: 2px solid var(--gd-primary);
+  box-shadow: 0 0 0 4px rgba(22, 75, 255, 0.22);
+  background: rgba(22, 75, 255, 0.08);
+  pointer-events: none;
+  transition: left 0.12s ease, top 0.12s ease, width 0.12s ease, height 0.12s ease;
+}
+
+.typing-caret {
+  position: fixed;
+  width: 2px;
+  height: 18px;
+  border-radius: 1px;
+  background: var(--gd-primary);
+  box-shadow: 0 0 8px rgba(67, 240, 247, 0.6);
+  animation: blink 0.9s steps(1) infinite;
+}
+
+@keyframes blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.cursor-wrap {
+  position: fixed;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+}
+
+.cursor-wrap.hidden {
+  opacity: 0;
+}
+
+/* 32 logical px cursor; hotspot (2, 2) handled via -2px offset in overlay.ts */
+.cursor-img {
+  display: block;
+  width: 32px;
+  height: 32px;
+  filter: drop-shadow(0 3px 6px rgba(4, 9, 28, 0.42));
+}
+
+.cursor-pill {
+  position: absolute;
+  top: 22px;
+  left: 20px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--gd-primary);
+  color: var(--gd-primary-ink);
+  box-shadow: 0 4px 12px rgba(22, 75, 255, 0.42);
+  white-space: nowrap;
+}
+
+.cursor-wrap.no-arrow .cursor-pill {
+  top: 4px;
+  left: 6px;
+}
+
+.cursor-wrap.flip-left .cursor-pill {
+  left: auto;
+  right: 8px;
+}
+
+.cursor-wrap.flip-up .cursor-pill {
+  top: auto;
+  bottom: 10px;
+}
+
+.cursor-pill.glacier {
+  background: var(--gd-accent);
+  color: var(--gd-accent-ink);
+  box-shadow: 0 4px 12px rgba(67, 240, 247, 0.35);
+}
+
+.cursor-pill.paused {
+  background: var(--gd-warn);
+  color: var(--gd-ink);
+  box-shadow: 0 4px 12px rgba(245, 176, 65, 0.35);
+}

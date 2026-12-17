@@ -1,0 +1,1117 @@
+use std::collections::HashSet;
+
+use crate::state::{
+    ActionKind, ApprovalChannel, ConsentRequest, EngineCard, EngineStatus, InterruptReason, Mode,
+    OverlayState, OverlayVisualState, PermissionsState, PillTone, Point, Proposal, Rect, TaskBrief,
+    TaskPhase, TaskSnapshot,
+};
+
+/// Default consent expiry window (60 seconds).
+pub const CONSENT_TTL_MS: u64 = 60_000;
+
+/// Events delivered to the pure task reducer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    SetMode(Mode),
+    ToggleStandby,
+    StartTask {
+        brief: TaskBrief,
+    },
+    ReviseTask {
+        brief: TaskBrief,
+    },
+    ApproveBrief {
+        revision: u64,
+    },
+    PreviewTarget {
+        epoch: u64,
+        revision: u64,
+        label: String,
+        rect: Rect,
+        at: Point,
+    },
+    SubmitProposal {
+        proposal: Proposal,
+        now_ms: u64,
+        target_context: String,
+    },
+    ConsentDecision {
+        request_id: String,
+        approved: bool,
+        channel: ApprovalChannel,
+        now_ms: u64,
+    },
+    ActionDispatched {
+        epoch: u64,
+        step_id: String,
+    },
+    ActionChunkTyped {
+        epoch: u64,
+        step_id: String,
+        chars_done: usize,
+        total_chars: usize,
+        caret: Option<Point>,
+    },
+    ActionVerified {
+        epoch: u64,
+        step_id: String,
+        summary: String,
+    },
+    TaskCompleted {
+        epoch: u64,
+    },
+    Interrupt {
+        reason: InterruptReason,
+        /// Optional epoch already observed from the lock-free `StopLatch`.
+        latch_epoch: Option<u64>,
+    },
+    Resume,
+    UpdatePermissions(PermissionsState),
+    /// Dev-only visual preview trigger for cycling the 6 mockup overlay states.
+    SetOverlayPreview(OverlayVisualState),
+}
+
+/// Side effects emitted by the pure reducer for the controller to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    CloseInputGate { epoch: u64, release_held_input: bool },
+    OpenInputGate { epoch: u64 },
+    DispatchAction(Proposal),
+    CancelInFlight { epoch: u64, flush_audio: bool },
+    ShowConsent(ConsentRequest),
+    DismissConsent,
+    PublishSnapshot,
+}
+
+/// Single-writer state for the pure GemDive task reducer.
+#[derive(Debug, Clone)]
+pub struct TaskEngine {
+    pub mode: Mode,
+    pub phase: TaskPhase,
+    pub standby: bool,
+    pub epoch: u64,
+    pub revision: u64,
+    pub gate_open: bool,
+    pub brief: Option<TaskBrief>,
+    pub last_interrupt: Option<InterruptReason>,
+    pub overlay: OverlayState,
+    pub pending_consent: Option<ConsentRequest>,
+    pub permissions: PermissionsState,
+    pub completed_steps: usize,
+    pub status_override: Option<(String, String)>,
+    pub dev_mode: bool,
+    seen_step_ids: HashSet<String>,
+    consent_seq: u64,
+}
+
+impl Default for TaskEngine {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl TaskEngine {
+    /// Always initializes paused/idle with the input gate closed and zero grants.
+    pub fn new(dev_mode: bool) -> Self {
+        Self {
+            mode: Mode::Talk,
+            phase: TaskPhase::Idle,
+            standby: true,
+            epoch: 1,
+            revision: 0,
+            gate_open: false,
+            brief: None,
+            last_interrupt: None,
+            overlay: OverlayState::default(),
+            pending_consent: None,
+            permissions: PermissionsState::default(),
+            completed_steps: 0,
+            status_override: None,
+            dev_mode,
+            seen_step_ids: HashSet::new(),
+            consent_seq: 0,
+        }
+    }
+
+    fn bump_epoch(&mut self, floor: Option<u64>) -> u64 {
+        let next = self.epoch + 1;
+        self.epoch = floor.map_or(next, |f| f.max(next));
+        self.epoch
+    }
+
+    fn close_gate(&mut self, release_held_input: bool, cmds: &mut Vec<Command>) {
+        self.gate_open = false;
+        cmds.push(Command::CloseInputGate {
+            epoch: self.epoch,
+            release_held_input,
+        });
+    }
+
+    pub fn snapshot(&self) -> TaskSnapshot {
+        let (status_title, status_subtitle) = self.status_override.clone().unwrap_or_else(|| {
+            if self.standby {
+                (
+                    "Standby · ⌃ Space".to_string(),
+                    "Press Ctrl + Space to talk or choose a mode".to_string(),
+                )
+            } else {
+                match (self.mode, self.phase) {
+                    (_, TaskPhase::Paused) => (
+                        "Paused · Interrupted".to_string(),
+                        "Your control — choose Resume to continue".to_string(),
+                    ),
+                    (_, TaskPhase::Stopped) => (
+                        "Stopped".to_string(),
+                        "Run revoked — start a new task when ready".to_string(),
+                    ),
+                    (_, TaskPhase::Verified) => (
+                        "Verified".to_string(),
+                        "Done — control returned to you".to_string(),
+                    ),
+                    (Mode::Talk, _) => (
+                        "Talk · Listening".to_string(),
+                        "Voice only — screen sharing and input are off".to_string(),
+                    ),
+                    (Mode::Watch, _) => (
+                        "Watch · Sharing screen".to_string(),
+                        "1 FPS observation — no clicks or keystrokes".to_string(),
+                    ),
+                    (Mode::Do, TaskPhase::Running) => (
+                        "Do · Active".to_string(),
+                        self.brief
+                            .as_ref()
+                            .map(|b| b.goal.clone())
+                            .unwrap_or_else(|| "Ready for guarded action".to_string()),
+                    ),
+                    (Mode::Do, TaskPhase::Ready) => (
+                        "Do · Ready".to_string(),
+                        "Review the scope and approve to begin".to_string(),
+                    ),
+                    (Mode::Do, _) => (
+                        "Do · Armed".to_string(),
+                        "Waiting for a task brief and approval".to_string(),
+                    ),
+                }
+            }
+        });
+
+        let duplex_status = if self.standby {
+            EngineStatus::Standby
+        } else {
+            EngineStatus::Active
+        };
+        let duplex_detail = if self.standby {
+            "Idle".to_string()
+        } else if self.mode == Mode::Talk {
+            "Voice".to_string()
+        } else {
+            "1 FPS".to_string()
+        };
+
+        TaskSnapshot {
+            mode: self.mode,
+            phase: self.phase,
+            standby: self.standby,
+            epoch: self.epoch,
+            revision: self.revision,
+            gate_open: self.gate_open,
+            status_title,
+            status_subtitle,
+            last_interrupt: self.last_interrupt,
+            overlay: self.overlay.clone(),
+            pending_consent: self.pending_consent.clone(),
+            permissions: self.permissions,
+            engines: vec![
+                EngineCard {
+                    id: "duplex-1".into(),
+                    name: "Gemini Live Duplex 1".into(),
+                    status: duplex_status,
+                    detail: duplex_detail,
+                },
+                EngineCard {
+                    id: "decision-2".into(),
+                    name: "Gemini Decision 2".into(),
+                    status: EngineStatus::Ready,
+                    detail: "Ready".into(),
+                },
+                EngineCard {
+                    id: "hydrogen-4".into(),
+                    name: "Gemini 4 Hydrogen".into(),
+                    status: EngineStatus::Standby,
+                    detail: "Standby".into(),
+                },
+                EngineCard {
+                    id: "agy-acp".into(),
+                    name: "Antigravity ACP".into(),
+                    status: EngineStatus::Offline,
+                    detail: "M4".into(),
+                },
+            ],
+            completed_steps: self.completed_steps,
+            dev_mode: self.dev_mode,
+        }
+    }
+}
+
+/// Applies one event to `engine` and returns the deterministic list of side-effect commands.
+pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    engine.status_override = None;
+
+    match event {
+        Event::SetMode(mode) => {
+            engine.standby = false;
+            let leaving_do = engine.mode == Mode::Do && mode != Mode::Do;
+            engine.mode = mode;
+
+            if leaving_do {
+                let epoch = engine.bump_epoch(None);
+                engine.close_gate(true, &mut cmds);
+                if engine.pending_consent.take().is_some() {
+                    cmds.push(Command::DismissConsent);
+                }
+                if engine.phase == TaskPhase::Running {
+                    engine.phase = TaskPhase::Paused;
+                    cmds.push(Command::CancelInFlight {
+                        epoch,
+                        flush_audio: false,
+                    });
+                }
+            }
+
+            engine.overlay = match mode {
+                Mode::Talk => OverlayState {
+                    visual: OverlayVisualState::Listening,
+                    cursor_visible: false,
+                    ..OverlayState::default()
+                },
+                Mode::Watch => OverlayState {
+                    visual: OverlayVisualState::Watching,
+                    cursor_visible: true,
+                    x: engine.overlay.x.max(240.0),
+                    y: engine.overlay.y.max(180.0),
+                    pill: Some("Watching · 1 FPS".into()),
+                    pill_tone: PillTone::Glacier,
+                    target_ring: None,
+                    typing_caret: None,
+                },
+                Mode::Do => OverlayState {
+                    visual: if engine.phase == TaskPhase::Running {
+                        OverlayVisualState::Preview
+                    } else {
+                        OverlayVisualState::Idle
+                    },
+                    cursor_visible: false,
+                    ..OverlayState::default()
+                },
+            };
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::ToggleStandby => {
+            if engine.standby {
+                engine.standby = false;
+                if engine.phase == TaskPhase::Stopped || engine.phase == TaskPhase::Verified {
+                    engine.phase = TaskPhase::Idle;
+                }
+                engine.overlay = match engine.mode {
+                    Mode::Talk => OverlayState {
+                        visual: OverlayVisualState::Listening,
+                        cursor_visible: false,
+                        ..OverlayState::default()
+                    },
+                    Mode::Watch => OverlayState {
+                        visual: OverlayVisualState::Watching,
+                        cursor_visible: true,
+                        x: engine.overlay.x.max(240.0),
+                        y: engine.overlay.y.max(180.0),
+                        pill: Some("Watching · 1 FPS".into()),
+                        pill_tone: PillTone::Glacier,
+                        target_ring: None,
+                        typing_caret: None,
+                    },
+                    Mode::Do => OverlayState::default(),
+                };
+            } else {
+                engine.standby = true;
+                let epoch = engine.bump_epoch(None);
+                engine.close_gate(true, &mut cmds);
+                if engine.pending_consent.take().is_some() {
+                    cmds.push(Command::DismissConsent);
+                }
+                if engine.phase == TaskPhase::Running {
+                    engine.phase = TaskPhase::Paused;
+                }
+                engine.overlay = OverlayState::default();
+                cmds.push(Command::CancelInFlight {
+                    epoch,
+                    flush_audio: true,
+                });
+            }
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::StartTask { brief } => {
+            engine.standby = false;
+            engine.revision = brief.revision.max(engine.revision + 1);
+            engine.brief = Some(brief);
+            engine.phase = TaskPhase::Ready;
+            engine.last_interrupt = None;
+            engine.completed_steps = 0;
+            engine.seen_step_ids.clear();
+            let epoch = engine.bump_epoch(None);
+            engine.close_gate(false, &mut cmds);
+            if engine.pending_consent.take().is_some() {
+                cmds.push(Command::DismissConsent);
+            }
+            cmds.push(Command::CancelInFlight {
+                epoch,
+                flush_audio: false,
+            });
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::ReviseTask { brief } => {
+            engine.revision = brief.revision.max(engine.revision + 1);
+            engine.brief = Some(brief);
+            engine.phase = TaskPhase::Ready;
+            let epoch = engine.bump_epoch(None);
+            engine.close_gate(true, &mut cmds);
+            if engine.pending_consent.take().is_some() {
+                cmds.push(Command::DismissConsent);
+            }
+            cmds.push(Command::CancelInFlight {
+                epoch,
+                flush_audio: false,
+            });
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::ApproveBrief { revision } => {
+            if revision != engine.revision || engine.brief.is_none() {
+                return cmds;
+            }
+            if engine.mode == Mode::Do && !engine.permissions.accessibility {
+                engine.status_override = Some((
+                    "Accessibility required".into(),
+                    "Grant Accessibility in macOS Settings to run Do mode".into(),
+                ));
+                cmds.push(Command::PublishSnapshot);
+                return cmds;
+            }
+            let epoch = engine.bump_epoch(None);
+            engine.phase = TaskPhase::Running;
+            engine.last_interrupt = None;
+            if engine.mode == Mode::Do {
+                engine.gate_open = true;
+                cmds.push(Command::OpenInputGate { epoch });
+            }
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::PreviewTarget {
+            epoch,
+            revision,
+            label,
+            rect,
+            at,
+        } => {
+            if epoch != engine.epoch || revision != engine.revision {
+                return cmds;
+            }
+            if !matches!(engine.phase, TaskPhase::Ready | TaskPhase::Running) {
+                return cmds;
+            }
+            engine.overlay = OverlayState {
+                visual: OverlayVisualState::Preview,
+                cursor_visible: true,
+                x: at.x,
+                y: at.y,
+                pill: Some(label),
+                pill_tone: PillTone::Cobalt,
+                target_ring: Some(rect),
+                typing_caret: None,
+            };
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::SubmitProposal {
+            proposal,
+            now_ms,
+            target_context,
+        } => {
+            // Strict epoch, revision, phase, mode, permission, gate, and dedup checks.
+            if !engine.gate_open
+                || engine.phase != TaskPhase::Running
+                || engine.mode != Mode::Do
+                || proposal.epoch != engine.epoch
+                || proposal.revision != engine.revision
+                || !engine.permissions.accessibility
+                || engine.seen_step_ids.contains(&proposal.step_id)
+                || engine.pending_consent.is_some()
+            {
+                return cmds;
+            }
+
+            engine.seen_step_ids.insert(proposal.step_id.clone());
+
+            if proposal.effect.requires_consent() {
+                engine.consent_seq += 1;
+                let voice_allowed = proposal.effect.can_approve_via(ApprovalChannel::Voice);
+                let req = ConsentRequest {
+                    id: format!("consent-{}", engine.consent_seq),
+                    summary: proposal.expected_result.clone(),
+                    proposal,
+                    target_context,
+                    expires_at_ms: now_ms.saturating_add(CONSENT_TTL_MS),
+                    voice_allowed,
+                };
+                engine.pending_consent = Some(req.clone());
+                cmds.push(Command::ShowConsent(req));
+                cmds.push(Command::PublishSnapshot);
+                return cmds;
+            }
+
+            apply_action_overlay(engine, &proposal);
+            cmds.push(Command::DispatchAction(proposal));
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::ConsentDecision {
+            request_id,
+            approved,
+            channel,
+            now_ms,
+        } => {
+            let Some(req) = engine.pending_consent.clone() else {
+                return cmds;
+            };
+            if req.id != request_id {
+                return cmds;
+            }
+
+            // Voice cannot approve pay/delete. Keep the consent sheet open so the
+            // user can explicitly click or press a key (or cancel).
+            if approved && !req.proposal.effect.can_approve_via(channel) {
+                engine.status_override = Some((
+                    "Click or key required".into(),
+                    "Voice approval is disabled for payments and deletions".into(),
+                ));
+                cmds.push(Command::PublishSnapshot);
+                return cmds;
+            }
+
+            engine.pending_consent = None;
+            cmds.push(Command::DismissConsent);
+
+            let expired = now_ms > req.expires_at_ms;
+            let stale = req.proposal.epoch != engine.epoch
+                || req.proposal.revision != engine.revision
+                || !engine.gate_open
+                || engine.phase != TaskPhase::Running
+                || !engine.permissions.accessibility;
+
+            if !approved || expired || stale {
+                let epoch = engine.bump_epoch(None);
+                engine.close_gate(false, &mut cmds);
+                engine.phase = TaskPhase::Paused;
+                engine.overlay = paused_overlay(
+                    &engine.overlay,
+                    if expired {
+                        "Paused · Approval expired"
+                    } else if !approved {
+                        "Paused · Action canceled"
+                    } else {
+                        "Paused · State changed"
+                    },
+                );
+                cmds.push(Command::CancelInFlight {
+                    epoch,
+                    flush_audio: false,
+                });
+                cmds.push(Command::PublishSnapshot);
+                return cmds;
+            }
+
+            apply_action_overlay(engine, &req.proposal);
+            cmds.push(Command::DispatchAction(req.proposal));
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::ActionDispatched { epoch, .. } => {
+            if epoch != engine.epoch {
+                return cmds;
+            }
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::ActionChunkTyped {
+            epoch,
+            chars_done,
+            total_chars,
+            caret,
+            ..
+        } => {
+            if epoch != engine.epoch || !engine.gate_open {
+                return cmds;
+            }
+            engine.overlay.visual = OverlayVisualState::Typing;
+            engine.overlay.cursor_visible = false;
+            engine.overlay.pill = Some(format!("Typing ({chars_done}/{total_chars})"));
+            engine.overlay.pill_tone = PillTone::Cobalt;
+            if let Some(pt) = caret {
+                engine.overlay.x = pt.x;
+                engine.overlay.y = pt.y;
+                engine.overlay.typing_caret = Some(pt);
+            }
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::ActionVerified { epoch, .. } => {
+            if epoch != engine.epoch {
+                return cmds;
+            }
+            engine.completed_steps += 1;
+            engine.overlay.target_ring = None;
+            engine.overlay.typing_caret = None;
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::TaskCompleted { epoch } => {
+            if epoch != engine.epoch {
+                return cmds;
+            }
+            engine.phase = TaskPhase::Verified;
+            engine.close_gate(false, &mut cmds);
+            engine.overlay = OverlayState::default();
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::Interrupt {
+            reason,
+            latch_epoch,
+        } => {
+            let epoch = engine.bump_epoch(latch_epoch);
+            engine.last_interrupt = Some(reason);
+            engine.close_gate(true, &mut cmds);
+            if engine.pending_consent.take().is_some() {
+                cmds.push(Command::DismissConsent);
+            }
+
+            if reason.is_hard_stop() {
+                engine.phase = TaskPhase::Stopped;
+                engine.overlay = OverlayState::default();
+            } else {
+                engine.phase = TaskPhase::Paused;
+                engine.overlay = paused_overlay(&engine.overlay, reason.pill_label());
+            }
+
+            cmds.push(Command::CancelInFlight {
+                epoch,
+                flush_audio: reason.is_hard_stop() || reason == InterruptReason::SpeechOnset,
+            });
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::Resume => {
+            // Stopped runs cannot be resumed; they require a fresh brief/approval.
+            if engine.phase != TaskPhase::Paused || engine.brief.is_none() {
+                return cmds;
+            }
+            if engine.mode == Mode::Do && !engine.permissions.accessibility {
+                engine.status_override = Some((
+                    "Accessibility required".into(),
+                    "Re-grant Accessibility before resuming".into(),
+                ));
+                cmds.push(Command::PublishSnapshot);
+                return cmds;
+            }
+            let epoch = engine.bump_epoch(None);
+            engine.phase = TaskPhase::Running;
+            engine.last_interrupt = None;
+            engine.overlay = OverlayState {
+                visual: if engine.mode == Mode::Watch {
+                    OverlayVisualState::Watching
+                } else {
+                    OverlayVisualState::Idle
+                },
+                cursor_visible: engine.mode == Mode::Watch,
+                pill: if engine.mode == Mode::Watch {
+                    Some("Watching · 1 FPS".into())
+                } else {
+                    None
+                },
+                pill_tone: PillTone::Glacier,
+                x: engine.overlay.x,
+                y: engine.overlay.y,
+                target_ring: None,
+                typing_caret: None,
+            };
+            if engine.mode == Mode::Do {
+                engine.gate_open = true;
+                cmds.push(Command::OpenInputGate { epoch });
+            }
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::UpdatePermissions(perms) => {
+            let lost_ax = engine.permissions.accessibility && !perms.accessibility;
+            engine.permissions = perms;
+            if lost_ax && engine.mode == Mode::Do && engine.phase == TaskPhase::Running {
+                return reduce(
+                    engine,
+                    Event::Interrupt {
+                        reason: InterruptReason::PermissionLost,
+                        latch_epoch: None,
+                    },
+                );
+            }
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::SetOverlayPreview(visual) => {
+            if !engine.dev_mode {
+                return cmds;
+            }
+            engine.standby = visual == OverlayVisualState::Idle;
+            engine.overlay = match visual {
+                OverlayVisualState::Idle => OverlayState::default(),
+                OverlayVisualState::Listening => {
+                    engine.mode = Mode::Talk;
+                    OverlayState {
+                        visual,
+                        cursor_visible: false,
+                        ..OverlayState::default()
+                    }
+                }
+                OverlayVisualState::Watching => {
+                    engine.mode = Mode::Watch;
+                    OverlayState {
+                        visual,
+                        cursor_visible: true,
+                        x: 520.0,
+                        y: 260.0,
+                        pill: Some("Watching · 1 FPS".into()),
+                        pill_tone: PillTone::Glacier,
+                        target_ring: None,
+                        typing_caret: None,
+                    }
+                }
+                OverlayVisualState::Preview => {
+                    engine.mode = Mode::Do;
+                    OverlayState {
+                        visual,
+                        cursor_visible: true,
+                        x: 540.0,
+                        y: 220.0,
+                        pill: Some("Click “Overdue”".into()),
+                        pill_tone: PillTone::Cobalt,
+                        target_ring: Some(Rect {
+                            x: 470.0,
+                            y: 202.0,
+                            width: 108.0,
+                            height: 32.0,
+                        }),
+                        typing_caret: None,
+                    }
+                }
+                OverlayVisualState::Typing => {
+                    engine.mode = Mode::Do;
+                    OverlayState {
+                        visual,
+                        cursor_visible: false,
+                        x: 420.0,
+                        y: 340.0,
+                        pill: Some("Typing in Safari".into()),
+                        pill_tone: PillTone::Cobalt,
+                        target_ring: None,
+                        typing_caret: Some(Point { x: 420.0, y: 340.0 }),
+                    }
+                }
+                OverlayVisualState::Paused => paused_overlay(
+                    &OverlayState {
+                        x: 540.0,
+                        y: 220.0,
+                        ..OverlayState::default()
+                    },
+                    "Paused · Your mouse",
+                ),
+            };
+            cmds.push(Command::PublishSnapshot);
+        }
+    }
+
+    cmds
+}
+
+fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
+    match &proposal.action {
+        ActionKind::TypeText { .. } => {
+            let pt = proposal
+                .target
+                .map(Rect::center)
+                .unwrap_or(Point {
+                    x: engine.overlay.x,
+                    y: engine.overlay.y,
+                });
+            engine.overlay = OverlayState {
+                visual: OverlayVisualState::Typing,
+                cursor_visible: false,
+                x: pt.x,
+                y: pt.y,
+                pill: Some(proposal.label.clone()),
+                pill_tone: PillTone::Cobalt,
+                target_ring: proposal.target,
+                typing_caret: Some(pt),
+            };
+        }
+        ActionKind::Move { to }
+        | ActionKind::Click { at: to }
+        | ActionKind::DoubleClick { at: to } => {
+            engine.overlay = OverlayState {
+                visual: OverlayVisualState::Preview,
+                cursor_visible: true,
+                x: to.x,
+                y: to.y,
+                pill: Some(proposal.label.clone()),
+                pill_tone: PillTone::Cobalt,
+                target_ring: proposal.target,
+                typing_caret: None,
+            };
+        }
+        _ => {
+            engine.overlay.pill = Some(proposal.label.clone());
+            engine.overlay.pill_tone = PillTone::Cobalt;
+        }
+    }
+}
+
+fn paused_overlay(prev: &OverlayState, label: &str) -> OverlayState {
+    // Per docs/architecture.html, hide the assistant cursor arrow during takeover
+    // so it never competes with the user's real pointer, while keeping the
+    // non-blocking `Paused · Your mouse` pill from docs/brand-mockups.html.
+    OverlayState {
+        visual: OverlayVisualState::Paused,
+        cursor_visible: false,
+        x: prev.x.max(240.0),
+        y: prev.y.max(180.0),
+        pill: Some(label.into()),
+        pill_tone: PillTone::Paused,
+        target_ring: None,
+        typing_caret: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::latch::StopLatch;
+    use crate::state::EffectKind;
+
+    fn sample_brief(rev: u64) -> TaskBrief {
+        TaskBrief {
+            task_id: "task-1".into(),
+            revision: rev,
+            goal: "Filter overdue invoices".into(),
+            allowed_apps: vec!["Safari".into(), "TextEdit".into()],
+            prohibited: vec!["pay".into()],
+            success_check: "Overdue rows visible".into(),
+        }
+    }
+
+    fn sample_proposal(rev: u64, epoch: u64, step: &str, effect: EffectKind) -> Proposal {
+        Proposal {
+            task_id: "task-1".into(),
+            revision: rev,
+            epoch,
+            step_id: step.into(),
+            observation_id: "obs-1".into(),
+            label: "Click “Overdue”".into(),
+            target: Some(Rect {
+                x: 100.0,
+                y: 200.0,
+                width: 80.0,
+                height: 28.0,
+            }),
+            action: ActionKind::Click {
+                at: Point { x: 140.0, y: 214.0 },
+            },
+            effect,
+            expected_result: "Overdue filter selected".into(),
+        }
+    }
+
+    fn armed_engine() -> TaskEngine {
+        let mut e = TaskEngine::new(false);
+        e.permissions = PermissionsState {
+            accessibility: true,
+            screen_recording: true,
+            microphone: true,
+        };
+        reduce(&mut e, Event::SetMode(Mode::Do));
+        reduce(&mut e, Event::StartTask { brief: sample_brief(1) });
+        let rev = e.revision;
+        reduce(&mut e, Event::ApproveBrief { revision: rev });
+        assert!(e.gate_open);
+        assert_eq!(e.phase, TaskPhase::Running);
+        e
+    }
+
+    fn has_dispatch(cmds: &[Command]) -> bool {
+        cmds.iter().any(|c| matches!(c, Command::DispatchAction(_)))
+    }
+
+    #[test]
+    fn starts_idle_with_closed_gate() {
+        let e = TaskEngine::new(false);
+        assert!(!e.gate_open);
+        assert_eq!(e.phase, TaskPhase::Idle);
+        assert_eq!(e.mode, Mode::Talk);
+        assert!(e.brief.is_none());
+    }
+
+    #[test]
+    fn stale_epoch_proposal_emits_zero_writes() {
+        let mut e = armed_engine();
+        let old_epoch = e.epoch;
+        let rev = e.revision;
+
+        let cmds = reduce(
+            &mut e,
+            Event::Interrupt {
+                reason: InterruptReason::PhysicalMouse,
+                latch_epoch: None,
+            },
+        );
+        assert!(!e.gate_open);
+        assert!(!e.overlay.cursor_visible);
+        assert_eq!(e.overlay.pill.as_deref(), Some("Paused · Your mouse"));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Command::CloseInputGate {
+                release_held_input: true,
+                ..
+            }
+        )));
+
+        // Even if a model reply from before takeover arrives after resume, reject it.
+        reduce(&mut e, Event::Resume);
+        assert!(e.gate_open);
+        assert!(e.epoch > old_epoch);
+
+        let late = sample_proposal(rev, old_epoch, "step-1", EffectKind::Navigate);
+        let cmds = reduce(
+            &mut e,
+            Event::SubmitProposal {
+                proposal: late,
+                now_ms: 1000,
+                target_context: "Safari".into(),
+            },
+        );
+        assert!(!has_dispatch(&cmds));
+    }
+
+    #[test]
+    fn duplicate_step_id_is_rejected() {
+        let mut e = armed_engine();
+        let p = sample_proposal(e.revision, e.epoch, "step-dup", EffectKind::Navigate);
+
+        let first = reduce(
+            &mut e,
+            Event::SubmitProposal {
+                proposal: p.clone(),
+                now_ms: 1000,
+                target_context: "Safari".into(),
+            },
+        );
+        assert!(has_dispatch(&first));
+
+        let second = reduce(
+            &mut e,
+            Event::SubmitProposal {
+                proposal: p,
+                now_ms: 1050,
+                target_context: "Safari".into(),
+            },
+        );
+        assert!(!has_dispatch(&second));
+    }
+
+    #[test]
+    fn stop_during_typing_blocks_further_chunks_and_resume() {
+        let mut e = armed_engine();
+        let epoch = e.epoch;
+        reduce(
+            &mut e,
+            Event::ActionChunkTyped {
+                epoch,
+                step_id: "type-1".into(),
+                chars_done: 4,
+                total_chars: 20,
+                caret: Some(Point { x: 10.0, y: 20.0 }),
+            },
+        );
+        assert_eq!(e.overlay.visual, OverlayVisualState::Typing);
+
+        reduce(
+            &mut e,
+            Event::Interrupt {
+                reason: InterruptReason::Escape,
+                latch_epoch: None,
+            },
+        );
+        assert_eq!(e.phase, TaskPhase::Stopped);
+        assert!(!e.gate_open);
+
+        // Resume cannot revive a hard-stopped run.
+        reduce(&mut e, Event::Resume);
+        assert_eq!(e.phase, TaskPhase::Stopped);
+        assert!(!e.gate_open);
+
+        // Late chunk is ignored.
+        let cmds = reduce(
+            &mut e,
+            Event::ActionChunkTyped {
+                epoch,
+                step_id: "type-1".into(),
+                chars_done: 8,
+                total_chars: 20,
+                caret: None,
+            },
+        );
+        assert!(cmds.is_empty());
+    }
+
+    #[test]
+    fn permission_loss_revokes_running_task_and_blocks_resume() {
+        let mut e = armed_engine();
+        let cmds = reduce(
+            &mut e,
+            Event::UpdatePermissions(PermissionsState {
+                accessibility: false,
+                screen_recording: true,
+                microphone: true,
+            }),
+        );
+        assert!(!e.gate_open);
+        assert_eq!(e.phase, TaskPhase::Paused);
+        assert_eq!(e.last_interrupt, Some(InterruptReason::PermissionLost));
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            Command::CloseInputGate {
+                release_held_input: true,
+                ..
+            }
+        )));
+
+        reduce(&mut e, Event::Resume);
+        assert!(!e.gate_open);
+        assert_eq!(e.phase, TaskPhase::Paused);
+    }
+
+    #[test]
+    fn pay_and_delete_reject_voice_approval_and_expire() {
+        let mut e = armed_engine();
+        let pay = sample_proposal(e.revision, e.epoch, "pay-1", EffectKind::Pay);
+        let cmds = reduce(
+            &mut e,
+            Event::SubmitProposal {
+                proposal: pay,
+                now_ms: 1000,
+                target_context: "Safari".into(),
+            },
+        );
+        assert!(!has_dispatch(&cmds));
+        let req_id = e.pending_consent.as_ref().unwrap().id.clone();
+
+        // Voice approval must be rejected without dismissing or dispatching.
+        let cmds = reduce(
+            &mut e,
+            Event::ConsentDecision {
+                request_id: req_id.clone(),
+                approved: true,
+                channel: ApprovalChannel::Voice,
+                now_ms: 2000,
+            },
+        );
+        assert!(!has_dispatch(&cmds));
+        assert!(e.pending_consent.is_some());
+
+        // Expired click approval must fail closed.
+        let cmds = reduce(
+            &mut e,
+            Event::ConsentDecision {
+                request_id: req_id,
+                approved: true,
+                channel: ApprovalChannel::Click,
+                now_ms: 1000 + CONSENT_TTL_MS + 1,
+            },
+        );
+        assert!(!has_dispatch(&cmds));
+        assert!(!e.gate_open);
+        assert_eq!(e.phase, TaskPhase::Paused);
+    }
+
+    #[test]
+    fn send_allows_voice_approval_while_fresh() {
+        let mut e = armed_engine();
+        let send = sample_proposal(e.revision, e.epoch, "send-1", EffectKind::Send);
+        reduce(
+            &mut e,
+            Event::SubmitProposal {
+                proposal: send,
+                now_ms: 1000,
+                target_context: "Mail.app".into(),
+            },
+        );
+        let req_id = e.pending_consent.as_ref().unwrap().id.clone();
+        let cmds = reduce(
+            &mut e,
+            Event::ConsentDecision {
+                request_id: req_id,
+                approved: true,
+                channel: ApprovalChannel::Voice,
+                now_ms: 1500,
+            },
+        );
+        assert!(has_dispatch(&cmds));
+        assert!(e.pending_consent.is_none());
+    }
+
+    #[test]
+    fn watch_mode_never_dispatches_actions() {
+        let mut e = armed_engine();
+        reduce(&mut e, Event::SetMode(Mode::Watch));
+        assert!(!e.gate_open);
+        let p = sample_proposal(e.revision, e.epoch, "watch-1", EffectKind::Navigate);
+        let cmds = reduce(
+            &mut e,
+            Event::SubmitProposal {
+                proposal: p,
+                now_ms: 1000,
+                target_context: "Safari".into(),
+            },
+        );
+        assert!(!has_dispatch(&cmds));
+    }
+
+    #[test]
+    fn stop_latch_is_atomic_across_trip_and_open() {
+        let latch = StopLatch::new();
+        assert!(!latch.is_open());
+        assert_eq!(latch.epoch(), 1);
+        assert!(latch.open_for_epoch(1));
+        assert!(latch.allows(1));
+        assert!(!latch.allows(2));
+
+        let next = latch.trip();
+        assert_eq!(next, 2);
+        assert!(!latch.is_open());
+        assert!(!latch.allows(1));
+        assert!(!latch.allows(2));
+        // Opening with stale epoch fails.
+        assert!(!latch.open_for_epoch(1));
+        assert!(latch.open_for_epoch(2));
+        assert!(latch.allows(2));
+    }
+}
