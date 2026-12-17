@@ -86,9 +86,7 @@ impl InputDriver {
                 }
                 Ok(())
             }
-            ActionKind::KeyChord { .. } => {
-                Err(InputError::Unsupported("key chords wired in Milestone 2"))
-            }
+            ActionKind::KeyChord { key, modifiers } => self.key_chord(epoch, key, modifiers),
         }
     }
 
@@ -198,6 +196,25 @@ impl InputDriver {
         Ok(())
     }
 
+    /// Sends a single key with optional modifiers (`cmd`, `ctrl`, `alt`, `shift`).
+    pub fn key_chord(
+        &self,
+        epoch: u64,
+        key: &str,
+        modifiers: &[String],
+    ) -> Result<(), InputError> {
+        self.ensure_open(epoch)?;
+        #[cfg(target_os = "macos")]
+        {
+            macos::post_key_chord(key, modifiers)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (key, modifiers);
+            Err(InputError::Unsupported("macOS only"))
+        }
+    }
+
     /// Dev-only proof-of-life: nudges the cursor slightly in a small triangle
     /// and returns to its starting position without clicking or typing.
     pub fn proof_of_life_nudge(&self, epoch: u64) -> Result<(), InputError> {
@@ -236,7 +253,8 @@ impl InputDriver {
 #[cfg(target_os = "macos")]
 mod macos {
     use core_graphics::event::{
-        CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+        ScrollEventUnit,
     };
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::geometry::CGPoint;
@@ -293,6 +311,47 @@ mod macos {
     pub fn post_unicode_string(text: &str) -> Result<(), InputError> {
         post_key(0, true, Some(text))?;
         post_key(0, false, None)
+    }
+
+    pub fn keycode_for(key: &str) -> Option<u16> {
+        Some(match key.to_lowercase().as_str() {
+            "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7,
+            "c" => 8, "v" => 9, "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15,
+            "y" => 16, "t" => 17, "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22,
+            "5" => 23, "=" => 24, "9" => 25, "7" => 26, "-" => 27, "8" => 28, "0" => 29,
+            "]" => 30, "o" => 31, "u" => 32, "[" => 33, "i" => 34, "p" => 35,
+            "return" | "enter" => 36, "l" => 37, "j" => 38, "k" => 40, "n" => 45, "m" => 46,
+            "tab" => 48, "space" => 49, "delete" | "backspace" => 51, "escape" | "esc" => 53,
+            "left" => 123, "right" => 124, "down" => 125, "up" => 126,
+            _ => return None,
+        })
+    }
+
+    pub fn post_key_chord(key: &str, modifiers: &[String]) -> Result<(), InputError> {
+        let code = keycode_for(key).ok_or(InputError::Unsupported("unknown keycode"))?;
+        let mut flags = CGEventFlags::CGEventFlagNull;
+        for m in modifiers {
+            match m.to_lowercase().as_str() {
+                "cmd" | "command" | "meta" => flags |= CGEventFlags::CGEventFlagCommand,
+                "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
+                "alt" | "option" | "opt" => flags |= CGEventFlags::CGEventFlagAlternate,
+                "shift" => flags |= CGEventFlags::CGEventFlagShift,
+                _ => {}
+            }
+        }
+        let src = source()?;
+        let down = CGEvent::new_keyboard_event(src.clone(), code, true)
+            .map_err(|_| InputError::EventCreation("keyboard down"))?;
+        down.set_flags(flags);
+        tag(&down);
+        down.post(CGEventTapLocation::HID);
+
+        let up = CGEvent::new_keyboard_event(src, code, false)
+            .map_err(|_| InputError::EventCreation("keyboard up"))?;
+        up.set_flags(flags);
+        tag(&up);
+        up.post(CGEventTapLocation::HID);
+        Ok(())
     }
 }
 

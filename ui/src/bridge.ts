@@ -27,6 +27,12 @@ export const bridge = {
     invoke<string>("connect_live", { model }),
   disconnectLive: () => invoke<void>("disconnect_live"),
   sendTypedTurn: (text: string) => invoke<void>("send_typed_turn", { text }),
+  runLocalCommand: (text: string) => invoke<boolean>("run_local_command", { text }),
+  getUsageTotals: () =>
+    invoke<{ duplexSeconds: number; inputTokens: number; outputTokens: number }>(
+      "get_usage_totals",
+    ),
+  clearMemory: () => invoke<void>("clear_memory"),
   // Dev-only commands (rejected by Rust when dev_mode == false).
   devSetOverlayState: (targetState: OverlayVisualState) =>
     invoke<void>("dev_set_overlay_state", { targetState }),

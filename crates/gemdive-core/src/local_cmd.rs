@@ -1,0 +1,128 @@
+use crate::state::{ActionKind, EffectKind, InterruptReason};
+
+/// Result of deterministic Tier-1 local command matching (no model call).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalCommand {
+    Interrupt(InterruptReason),
+    Action {
+        label: String,
+        action: ActionKind,
+        effect: EffectKind,
+    },
+    /// Open an application via macOS Spotlight (`⌘Space` is handled separately
+    /// or `open -a` when explicitly allowlisted by the shell).
+    OpenApp(String),
+}
+
+fn chord(label: &str, key: &str, mods: &[&str], effect: EffectKind) -> LocalCommand {
+    LocalCommand::Action {
+        label: label.into(),
+        action: ActionKind::KeyChord {
+            key: key.into(),
+            modifiers: mods.iter().map(|m| (*m).to_string()).collect(),
+        },
+        effect,
+    }
+}
+
+/// Parses short deterministic spoken/typed commands without invoking any LLM.
+/// Returns `None` for open-ended or ambiguous utterances.
+pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
+    let cleaned: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let s = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    match s.as_str() {
+        "stop" | "stop now" | "cancel" | "abort" | "halt" => {
+            Some(LocalCommand::Interrupt(InterruptReason::StopPhrase))
+        }
+        "wait" | "pause" | "hold on" | "hang on" => {
+            Some(LocalCommand::Interrupt(InterruptReason::PauseButton))
+        }
+        "scroll down" | "page down" => Some(LocalCommand::Action {
+            label: "Scroll down".into(),
+            action: ActionKind::Scroll { dx: 0, dy: -420 },
+            effect: EffectKind::Navigate,
+        }),
+        "scroll up" | "page up" => Some(LocalCommand::Action {
+            label: "Scroll up".into(),
+            action: ActionKind::Scroll { dx: 0, dy: 420 },
+            effect: EffectKind::Navigate,
+        }),
+        "scroll left" => Some(LocalCommand::Action {
+            label: "Scroll left".into(),
+            action: ActionKind::Scroll { dx: 320, dy: 0 },
+            effect: EffectKind::Navigate,
+        }),
+        "scroll right" => Some(LocalCommand::Action {
+            label: "Scroll right".into(),
+            action: ActionKind::Scroll { dx: -320, dy: 0 },
+            effect: EffectKind::Navigate,
+        }),
+        "go back" | "back" => Some(chord("Back (⌘[)", "[", &["cmd"], EffectKind::Navigate)),
+        "go forward" | "forward" => Some(chord("Forward (⌘])", "]", &["cmd"], EffectKind::Navigate)),
+        "new tab" => Some(chord("New tab (⌘T)", "t", &["cmd"], EffectKind::Navigate)),
+        "close tab" => Some(chord("Close tab (⌘W)", "w", &["cmd"], EffectKind::Navigate)),
+        "new window" | "new document" | "new note" => {
+            Some(chord("New (⌘N)", "n", &["cmd"], EffectKind::Navigate))
+        }
+        "find" | "search page" => Some(chord("Find (⌘F)", "f", &["cmd"], EffectKind::Read)),
+        "address bar" | "focus address bar" | "url bar" => {
+            Some(chord("Address bar (⌘L)", "l", &["cmd"], EffectKind::Navigate))
+        }
+        "refresh" | "reload" => Some(chord("Reload (⌘R)", "r", &["cmd"], EffectKind::Navigate)),
+        "copy" => Some(chord("Copy (⌘C)", "c", &["cmd"], EffectKind::Read)),
+        "paste" => Some(chord("Paste (⌘V)", "v", &["cmd"], EffectKind::Edit)),
+        "undo" => Some(chord("Undo (⌘Z)", "z", &["cmd"], EffectKind::Edit)),
+        "select all" => Some(chord("Select all (⌘A)", "a", &["cmd"], EffectKind::Read)),
+        "press enter" | "press return" | "hit enter" => {
+            Some(chord("Return", "return", &[], EffectKind::Edit))
+        }
+        "tab" | "next field" => Some(chord("Tab", "tab", &[], EffectKind::Navigate)),
+        _ => {
+            if let Some(rest) = s.strip_prefix("open ") {
+                let app = rest.trim();
+                if !app.is_empty() && app.len() <= 40 && app.split_whitespace().count() <= 3 {
+                    return Some(LocalCommand::OpenApp(app.to_string()));
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_deterministic_commands_and_skips_ambiguous() {
+        assert_eq!(
+            parse_local_command("Stop!"),
+            Some(LocalCommand::Interrupt(InterruptReason::StopPhrase))
+        );
+        assert_eq!(
+            parse_local_command("  wait... "),
+            Some(LocalCommand::Interrupt(InterruptReason::PauseButton))
+        );
+        assert!(matches!(
+            parse_local_command("Scroll down"),
+            Some(LocalCommand::Action {
+                action: ActionKind::Scroll { dy: -420, .. },
+                ..
+            })
+        ));
+        assert_eq!(
+            parse_local_command("open TextEdit"),
+            Some(LocalCommand::OpenApp("textedit".into()))
+        );
+        assert_eq!(
+            parse_local_command("find the overdue invoices and draft a note"),
+            None
+        );
+    }
+}
