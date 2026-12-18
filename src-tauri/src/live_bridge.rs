@@ -986,10 +986,31 @@ impl LiveRuntime {
                                 voice_target = Some(VoiceTarget::from_snapshot(&handle.snapshot()));
                             }
                             LiveInbound::UserTranscript { text, is_final } => {
-                                let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                let slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                 if cancel.is_cancelled() { break; }
                                 if let Some(h) = pending_fast_cmd.take() {
                                     h.abort();
+                                }
+                                if !is_final
+                                    && gemdive_core::local_cmd::is_hard_stop_phrase(&text, true)
+                                {
+                                    if let Some(h) = pending_route_cmd.take() {
+                                        h.abort();
+                                    }
+                                    runtime.router_active.store(false, Ordering::Release);
+                                    runtime.telemetry.record(
+                                        "interrupt",
+                                        "Voice stop (session ended)",
+                                        Some(0),
+                                        true,
+                                        None,
+                                    );
+                                    runtime.emit_telemetry();
+                                    handle.interrupt_now(InterruptReason::StopPhrase);
+                                    drop(slot);
+                                    runtime.flush_audio();
+                                    runtime.stop();
+                                    break;
                                 }
                                 voice_target.get_or_insert_with(|| VoiceTarget::from_snapshot(&handle.snapshot()));
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
@@ -1015,10 +1036,31 @@ impl LiveRuntime {
                                 if is_final {
                                     runtime.telemetry.mark_turn_start();
                                     let already_dispatched = turn_fast_dispatched.swap(false, Ordering::AcqRel);
-                                    let target = voice_target.take().unwrap_or(VoiceTarget::None);
+                                    let mut target = voice_target.take().unwrap_or(VoiceTarget::None);
+                                    if matches!(target, VoiceTarget::None) {
+                                        target = VoiceTarget::from_snapshot(&handle.snapshot());
+                                    }
                                     match gemdive_core::parse_local_command(&text) {
                                         Some(LocalCommand::Interrupt(reason)) => {
+                                            if let Some(h) = pending_route_cmd.take() {
+                                                h.abort();
+                                            }
+                                            runtime.router_active.store(false, Ordering::Release);
                                             handle.interrupt_now(reason);
+                                            if reason.is_hard_stop() {
+                                                runtime.telemetry.record(
+                                                    "interrupt",
+                                                    "Voice stop (session ended)",
+                                                    Some(0),
+                                                    true,
+                                                    None,
+                                                );
+                                                runtime.emit_telemetry();
+                                                drop(slot);
+                                                runtime.flush_audio();
+                                                runtime.stop();
+                                                break;
+                                            }
                                         }
                                         Some(LocalCommand::SetMode(mode)) => {
                                             if mode == Mode::Do {
@@ -1044,15 +1086,36 @@ impl LiveRuntime {
                                             };
                                             if !fired {
                                                 if let Some(event) = target.command(&text, now_ms()) {
+                                                    if matches!(
+                                                        event,
+                                                        Event::ApproveBrief { .. } | Event::ApproveSession { .. }
+                                                    ) {
+                                                        runtime.set_do_mode_silent(true);
+                                                    }
                                                     if let Event::ConsentDecision { now_ms, .. } = &event {
                                                         runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
                                                     }
                                                     handle.send(event);
-                                                } else if !already_dispatched
-                                                    && should_route_with_decision2(&text)
-                                                {
+                                                } else {
                                                     let snap = handle.snapshot();
-                                                    if !snap.standby
+                                                    if !already_dispatched
+                                                        && !snap.standby
+                                                        && matches!(snap.mode, Mode::Talk | Mode::Watch)
+                                                        && gemdive_core::local_cmd::has_explicit_action_intent(&text)
+                                                    {
+                                                        runtime.set_do_mode_silent(true);
+                                                        handle.send(Event::SetMode(Mode::Do));
+                                                        runtime.telemetry.record(
+                                                            "local_cmd",
+                                                            "Auto-mode → do",
+                                                            Some(0),
+                                                            true,
+                                                            None,
+                                                        );
+                                                        runtime.emit_telemetry();
+                                                    } else if !already_dispatched
+                                                        && should_route_with_decision2(&text)
+                                                        && !snap.standby
                                                         && snap.mode == Mode::Do
                                                         && snap.phase == TaskPhase::Running
                                                         && snap.gate_open
@@ -1588,9 +1651,7 @@ impl VoiceTarget {
             };
         }
         match snap.phase {
-            TaskPhase::Ready if snap.mode == Mode::Do && snap.active_brief.is_some() => {
-                Self::Plan(snap.revision)
-            }
+            TaskPhase::Ready if snap.active_brief.is_some() => Self::Plan(snap.revision),
             TaskPhase::Paused => Self::Paused(snap.epoch),
             _ => Self::None,
         }
@@ -2077,6 +2138,9 @@ fn handle_tool_call(
                 success_check,
             };
             if name == "propose_task" {
+                if snap.mode != Mode::Do {
+                    handle.send(Event::SetMode(Mode::Do));
+                }
                 handle.send(Event::StartTask { brief });
             } else {
                 handle.send(Event::ReviseTask { brief });
@@ -2280,6 +2344,10 @@ mod tests {
             Some(Event::ApproveBrief { revision: 4 })
         );
         assert_eq!(
+            VoiceTarget::Plan(4).command("okay, approve it", 0),
+            Some(Event::ApproveBrief { revision: 4 })
+        );
+        assert_eq!(
             VoiceTarget::Plan(4).command("Approve for this session", 0),
             Some(Event::ApproveSession { revision: 4 })
         );
@@ -2377,7 +2445,11 @@ mod tests {
             let pcm = fetch_greeting(cfg, &CancellationToken::new())
                 .await
                 .unwrap();
-            eprintln!("{model:?} received {} ms of greeting audio", pcm.len() / 48);
+            let (peak, rms) = gemdive_audio::pcm16le_levels(&pcm);
+            eprintln!(
+                "{model:?} received {} ms of greeting audio (peak={peak:.4}, rms={rms:.4})",
+                pcm.len() / 48
+            );
             assert!(pcm.len() > 4800);
         }
     }

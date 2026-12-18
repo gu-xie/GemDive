@@ -91,6 +91,72 @@ pub fn resample_f32_to_pcm16le(input: &[f32], from_hz: u32, to_hz: u32) -> Vec<u
     out
 }
 
+/// Returns `(peak, rms)` normalized to `0.0..=1.0` for little-endian signed 16-bit PCM.
+pub fn pcm16le_levels(bytes: &[u8]) -> (f32, f32) {
+    let chunks = bytes.as_chunks::<2>().0;
+    if chunks.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut peak = 0.0_f32;
+    let mut sum_sq = 0.0_f32;
+    for &c in chunks {
+        let v = (i16::from_le_bytes(c) as f32 / i16::MAX as f32).abs();
+        if v > peak {
+            peak = v;
+        }
+        sum_sq += v * v;
+    }
+    (peak, (sum_sq / chunks.len() as f32).sqrt())
+}
+
+/// Normalizes a buffered little-endian 16-bit PCM preview clip to a clear,
+/// consistent loudness (~`-12.4 dBFS` active RMS, soft-limited below `0.98`
+/// peak) so quiet Gemini voice presets are easy to compare during onboarding.
+pub fn normalize_pcm16le_preview(bytes: &[u8]) -> Vec<u8> {
+    const ACTIVE_FLOOR: f32 = 0.005;
+    const MIN_ACTIVE_RMS: f32 = 0.003;
+    const TARGET_RMS: f32 = 0.24;
+    const MAX_GAIN: f32 = 6.0;
+    const KNEE: f32 = 0.88;
+
+    let chunks = bytes.as_chunks::<2>().0;
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    let mut active_sq = 0.0_f32;
+    let mut active_count = 0usize;
+    for &c in chunks {
+        let v = i16::from_le_bytes(c) as f32 / i16::MAX as f32;
+        if v.abs() >= ACTIVE_FLOOR {
+            active_sq += v * v;
+            active_count += 1;
+        }
+    }
+    let active_rms = if active_count > 0 {
+        (active_sq / active_count as f32).sqrt()
+    } else {
+        0.0
+    };
+    if active_rms < MIN_ACTIVE_RMS || active_rms >= TARGET_RMS {
+        return bytes.to_vec();
+    }
+    let gain = (TARGET_RMS / active_rms).clamp(1.0, MAX_GAIN);
+    let mut out = Vec::with_capacity(chunks.len() * 2);
+    for &c in chunks {
+        let x = (i16::from_le_bytes(c) as f32 / i16::MAX as f32) * gain;
+        let a = x.abs();
+        let limited = if a <= KNEE {
+            x
+        } else {
+            let headroom = 0.98 - KNEE;
+            x.signum() * (KNEE + headroom * ((a - KNEE) / headroom).tanh())
+        };
+        let s16 = (limited.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        out.extend_from_slice(&s16.to_le_bytes());
+    }
+    out
+}
+
 /// Linearly resamples mono `i16` samples to `f32` at `to_hz`.
 pub fn resample_i16_to_f32(input: &[i16], from_hz: u32, to_hz: u32) -> Vec<f32> {
     if input.is_empty() || from_hz == 0 || to_hz == 0 {
@@ -625,12 +691,20 @@ fn start_output(
 }
 
 pub fn play_greeting(pcm: &[u8], volume: f32, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    let normalized = normalize_pcm16le_preview(pcm);
     let queue = PlaybackQueue::new();
     queue.set_volume(volume);
+    let mut chunks = normalized
+        .chunks(OUTPUT_SAMPLE_RATE as usize * 2)
+        .peekable();
+    // Pre-buffer up to 1 s before opening the output stream so the first syllable
+    // is ready immediately when the first CoreAudio render callback fires.
+    if let Some(first) = chunks.next() {
+        queue.push_pcm24k_le(first);
+    }
     let (stream, desc) = start_output(&queue, None, Arc::new(AtomicBool::new(false)));
     let _stream = stream.ok_or_else(|| format!("Cannot open audio output ({desc})"))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let mut chunks = pcm.chunks(OUTPUT_SAMPLE_RATE as usize * 2).peekable();
     while chunks.peek().is_some() || !queue.is_empty() {
         if cancelled() {
             return Err("Voice test cancelled".into());
@@ -653,6 +727,26 @@ pub fn play_greeting(pcm: &[u8], volume: f32, cancelled: impl Fn() -> bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_preview_boosts_quiet_speech_without_clipping() {
+        // Quiet 440 Hz tone at ~0.06 peak (~0.042 RMS) with leading silence.
+        let mut pcm = vec![0u8; 400];
+        for i in 0..4800 {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 24_000.0).sin() * 0.06;
+            pcm.extend_from_slice(&((v * i16::MAX as f32) as i16).to_le_bytes());
+        }
+        let (peak_before, rms_before) = pcm16le_levels(&pcm);
+        let out = normalize_pcm16le_preview(&pcm);
+        let (peak_after, rms_after) = pcm16le_levels(&out);
+        assert!(rms_after > rms_before * 4.0, "expected boost: {rms_before} -> {rms_after}");
+        assert!(peak_after > peak_before * 4.0);
+        assert!(peak_after <= 0.99);
+
+        // Pure silence is left untouched (no noise-floor amplification).
+        let silence = vec![0u8; 960];
+        assert_eq!(normalize_pcm16le_preview(&silence), silence);
+    }
 
     #[test]
     fn detects_headset_handoff_and_bluetooth_profile_changes() {
