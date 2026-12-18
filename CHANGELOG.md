@@ -2,7 +2,7 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
-## [Unreleased]
+## [0.1.8]
 
 ### The island
 - Gem now appears in a translucent island centred under the menu bar instead of a pill above the macOS Dock. It uses native macOS frosted glass and grows downward only as far as its content needs.
