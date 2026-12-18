@@ -34,7 +34,7 @@ Press **Esc** to stop immediately. Moving the mouse or pressing a key during des
 
 ### Voice commands in Do mode
 
-The following controls are available in the development build. The dock shows each tip the first three times it applies. Say a command on its own, optionally starting with “Gem”.
+The dock shows each tip the first three times it applies. Say a command on its own, optionally starting with “Gem”.
 
 | Say | What happens |
 | --- | --- |

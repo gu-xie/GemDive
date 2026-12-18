@@ -2,6 +2,19 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.7]
+
+### Voice and desktop control
+- Meet Gem. Replies are shorter and the dock shows rolling captions with voice tips that retire after three appearances.
+- Ordinary conversation no longer pauses desktop actions. Say “Pause”, “Resume” or “Stop”. Press Esc to stop immediately.
+- Say “I approve” for one plan or “Approve for this session” for routine follow-ups within the approved app scope and restrictions. Stop the session to revoke approval.
+- Sending still requires separate confirmation. Say “Approve send” for the pending request. Payments and deletions always require a click or key.
+- Voice controls use completed transcripts and do not verify who spoke.
+
+### Audio
+- Added echo cancellation to reduce feedback from speakers into the microphone.
+- GemDive now follows macOS audio device changes during a session, including switching to AirPods.
+
 ## [0.1.6]
 
 ### Fixed
