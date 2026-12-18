@@ -307,10 +307,33 @@
   const navWrap = document.getElementById("navWrap");
   const scrollBar = document.getElementById("scrollBar");
 
+  const links = Array.from(document.querySelectorAll(".nav-links a"));
+  const glider = document.querySelector(".nav-glider");
+  function positionGlider(link) {
+    glider.style.opacity = link ? "1" : "0";
+    if (!link) return;
+    glider.style.width = link.offsetWidth + 20 + "px";
+    glider.style.transform = "translateX(" + link.offsetLeft + "px)";
+  }
+  let active;
+  for (const link of links) {
+    link.addEventListener("mouseenter", () => positionGlider(link));
+    link.addEventListener("mouseleave", () => positionGlider(active));
+  }
+  window.addEventListener("resize", () => positionGlider(active));
   function onScroll() {
     const y = window.scrollY;
     navWrap.classList.toggle("scrolled", y > 10);
     const max = document.documentElement.scrollHeight - window.innerHeight;
+    const next = y >= max - 2 ? links.at(-1) : links.findLast(
+      link => document.querySelector(link.hash).getBoundingClientRect().top <= innerHeight * .38
+    );
+    if (next !== active) {
+      active?.removeAttribute("aria-current");
+      active = next;
+      active?.setAttribute("aria-current", "location");
+      positionGlider(active);
+    }
     const pct = max > 0 ? Math.min(100, Math.max(0, (y / max) * 100)) : 0;
     scrollBar.style.width = `${pct}%`;
   }
@@ -377,34 +400,66 @@
       });
     });
 
-    /* ==================== Smooth Mouse Parallax on Prism Facets ==================== */
-    const parallaxEls = Array.from(document.querySelectorAll("[data-parallax]"));
-    let targetX = 0;
-    let targetY = 0;
-    let curX = 0;
-    let curY = 0;
+  }
 
-    window.addEventListener(
-      "pointermove",
-      (e) => {
-        targetX = e.clientX / window.innerWidth - 0.5;
-        targetY = e.clientY / window.innerHeight - 0.5;
-      },
-      { passive: true },
-    );
-
-    function tickParallax() {
-      curX += (targetX - curX) * 0.06;
-      curY += (targetY - curY) * 0.06;
-      for (const el of parallaxEls) {
-        const depth = Number(el.dataset.parallax || 0);
-        el.style.transform = `translate3d(${(curX * depth).toFixed(2)}px, ${(
-          curY * depth
-        ).toFixed(2)}px, 0)`;
+  // Draw a fading ribbon of phase-shifted voice signals behind the cursor.
+  const signal = document.getElementById("signal");
+  const ctx = signal.getContext("2d");
+  let frame;
+  function drawSignal(time) {
+    const w = signal.width;
+    const h = signal.height;
+    ctx.clearRect(0, 0, w, h);
+    const ink = ctx.createLinearGradient(0, 0, w, 0);
+    ink.addColorStop(0, "transparent");
+    ink.addColorStop(.32, "#237aff");
+    ink.addColorStop(.55, "#05badf");
+    ink.addColorStop(.8, "#4751ff");
+    ink.addColorStop(1, "transparent");
+    ctx.strokeStyle = ink;
+    ctx.globalAlpha = .36;
+    ctx.lineWidth = w / 1050;
+    for (let i = 0; i < 38; i++) {
+      ctx.beginPath();
+      for (let x = 0; x <= 320; x++) {
+        const u = x / 320;
+        const phase = time / 1500 + i * .065;
+        const amplitude = .18 * Math.sin(u * Math.PI);
+        const wave = Math.sin(u * 16 + phase) * Math.cos(u * 6 - phase * .6);
+        ctx.lineTo(u * w, h * (.52 + amplitude * wave + .002 * (i - 19)));
       }
-      requestAnimationFrame(tickParallax);
+      ctx.stroke();
     }
-    requestAnimationFrame(tickParallax);
+  }
+  new ResizeObserver(() => {
+    signal.width = signal.clientWidth * 2;
+    signal.height = signal.clientHeight * 2;
+    drawSignal(0);
+  }).observe(signal);
+  function animateSignal(time) {
+    drawSignal(time);
+    frame = requestAnimationFrame(animateSignal);
+  }
+  if (!reducedMotion) {
+    const toggle = document.querySelector(".motion-toggle");
+    toggle.hidden = false;
+    let visible = false;
+    let paused = false;
+    function updateSignal() {
+      cancelAnimationFrame(frame);
+      if (visible && !paused) frame = requestAnimationFrame(animateSignal);
+    }
+    toggle.addEventListener("click", () => {
+      paused = !paused;
+      toggle.closest(".visual").classList.toggle("still", paused);
+      toggle.textContent = paused ? "▶" : "Ⅱ";
+      toggle.setAttribute("aria-label", paused ? "Play illustration" : "Pause illustration");
+      updateSignal();
+    });
+    new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      updateSignal();
+    }).observe(signal);
   }
 
   /* ==================== Copy Quickstart Commands ==================== */

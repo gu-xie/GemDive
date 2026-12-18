@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>GemDive — Your computer, in conversation.</title>
+    <title>GemDive — Your Mac, by voice.</title>
     <meta
       name="description"
       content="GemDive is a voice-controlled macOS desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it at any time."
@@ -15,7 +15,7 @@
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://gemdive.app/" />
-    <meta property="og:title" content="GemDive — Your computer, in conversation." />
+    <meta property="og:title" content="GemDive — Your Mac, by voice." />
     <meta
       property="og:description"
       content="Voice-controlled macOS desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and take over instantly."
@@ -26,7 +26,7 @@
 
     <!-- Twitter -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="GemDive — Your computer, in conversation." />
+    <meta name="twitter:title" content="GemDive — Your Mac, by voice." />
     <meta
       name="twitter:description"
       content="Voice-controlled macOS desktop assistant built in Rust + Tauri 2 and powered by Gemini."
@@ -36,19 +36,6 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <!-- Ambient airy sky-prism canvas -->
-    <div class="bg-canvas" aria-hidden="true">
-      <div class="bg-grid"></div>
-      <div class="orb orb-1" data-parallax="18"></div>
-      <div class="orb orb-2" data-parallax="-24"></div>
-      <div class="orb orb-3" data-parallax="14"></div>
-      <div class="facet facet-1" data-parallax="32"></div>
-      <div class="facet facet-2" data-parallax="-28"></div>
-      <div class="facet facet-3" data-parallax="22"></div>
-      <div class="facet facet-4" data-parallax="-18"></div>
-      <div class="facet facet-5" data-parallax="26"></div>
-    </div>
-
     <header class="nav-wrap" id="navWrap">
       <div class="scroll-bar" id="scrollBar" aria-hidden="true"></div>
       <nav class="nav container" aria-label="Primary">
@@ -56,11 +43,12 @@
           <img src="./assets/gemdive-ink.svg" alt="GemDive" height="24" />
         </a>
         <div class="nav-links">
+          <span class="nav-glider" aria-hidden="true"></span>
           <a href="#demo">Demo</a>
           <a href="#modes">Modes</a>
           <a href="#safety">Safety</a>
           <a href="#stack">Stack</a>
-          <a href="#install">Download</a>
+          <a href="#install">Setup</a>
         </div>
         <div class="nav-actions">
           <a
@@ -86,44 +74,48 @@
     <main id="top">
       <!-- Hero -->
       <section class="hero container">
-        <div class="hero-copy">
-          <div class="eyebrow mono kinetic" style="--d: 0ms">
-            <span class="pulse-dot" aria-hidden="true"></span>
-            macOS 14+ · Apple Silicon · Signed &amp; Notarized
+        <div class="intro">
+          <div class="hero-copy">
+            <div class="eyebrow mono kinetic" style="--d: 0ms">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              Voice control for macOS
+            </div>
+            <h1 class="kinetic" style="--d: 90ms">
+              Your Mac,<br />
+              <span class="grad-text">by voice.</span>
+            </h1>
+            <p class="hero-sub kinetic" style="--d: 180ms">
+              Tell GemDive what you need. It can see your screen, click, and type for you. Move your mouse to take over.
+            </p>
+            <div class="hero-ctas kinetic" style="--d: 260ms">
+              <a
+                class="btn btn-primary btn-lg btn-shimmer"
+                href="https://github.com/gu-xie/GemDive/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                ↓ &nbsp; Download for Mac
+              </a>
+              <a class="btn btn-ghost btn-lg" href="#demo">▷ &nbsp; Try the demo</a>
+            </div>
+            <div class="hero-meta mono kinetic" style="--d: 340ms">
+              macOS 14+ · Apple Silicon · Signed &amp; notarized
+            </div>
           </div>
-          <h1 class="kinetic" style="--d: 90ms">
-            Your computer,<br />
-            <span class="grad-text">in conversation.</span>
-          </h1>
-          <p class="hero-sub kinetic" style="--d: 180ms">
-            GemDive is a voice-controlled desktop assistant built in Rust and powered by Gemini.
-            Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it
-            at any time.
-          </p>
-          <div class="hero-ctas kinetic" style="--d: 260ms">
-            <a
-              class="btn btn-primary btn-lg btn-shimmer"
-              href="https://github.com/gu-xie/GemDive/releases/latest"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Download for macOS →
-            </a>
-            <a class="btn btn-ghost btn-lg" href="#demo">Try live demo</a>
-          </div>
-          <div class="hero-meta mono kinetic" style="--d: 340ms">
-            <span>Rust + Tauri 2</span>
-            <i aria-hidden="true"></i>
-            <span>Gemini Live Duplex 1</span>
-            <i aria-hidden="true"></i>
-            <span>No Chrome extension</span>
-            <i aria-hidden="true"></i>
-            <span>MIT License</span>
+          <div class="visual">
+            <canvas aria-hidden="true" id="signal"></canvas>
+            <div class="orbit"></div>
+            <div class="orbit outer"></div>
+            <img class="pointer" src="./assets/gemdive-mark.svg" alt="" />
+            <div class="utterance"><span class="voice"><i></i><i></i><i></i><i></i><i></i></span>“Find my overdue invoices”</div>
+            <button class="motion-toggle" hidden type="button" aria-label="Pause illustration">Ⅱ</button>
           </div>
         </div>
 
         <!-- Interactive Desktop Stage -->
         <div class="stage-wrap kinetic" id="demo" style="--d: 420ms">
+          <h2>See GemDive in action.</h2>
+          <p>Follow a simulated task or choose a step to explore.</p>
           <div class="stage-controls" role="group" aria-label="Preview cursor state">
             <button class="chip" data-st="idle" type="button">Standby</button>
             <button class="chip" data-st="listening" type="button">Talk</button>
