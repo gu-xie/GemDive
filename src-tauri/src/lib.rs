@@ -13,7 +13,7 @@ use base64::Engine;
 use gemdive_acp::{is_agy_installed, AcpEvent, AcpSession, AcpSessionInfo};
 use gemdive_capture::{
     capture_display, crop_jpeg, display_bounds, display_containing_point, patch_matches,
-    recognize_text, render_marked_copy, CaptureWorker, MarkedBox, LIVE_JPEG_QUALITY,
+    recognize_text, render_marked_copy, CaptureWorker, FrameCache, MarkedBox, LIVE_JPEG_QUALITY,
     LIVE_MAX_LONG_EDGE,
 };
 use gemdive_core::guard::{
@@ -542,6 +542,10 @@ impl CommandHandler for ShellHandler {
                 handle.interrupt_now(InterruptReason::VerificationFailed);
                 return;
             }
+            // Snapshot the FrameCache version before actuating so SCStream callers
+            // can await the very next composited frame (~16-33 ms) instead of
+            // spawning `/usr/sbin/screencapture`.
+            let pre_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
             // Actuate strictly once — never blind retry.
             let mut last_cursor = None;
             let exec_res = driver.execute_with_cursor(epoch, &proposal.action, |pt| {
@@ -583,30 +587,60 @@ impl CommandHandler for ShellHandler {
                     let mut observed = !strict_verify;
                     if sync_post && is_screen_recording_granted() && !is_secure_event_input_enabled()
                     {
-                        let attempts = if strict_verify { 2 } else { 1 };
-                        for attempt in 0..attempts {
-                            if stale() {
-                                return;
-                            }
-                            if let Ok(after) = capture_display(
+                        let stream_active =
+                            frames.lock().map(|c| c.is_stream_active()).unwrap_or(false);
+                        if stream_active {
+                            if let Some(after) = FrameCache::wait_for_new(
+                                &frames,
+                                pre_frame_version,
                                 active_display,
-                                format!("post-{step_id}-{attempt}"),
-                                now_ms(),
+                                std::time::Duration::from_millis(180),
                             ) {
-                                let changed =
-                                    before_hash.is_none_or(|before| after.content_hash() != before);
-                                if let Ok(mut cache) = frames.lock() {
-                                    cache.push(after);
-                                }
-                                if changed {
+                                if before_hash.is_none_or(|before| after.content_hash() != before) {
                                     observed = true;
-                                    break;
+                                }
+                            } else if strict_verify {
+                                if let Ok(after) = capture_display(
+                                    active_display,
+                                    format!("post-{step_id}-fallback"),
+                                    now_ms(),
+                                ) {
+                                    let changed = before_hash
+                                        .is_none_or(|before| after.content_hash() != before);
+                                    if let Ok(mut cache) = frames.lock() {
+                                        cache.push(after);
+                                    }
+                                    if changed {
+                                        observed = true;
+                                    }
                                 }
                             }
-                            if attempt == 0 && attempts > 1 {
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    UNCHANGED_FRAME_RETRY_MS,
-                                ));
+                        } else {
+                            let attempts = if strict_verify { 2 } else { 1 };
+                            for attempt in 0..attempts {
+                                if stale() {
+                                    return;
+                                }
+                                if let Ok(after) = capture_display(
+                                    active_display,
+                                    format!("post-{step_id}-{attempt}"),
+                                    now_ms(),
+                                ) {
+                                    let changed = before_hash
+                                        .is_none_or(|before| after.content_hash() != before);
+                                    if let Ok(mut cache) = frames.lock() {
+                                        cache.push(after);
+                                    }
+                                    if changed {
+                                        observed = true;
+                                        break;
+                                    }
+                                }
+                                if attempt == 0 && attempts > 1 {
+                                    std::thread::sleep(std::time::Duration::from_millis(
+                                        UNCHANGED_FRAME_RETRY_MS,
+                                    ));
+                                }
                             }
                         }
                         cap_ms = Some(t_cap.elapsed().as_millis() as u64);
@@ -650,8 +684,10 @@ impl CommandHandler for ShellHandler {
                         updated_at_ms: now_ms(),
                     });
                     // For fast gestures (key_chord/scroll/type_text), refresh the
-                    // frame cache asynchronously ~40 ms later without blocking.
-                    if !sync_post && is_screen_recording_granted() {
+                    // frame cache asynchronously ~40 ms later only when the
+                    // persistent ScreenCaptureKit stream is not already active.
+                    let sck_on = frames.lock().map(|c| c.is_stream_active()).unwrap_or(false);
+                    if !sync_post && !sck_on && is_screen_recording_granted() {
                         let bg_frames = Arc::clone(&frames);
                         let bg_id = step_id;
                         std::thread::sleep(std::time::Duration::from_millis(40));

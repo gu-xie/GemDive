@@ -208,6 +208,76 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
     }
 }
 
+/// Parses unambiguous, single-step routine gestures intended strictly for
+/// immediate zero-LLM execution while an approved **Do** task is actively
+/// running (`gate_open == true`). Includes short directional/game keys
+/// (`"up"`, `"down"`, `"left"`, `"right"`, `"space"`) that are intentionally
+/// NOT matched by `parse_local_command` outside an active Do run.
+pub fn parse_fast_do_action(raw: &str) -> Option<LocalCommand> {
+    if let Some(cmd @ LocalCommand::Action { .. }) = parse_local_command(raw) {
+        return Some(cmd);
+    }
+    let command = normalize_command(raw);
+    match command.as_str() {
+        "up" | "go up" | "move up" | "press up" | "up arrow" => {
+            Some(chord("Up arrow", "up", &[], EffectKind::Navigate))
+        }
+        "down" | "go down" | "move down" | "press down" | "down arrow" => {
+            Some(chord("Down arrow", "down", &[], EffectKind::Navigate))
+        }
+        "left" | "go left" | "move left" | "press left" | "left arrow" => {
+            Some(chord("Left arrow", "left", &[], EffectKind::Navigate))
+        }
+        "right" | "go right" | "move right" | "press right" | "right arrow" => {
+            Some(chord("Right arrow", "right", &[], EffectKind::Navigate))
+        }
+        "space" | "press space" | "hit space" | "spacebar" => {
+            Some(chord("Space", "space", &[], EffectKind::Navigate))
+        }
+        _ => None,
+    }
+}
+
+/// Canonical fingerprint for deduplicating a locally dispatched fast-path
+/// action against the duplicate `request_step` tool call Gemini Live may emit
+/// for the same utterance.
+pub fn action_fingerprint(action: &ActionKind) -> String {
+    match action {
+        ActionKind::KeyChord { key, modifiers } => {
+            let mut mods: Vec<String> = modifiers
+                .iter()
+                .map(|m| match m.trim().to_ascii_lowercase().as_str() {
+                    "command" | "meta" | "super" => "cmd".to_string(),
+                    "control" => "ctrl".to_string(),
+                    "option" | "opt" => "alt".to_string(),
+                    other => other.to_string(),
+                })
+                .collect();
+            mods.sort();
+            mods.dedup();
+            let k = match key.trim().to_ascii_lowercase().as_str() {
+                "return" => "enter".to_string(),
+                "arrowup" | "up_arrow" => "up".to_string(),
+                "arrowdown" | "down_arrow" => "down".to_string(),
+                "arrowleft" | "left_arrow" => "left".to_string(),
+                "arrowright" | "right_arrow" => "right".to_string(),
+                other => other.to_string(),
+            };
+            if mods.is_empty() {
+                format!("key:{k}")
+            } else {
+                format!("key:{}+{k}", mods.join("+"))
+            }
+        }
+        ActionKind::Scroll { dx, dy, .. } => format!("scroll:{}:{}", dx.signum(), dy.signum()),
+        ActionKind::Move { .. } => "move".into(),
+        ActionKind::Click { .. } => "click".into(),
+        ActionKind::DoubleClick { .. } => "double_click".into(),
+        ActionKind::TypeText { text } => format!("type:{}", text.len()),
+        ActionKind::Wait { ms } => format!("wait:{ms}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +372,56 @@ mod tests {
         ] {
             assert_eq!(parse_local_command(phrase), None, "unexpected match for {phrase}");
         }
+    }
+
+    #[test]
+    fn parses_fast_do_actions_and_builds_stable_fingerprints() {
+        assert_eq!(parse_local_command("up"), None);
+        for (phrase, key) in [
+            ("up", "up"),
+            ("Go up!", "up"),
+            ("press up arrow", "up"),
+            ("down", "down"),
+            ("left", "left"),
+            ("right", "right"),
+            ("spacebar", "space"),
+        ] {
+            // "press up arrow" is not in the list; keep explicit variants exact.
+            if phrase == "press up arrow" {
+                assert_eq!(parse_fast_do_action(phrase), None);
+                continue;
+            }
+            match parse_fast_do_action(phrase) {
+                Some(LocalCommand::Action {
+                    action: ActionKind::KeyChord { key: k, modifiers },
+                    ..
+                }) => {
+                    assert_eq!(k, key, "for {phrase}");
+                    assert!(modifiers.is_empty());
+                }
+                other => panic!("expected KeyChord({key}) for {phrase}, got {other:?}"),
+            }
+        }
+        for phrase in ["up to you", "don't go up", "turn left at the corner", "upload"] {
+            assert_eq!(parse_fast_do_action(phrase), None, "unexpected match for {phrase}");
+        }
+        assert_eq!(
+            action_fingerprint(&ActionKind::KeyChord {
+                key: "Return".into(),
+                modifiers: vec!["command".into(), "shift".into()],
+            }),
+            "key:cmd+shift+enter"
+        );
+        assert_eq!(
+            action_fingerprint(&ActionKind::KeyChord {
+                key: "enter".into(),
+                modifiers: vec!["shift".into(), "cmd".into()],
+            }),
+            "key:cmd+shift+enter"
+        );
+        assert_eq!(
+            action_fingerprint(&ActionKind::Scroll { dx: 0, dy: -420, at: None }),
+            action_fingerprint(&ActionKind::Scroll { dx: 0, dy: -120, at: None })
+        );
     }
 }
