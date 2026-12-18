@@ -2,7 +2,7 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
-## [Unreleased]
+## [0.1.9]
 
 ### Do mode and voice
 - Fixed desktop tool calling by replacing the untyped `request_step` payload with a flat schema using normalized 0–1000 screen coordinates (matching `preview_target`) while continuing to accept nested payloads, common aliases, and case-insensitive effects with clearer error hints.
