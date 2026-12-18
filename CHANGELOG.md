@@ -2,6 +2,25 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.16]
+
+### Instant onboarding voice previews
+- Bundled normalized, silence-trimmed 24 kHz mono AAC preview clips for all 16 voice presets (`ui/public/voices/`, 168.3 KB total) along with a reproducible `scripts/generate-voice-previews.mjs` generator.
+- Updated onboarding Step 3 to play previews immediately via `fetch()` and Web Audio `AudioContext.decodeAudioData()` with in-memory caching, instant stop/cancel-on-switch, volume support, and no API key requirement (falling back to the live API only if a clip is missing; Step 4's Test Live still calls Gemini Live).
+
+### Wallpaper-click safety and Show Desktop recovery
+- Added pre-click bare-wallpaper detection in both `request_step` and `on_dispatch` when macOS "Click wallpaper to reveal desktop" is enabled (allowing explicit desktop targets, labeled desktop icons, the menu bar, and the Dock). `request_step` returns an immediate `blocked_reason: "wallpaper"` tool error so Gemini can re-aim or switch screens without pausing the task.
+- Added post-click window-snapshot detection and automatic Show Desktop recovery (reactivating the previously frontmost app, falling back to a tagged `F11` if windows remain scattered).
+
+### Simultaneous dual-screen awareness
+- Mapped visible normal app owner names (never private window titles) to each display in the initial multi-display prompt, `displays_json`, and `propose_task` results.
+- Added automatic display following when opening apps on another monitor (voice and local `OpenApp`, plus `propose_task` when `allowed_apps` is only visible on a non-active display), immediately pushing a fresh frame of the switched display on voice `OpenApp`.
+
+### Click alignment and Accessibility hardening
+- Configured `SCStream` with exact full-display scaling (`sourceRect`, `scalesToFit = YES`, `preservesAspectRatio = NO`, `includeMenuBar = YES`) so normalized coordinates map 1:1 to display bounds.
+- Added fast Accessibility snap-to-center (`snap_point_to_control`) for compact named interactive controls in `request_step`, read back the actual overlay window origin after `set_window_frame_quartz`, and adjusted the cursor tip `HOTSPOT_Y` from `2` to `1`.
+- Added `CFGetTypeID` guards and messaging timeouts (80–150 ms) in macOS Accessibility lookups, plus a panic hook writing backtraces to `~/Library/Application Support/com.guxie.gemdive/crash.log`.
+
 ## [0.1.15]
 
 ### Fast approval gate and instant app launching
