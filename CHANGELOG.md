@@ -2,6 +2,12 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.6]
+
+### Fixed
+- GemDive now reads Gemini Live events sent in binary WebSocket frames. Previously it could miss the connection confirmation, time out, or drop spoken replies.
+- **Test Live** in onboarding now plays a short Gemini greeting using your selected model and voice. The test uses no microphone or screen data and reports connection, speech, and speaker errors separately.
+
 ## [0.1.5]
 
 ### Fixed

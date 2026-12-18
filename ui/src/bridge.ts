@@ -46,6 +46,7 @@ export const bridge = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>("update_settings", { settings }),
   getHotkeyStatus: () => invoke<string>("get_hotkey_status"),
+  testLiveVoice: () => invoke<void>("test_live_voice"),
   testAudioOutput: () => invoke<string>("test_audio_output"),
   getTelemetry: () => invoke<TelemetrySnapshot>("get_telemetry"),
   clearTelemetry: () => invoke<void>("clear_telemetry"),

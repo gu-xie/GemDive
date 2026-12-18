@@ -444,6 +444,15 @@ pub fn parse_inbound_with_sources(
     }
 }
 
+// JSON events may arrive in either WebSocket data opcode. Keep control
+// frames intact, especially Close with its server-supplied reason.
+fn normalize_frame(frame: Message) -> Result<Message, tokio_tungstenite::tungstenite::Error> {
+    match frame {
+        Message::Binary(_) => frame.into_text().map(Message::Text),
+        other => Ok(other),
+    }
+}
+
 /// Active Gemini Live Interactions WebSocket session.
 #[derive(Clone)]
 pub struct LiveSession {
@@ -568,7 +577,7 @@ impl LiveSession {
         let mut early_events = Vec::new();
         let wait_res = tokio::time::timeout(timeout, async {
             while let Some(msg) = stream.next().await {
-                match msg {
+                match msg.and_then(normalize_frame) {
                     Ok(Message::Text(txt)) => {
                         if let Some(parsed) =
                             parse_inbound_with_sources(&txt, &mut transcript_sources)
@@ -661,7 +670,7 @@ impl LiveSession {
                         }
                     }
                 };
-                match msg {
+                match msg.and_then(normalize_frame) {
                     Ok(Message::Text(txt)) => {
                         if let Some(parsed) =
                             parse_inbound_with_sources(&txt, &mut transcript_sources)
@@ -789,6 +798,55 @@ mod tests {
                 .unwrap();
             assert!(matches!(end, Some(LiveInbound::Error { .. })));
         }
+    }
+
+    #[tokio::test]
+    async fn binary_json_carries_confirmation_audio_and_errors() {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let (a, b) = tokio::io::duplex(4096);
+        let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let peer = async {
+            server.next().await.unwrap().unwrap();
+            for event in [
+                json!({"event_type":"interaction.connected"}),
+                json!({"event_type":"output.audio.append","data":"AQI="}),
+                json!({"event_type":"error","error":{"message":"test failure"}}),
+            ] {
+                server
+                    .send(Message::Binary(event.to_string().into_bytes().into()))
+                    .await
+                    .unwrap();
+            }
+        };
+        let attach = LiveSession::attach_socket(
+            LiveModel::Duplex1,
+            "test".into(),
+            client,
+            Duration::from_millis(250),
+        );
+        let (result, ()) = tokio::join!(attach, peer);
+        let (_session, mut inbound) = result.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(matches!(
+                inbound.recv().await,
+                Some(LiveInbound::SessionReady { .. })
+            ));
+            assert_eq!(
+                inbound.recv().await,
+                Some(LiveInbound::AudioDelta {
+                    pcm24k_le: vec![1, 2]
+                })
+            );
+            assert_eq!(
+                inbound.recv().await,
+                Some(LiveInbound::Error {
+                    message: "test failure".into()
+                })
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

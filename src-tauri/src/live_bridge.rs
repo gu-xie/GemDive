@@ -206,6 +206,29 @@ impl LiveRuntime {
         handle.send(Event::RefreshSnapshot);
     }
 
+    pub async fn test_greeting(&self, cfg: LiveConfig, volume: f32) -> Result<(), String> {
+        let owner = self
+            .reserve_idle()
+            .ok_or("End the active session before testing")?;
+        let result = fetch_greeting(cfg, &owner).await;
+        let playback_owner = owner.clone();
+        let result = match result {
+            Ok(pcm) if !owner.is_cancelled() => tokio::task::spawn_blocking(move || {
+                gemdive_audio::play_greeting(&pcm, volume, || playback_owner.is_cancelled())
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r),
+            Ok(_) => Err("Voice test cancelled".into()),
+            Err(err) => Err(err),
+        };
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !owner.is_cancelled() {
+            slot.invalidate();
+        }
+        result
+    }
+
     pub async fn connect(
         &self,
         model: LiveModel,
@@ -719,6 +742,59 @@ impl LiveRuntime {
     }
 }
 
+// Send only digital silence to Duplex. No device input, screen capture or
+// desktop tools run during the test. Close before playing the buffered reply.
+async fn fetch_greeting(mut cfg: LiveConfig, owner: &CancellationToken) -> Result<Vec<u8>, String> {
+    cfg.system_instruction = "Immediately say only 'Hello, I am GemDive' aloud, then wait.".into();
+    let model = cfg.model;
+    let (session, mut inbound) = tokio::select! {
+        _ = owner.cancelled() => return Err("Voice test cancelled".into()),
+        result = tokio::time::timeout(Duration::from_secs(25), LiveSession::connect(cfg)) =>
+            result.map_err(|_| "Live connection timed out".to_string())?.map_err(|e| e.to_string())?,
+    };
+    let result = tokio::time::timeout(Duration::from_secs(12), async {
+        if model == LiveModel::Live1 {
+            session.send(LiveOutbound::TextTurn("Greet me now.".into())).await.map_err(|e| e.to_string())?;
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pcm = Vec::new();
+        let mut last_sound = None;
+        loop {
+            tokio::select! {
+                _ = owner.cancelled() => return Err("Voice test cancelled".into()),
+                _ = tick.tick() => {
+                    if last_sound.is_some_and(|t: std::time::Instant| t.elapsed() >= Duration::from_millis(700)) {
+                        return Ok(pcm);
+                    }
+                    if model == LiveModel::Duplex1 {
+                        session.send(LiveOutbound::AudioChunk(silence_chunk_100ms())).await.map_err(|e| e.to_string())?;
+                    }
+                }
+                ev = inbound.recv() => match ev {
+                    Some(LiveInbound::AudioDelta { pcm24k_le }) => {
+                        if pcm24k_le.as_chunks::<2>().0.iter().any(|s| i16::from_le_bytes(*s).unsigned_abs() > 128) {
+                            last_sound = Some(std::time::Instant::now());
+                        }
+                        if last_sound.is_some() {
+                            pcm.extend(pcm24k_le);
+                            if pcm.len() >= 48_000 * 5 { return Ok(pcm); }
+                        }
+                    }
+                    Some(LiveInbound::Error { message }) => return Err(message),
+                    Some(LiveInbound::Closed { .. }) | None if last_sound.is_some() => return Ok(pcm),
+                    Some(LiveInbound::Closed { .. }) | None => return Err("Live closed before returning speech".into()),
+                    _ => {}
+                }
+            }
+        }
+    }).await;
+    session.close();
+    result.map_err(|_| {
+        "Connected, but Gemini returned no audible greeting within 12 seconds".to_string()
+    })?
+}
+
 fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
     let snap = handle.snapshot();
     match name {
@@ -856,6 +932,24 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a Gemini key and uses Live quota"]
+    async fn real_live_greeting() {
+        let api_key = std::env::var("GEMINI_API_KEY").unwrap();
+        for model in [LiveModel::Duplex1, LiveModel::Live1] {
+            let cfg = LiveConfig {
+                model,
+                api_key: api_key.clone(),
+                ..Default::default()
+            };
+            let pcm = fetch_greeting(cfg, &CancellationToken::new())
+                .await
+                .unwrap();
+            eprintln!("{model:?} received {} ms of greeting audio", pcm.len() / 48);
+            assert!(pcm.len() > 4800);
+        }
+    }
 
     #[test]
     fn stop_invalidates_pending_attach_before_a_new_wake() {

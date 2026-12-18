@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -471,6 +472,18 @@ where
         Some(stream)
     });
 
+    let (output, output_desc) = start_output(&playback);
+    AudioStreams {
+        input,
+        output,
+        input_desc,
+        output_desc,
+    }
+}
+
+// The onboarding check uses the normal speaker path without opening the mic.
+fn start_output(playback: &PlaybackQueue) -> (Option<Stream>, String) {
+    let host = cpal::default_host();
     let mut output_desc = "none".to_string();
     let output = host.default_output_device().and_then(|dev| {
         let name = dev.name().unwrap_or_else(|_| "unknown".into());
@@ -542,17 +555,45 @@ where
         Some(stream)
     });
 
-    AudioStreams {
-        input,
-        output,
-        input_desc,
-        output_desc,
+    (output, output_desc)
+}
+
+pub fn play_greeting(pcm: &[u8], volume: f32, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    let queue = PlaybackQueue::new();
+    queue.set_volume(volume);
+    let (stream, desc) = start_output(&queue);
+    let _stream = stream.ok_or_else(|| format!("Cannot open audio output ({desc})"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut chunks = pcm.chunks(OUTPUT_SAMPLE_RATE as usize * 2).peekable();
+    while chunks.peek().is_some() || !queue.is_empty() {
+        if cancelled() {
+            return Err("Voice test cancelled".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("The audio output device stalled".into());
+        }
+        // Keep a second queued so the callback never underruns between chunks.
+        if queue.len() <= OUTPUT_SAMPLE_RATE as usize {
+            if let Some(chunk) = chunks.next() {
+                queue.push_pcm24k_le(chunk);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    std::thread::sleep(Duration::from_millis(150));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a default audio output device"]
+    fn greeting_drains_through_the_output_callback() {
+        let pcm = vec![0; OUTPUT_SAMPLE_RATE as usize * 5];
+        play_greeting(&pcm, 0.0, || false).unwrap();
+    }
 
     #[test]
     fn silence_chunk_is_exact_20ms_16khz_pcm() {

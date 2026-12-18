@@ -1118,6 +1118,29 @@ fn get_hotkey_status(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
+async fn test_live_voice(state: State<'_, AppState>) -> Result<(), String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Settings unavailable")?
+        .clone();
+    if !settings.voice_enabled || settings.voice_volume <= 0.0 {
+        return Err("Enable voice replies and raise the volume in Settings → Voice & AI.".into());
+    }
+    let cfg = gemdive_gemini::live::LiveConfig {
+        model: settings.default_model,
+        api_key: keychain::load_api_key().ok_or("Save your Gemini API key first")?,
+        voice: settings.voice_name,
+        language: settings.voice_language,
+        thinking_level: Some(settings.thinking_level),
+        ..Default::default()
+    };
+    let result = state.live.test_greeting(cfg, settings.voice_volume).await;
+    state.handle.send(Event::RefreshSnapshot);
+    result
+}
+
+#[tauri::command]
 async fn test_audio_output(state: State<'_, AppState>) -> Result<String, String> {
     let vol = state
         .settings
@@ -2493,6 +2516,7 @@ pub fn run() {
             update_settings,
             get_hotkey_status,
             test_audio_output,
+            test_live_voice,
             get_telemetry,
             clear_telemetry,
             open_settings,
