@@ -156,7 +156,7 @@ impl TaskEngine {
             if self.standby {
                 (
                     "Standby · ⌃ Space".to_string(),
-                    "Press Ctrl + Space to talk or choose a mode".to_string(),
+                    "Press ⌃ Space to talk or choose a mode".to_string(),
                 )
             } else {
                 match (self.mode, self.phase) {
@@ -256,8 +256,10 @@ impl TaskEngine {
             active_brief: self.brief.clone(),
             transcript: self.transcript.clone(),
             live_connected: false,
+            live_connecting: false,
             live_model: None,
             live_error: None,
+            api_key_configured: false,
             acp_running: false,
             acp_status_text: None,
         }
@@ -267,7 +269,14 @@ impl TaskEngine {
 /// Applies one event to `engine` and returns the deterministic list of side-effect commands.
 pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
     let mut cmds = Vec::new();
-    engine.status_override = None;
+    // Preserve status_override across passive background events so warnings like
+    // "Accessibility required" do not flash and disappear.
+    if !matches!(
+        event,
+        Event::RefreshSnapshot | Event::UpdatePermissions(_) | Event::SetTranscript(_)
+    ) {
+        engine.status_override = None;
+    }
 
     match event {
         Event::SetMode(mode) => {
@@ -1137,6 +1146,23 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(c, Command::OpenInputGate { .. })));
         assert!(has_dispatch(&cmds));
         assert!(e.pending_consent.is_none());
+    }
+
+    #[test]
+    fn status_override_survives_passive_refresh() {
+        let mut e = TaskEngine::new(false);
+        reduce(&mut e, Event::SetMode(Mode::Do));
+        reduce(&mut e, Event::StartTask { brief: sample_brief(1) });
+        let rev = e.revision;
+        // Accessibility is false -> sets status_override.
+        reduce(&mut e, Event::ApproveBrief { revision: rev });
+        assert!(e.status_override.is_some());
+        reduce(&mut e, Event::RefreshSnapshot);
+        reduce(&mut e, Event::SetTranscript(Some("hello".into())));
+        assert!(e.status_override.is_some());
+        // User-initiated mode change clears it.
+        reduce(&mut e, Event::SetMode(Mode::Talk));
+        assert!(e.status_override.is_none());
     }
 
     #[test]

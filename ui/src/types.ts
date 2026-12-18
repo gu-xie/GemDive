@@ -112,8 +112,10 @@ export interface TaskSnapshot {
   activeBrief: TaskBrief | null;
   transcript: string | null;
   liveConnected: boolean;
+  liveConnecting: boolean;
   liveModel: string | null;
   liveError: string | null;
+  apiKeyConfigured: boolean;
   acpRunning: boolean;
   acpStatusText: string | null;
 }

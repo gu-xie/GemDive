@@ -26,7 +26,7 @@
 
       <!-- Step 1: Gemini API Key -->
       <section class="step-panel" id="step-0">
-        <div class="eyebrow mono">Step 1 of 3</div>
+        <div class="eyebrow mono">Step 1 of 3 · Your computer, in conversation.</div>
         <h1>Connect your Gemini API key</h1>
         <p class="lead">
           Your key is verified directly with Google AI (zero token cost) and stored in your
@@ -153,7 +153,7 @@
           </div>
         </div>
 
-        <div class="perm-summary mono" id="permSummary">Checking permissions…</div>
+        <div class="perm-summary mono" id="permSummary" role="status" aria-live="polite">Checking permissions…</div>
       </section>
 
       <!-- Step 3: Ready -->
@@ -183,9 +183,9 @@
         </div>
 
         <div class="keys-strip mono">
-          <span><kbd>⌃ Space</kbd> Toggle standby</span>
-          <span><kbd>⌘K</kbd> Type or correct</span>
-          <span><kbd>Esc</kbd> Instant stop</span>
+          <span><kbd>⌃ Space</kbd> Global toggle</span>
+          <span><kbd>⌘K</kbd> Type (dock focused)</span>
+          <span><kbd>Esc</kbd> Stop active run</span>
         </div>
 
         <div class="feedback" id="readyFeedback" role="status" hidden></div>

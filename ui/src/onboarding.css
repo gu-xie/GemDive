@@ -12,10 +12,23 @@ body {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
   background:
-    radial-gradient(ellipse at 90% 4%, rgba(67, 240, 247, 0.2), transparent 46%),
-    radial-gradient(ellipse at 10% 96%, rgba(22, 75, 255, 0.32), transparent 52%),
+    linear-gradient(128deg, rgba(22, 75, 255, 0.28) 0%, transparent 42%),
+    linear-gradient(305deg, rgba(67, 240, 247, 0.16) 0%, transparent 38%),
     var(--gd-bg);
+}
+
+.wizard::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(135deg, rgba(67, 240, 247, 0.08), rgba(22, 75, 255, 0.18));
+  clip-path: polygon(68% 0, 100% 0, 100% 42%, 82% 28%);
 }
 
 .wiz-head {

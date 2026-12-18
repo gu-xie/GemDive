@@ -285,8 +285,10 @@ pub struct TaskSnapshot {
     pub active_brief: Option<TaskBrief>,
     pub transcript: Option<String>,
     pub live_connected: bool,
+    pub live_connecting: bool,
     pub live_model: Option<String>,
     pub live_error: Option<String>,
+    pub api_key_configured: bool,
     pub acp_running: bool,
     pub acp_status_text: Option<String>,
 }

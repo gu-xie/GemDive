@@ -5,6 +5,7 @@ import type { Mode, TaskSnapshot } from "./types";
 const wave = document.getElementById("wave")!;
 const modeTitle = document.getElementById("modeTitle")!;
 const modeSub = document.getElementById("modeSub")!;
+const pauseBtn = document.getElementById("pauseBtn") as HTMLButtonElement;
 const actionBtn = document.getElementById("actionBtn") as HTMLButtonElement;
 const typeToggle = document.getElementById("typeToggle") as HTMLButtonElement;
 const typedBar = document.getElementById("typedBar") as HTMLFormElement;
@@ -48,24 +49,43 @@ async function setExpanded(next: boolean): Promise<void> {
 
 function render(snap: TaskSnapshot): void {
   latest = snap;
-  modeTitle.textContent = snap.liveConnected && !snap.standby
-    ? `${snap.statusTitle} · Live`
-    : snap.statusTitle;
-
-  if (snap.phase === "ready" && snap.activeBrief) {
-    modeSub.textContent = `Plan: ${snap.activeBrief.goal}`;
-  } else if (snap.transcript && !snap.standby) {
-    modeSub.textContent = snap.transcript;
-  } else if (snap.liveError && !snap.liveConnected) {
-    modeSub.textContent = snap.liveError;
-  } else {
-    modeSub.textContent = snap.statusSubtitle;
-  }
-
   const isPaused = snap.phase === "paused";
+  const isStopped = snap.phase === "stopped";
   const isReady = !snap.standby && snap.phase === "ready" && Boolean(snap.activeBrief);
-  const isLive = !snap.standby && !isPaused && snap.phase !== "stopped";
-  wave.className = `wave ${isPaused ? "paused" : isLive ? "live" : "idle"}`;
+  const isRunning = !snap.standby && snap.phase === "running";
+  const missingKey = !snap.standby && !snap.apiKeyConfigured;
+
+  if (missingKey) {
+    modeTitle.textContent = "Offline · No API key";
+    modeSub.textContent = "Open Setup to connect your Gemini API key";
+  } else if (snap.liveConnecting) {
+    modeTitle.textContent = `${snap.statusTitle} · Connecting…`;
+    modeSub.textContent = "Opening Gemini Live session…";
+  } else {
+    modeTitle.textContent =
+      snap.liveConnected && !snap.standby ? `${snap.statusTitle} · Live` : snap.statusTitle;
+    if (isReady && snap.activeBrief) {
+      modeSub.textContent = `Review scope above — ${snap.activeBrief.goal}`;
+    } else if (snap.transcript && !snap.standby) {
+      modeSub.textContent = snap.transcript;
+    } else if (snap.liveError && !snap.liveConnected) {
+      modeSub.textContent = snap.liveError;
+    } else {
+      modeSub.textContent = snap.statusSubtitle;
+    }
+  }
+  modeSub.title = modeSub.textContent ?? "";
+
+  const isLiveWave = snap.liveConnected && !snap.standby && !isPaused && !isStopped;
+  wave.className = `wave ${
+    isPaused
+      ? "paused"
+      : isLiveWave
+        ? "live"
+        : snap.liveConnecting
+          ? "connecting"
+          : "idle"
+  }`;
   modeTitle.classList.toggle("paused", isPaused);
 
   if (isReady && snap.activeBrief) {
@@ -88,15 +108,23 @@ function render(snap: TaskSnapshot): void {
     btn.setAttribute("aria-pressed", String(!snap.standby && btn.dataset.mode === snap.mode));
   }
 
-  if (snap.standby) {
+  pauseBtn.hidden = !isRunning;
+
+  if (missingKey) {
+    actionBtn.textContent = "Open Setup";
+    actionBtn.className = "dock-action muted";
+  } else if (snap.standby || isStopped) {
     actionBtn.textContent = "Ask";
     actionBtn.className = "dock-action muted";
   } else if (isReady) {
     actionBtn.textContent = "Approve & run";
     actionBtn.className = "dock-action approve";
-  } else if (isPaused) {
+  } else if (isPaused && snap.activeBrief) {
     actionBtn.textContent = "Resume";
     actionBtn.className = "dock-action resume";
+  } else if (isPaused) {
+    actionBtn.textContent = "Standby";
+    actionBtn.className = "dock-action muted";
   } else {
     actionBtn.textContent = "■ Stop · Esc";
     actionBtn.className = "dock-action";
@@ -109,14 +137,22 @@ for (const btn of modeButtons) {
   });
 }
 
+pauseBtn.addEventListener("click", () => {
+  void bridge.pauseRun();
+});
+
 actionBtn.addEventListener("click", () => {
   if (!latest) return;
-  if (latest.standby) {
+  if (!latest.standby && !latest.apiKeyConfigured) {
+    void bridge.openOnboarding();
+  } else if (latest.standby || latest.phase === "stopped") {
     void bridge.toggleStandby();
   } else if (latest.phase === "ready" && latest.activeBrief) {
     void bridge.approveBrief(latest.activeBrief.revision);
-  } else if (latest.phase === "paused") {
+  } else if (latest.phase === "paused" && latest.activeBrief) {
     void bridge.resumeRun();
+  } else if (latest.phase === "paused") {
+    void bridge.toggleStandby();
   } else {
     void bridge.stopRun();
   }
@@ -140,14 +176,15 @@ typedBar.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = typedInput.value.trim();
   if (!text) return;
-  typedInput.value = "";
   try {
     const handledLocally = await bridge.runLocalCommand(text);
     if (!handledLocally) {
       await bridge.sendTypedTurn(text);
     }
+    typedInput.value = "";
   } catch (err) {
     modeSub.textContent = String(err);
+    modeSub.title = modeSub.textContent;
   }
 });
 
@@ -156,8 +193,9 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (expanded) {
       void setExpanded(false);
+    } else {
+      void bridge.stopRun();
     }
-    void bridge.stopRun();
   } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     void setExpanded(!expanded);

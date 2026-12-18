@@ -153,11 +153,15 @@ function renderSummary(): void {
   );
 
   const allGood = items.every(([, ok]) => ok);
-  readyHeadline.textContent = allGood
-    ? acpLinked
+  if (!keyStatus.configured) {
+    readyHeadline.textContent = "Add your Gemini API key on Step 1 to connect.";
+  } else if (allGood) {
+    readyHeadline.textContent = acpLinked
       ? "All set — including Antigravity ACP."
-      : "You’re ready to dive in."
-    : "Almost ready — a few items are optional for now.";
+      : "You’re ready to dive in.";
+  } else {
+    readyHeadline.textContent = "API key ready — grant permissions as needed.";
+  }
 }
 
 function updateStepper(): void {
@@ -184,21 +188,30 @@ function updateStepper(): void {
     currentStep === 2 ? "Start using GemDive →" : currentStep === 0 ? "Continue to permissions →" : "Continue →";
 }
 
+function startPermPolling(): void {
+  if (pollTimer !== null || currentStep !== 1) return;
+  void bridge.refreshPermissions();
+  pollTimer = window.setInterval(() => {
+    void bridge.refreshPermissions();
+  }, 1500);
+}
+
+function stopPermPolling(): void {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
 function goToStep(step: number): void {
   currentStep = Math.max(0, Math.min(2, step));
   panels.forEach((p, i) => {
     p.hidden = i !== currentStep;
   });
 
-  if (pollTimer !== null) {
-    window.clearInterval(pollTimer);
-    pollTimer = null;
-  }
-  if (currentStep === 1) {
-    void bridge.refreshPermissions();
-    pollTimer = window.setInterval(() => {
-      void bridge.refreshPermissions();
-    }, 1500);
+  stopPermPolling();
+  if (currentStep === 1 && !document.hidden) {
+    startPermPolling();
   } else if (currentStep === 2) {
     setFeedback(readyFeedback, null);
     renderSummary();
@@ -370,9 +383,13 @@ testLiveBtn.addEventListener("click", async () => {
   }
 });
 
-window.addEventListener("beforeunload", () => {
-  if (pollTimer !== null) window.clearInterval(pollTimer);
+window.addEventListener("blur", stopPermPolling);
+window.addEventListener("focus", () => {
+  void refreshKey();
+  void bridge.refreshPermissions();
+  if (currentStep === 1) startPermPolling();
 });
+window.addEventListener("beforeunload", stopPermPolling);
 
 void (async () => {
   await refreshKey();

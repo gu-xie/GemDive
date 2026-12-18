@@ -19,7 +19,7 @@
       </div>
 
       <section class="live-row">
-        <span class="live-label" id="liveLabel">Live · Offline</span>
+        <span class="live-label" id="liveLabel" role="status" aria-live="polite">Live · Offline</span>
         <button class="live-btn" id="liveToggleBtn" type="button">Connect</button>
       </section>
 
@@ -36,22 +36,33 @@
         </div>
         <div class="perm-row">
           <span>Microphone</span>
-          <span class="perm-badge mono" id="permMic">Checking</span>
+          <button class="perm-badge mono" id="permMic" type="button">Checking</button>
         </div>
       </section>
 
-      <section class="tools-box">
+      <details class="tools-box">
+        <summary class="mono adv-summary">Advanced tools</summary>
         <form class="mini-form" id="hydrogenForm">
-          <input id="hydrogenGoal" type="text" placeholder="Escalate goal to Hydrogen…" />
+          <input
+            id="hydrogenGoal"
+            type="text"
+            placeholder="Escalate goal to Hydrogen…"
+            aria-label="Escalate goal to Gemini 4 Hydrogen"
+          />
           <button type="submit">Plan</button>
         </form>
         <form class="mini-form" id="acpForm">
-          <input id="acpWorkspace" type="text" placeholder="ACP workspace path…" />
+          <input
+            id="acpWorkspace"
+            type="text"
+            placeholder="ACP workspace path…"
+            aria-label="Antigravity ACP workspace directory path"
+          />
           <button type="submit" id="acpBtn">Run</button>
           <button type="button" id="acpCancelBtn" hidden>Stop</button>
         </form>
-        <div class="tool-status mono" id="toolStatus"></div>
-      </section>
+      </details>
+      <div class="tool-status mono" id="toolStatus" role="status" aria-live="polite"></div>
 
       <section class="usage-row mono">
         <span id="usageText">0s · 0 in / 0 out</span>
