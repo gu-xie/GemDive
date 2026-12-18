@@ -124,10 +124,10 @@ mod macos {
 
                 let make_tap = |location: CGEventTapLocation,
                                 options: CGEventTapOptions,
-                                is_active: bool| {
+                                _is_active: bool| {
                     let port_for_cb = Arc::clone(&port_ptr);
                     let latch_cb = latch.clone();
-                    let hold_cb = Arc::clone(&hold_mode);
+                    let _hold_cb = Arc::clone(&hold_mode);
                     let on_event_cb = Arc::clone(&on_event);
                     let anchor: Cell<Option<(f64, f64)>> = Cell::new(None);
                     let was_open = Cell::new(false);
@@ -174,7 +174,6 @@ mod macos {
                                         let is_repeat = event.get_integer_value_field(
                                             EventField::KEYBOARD_EVENT_AUTOREPEAT,
                                         ) != 0;
-                                        let flags = event.get_flags();
 
                                         if code == KeyCode::ESCAPE {
                                             if !is_repeat {
@@ -183,25 +182,6 @@ mod macos {
                                                     reason: InterruptReason::Escape,
                                                     epoch,
                                                 });
-                                            }
-                                        } else if code == KeyCode::SPACE
-                                            && flags.contains(CGEventFlags::CGEventFlagControl)
-                                            && !flags.intersects(
-                                                CGEventFlags::CGEventFlagCommand
-                                                    | CGEventFlags::CGEventFlagAlternate
-                                                    | CGEventFlags::CGEventFlagShift,
-                                            )
-                                        {
-                                            if !is_repeat {
-                                                if hold_cb.load(Ordering::Relaxed) {
-                                                    hotkey_held.set(true);
-                                                    on_event_cb(MonitorEvent::ActivateFromHold);
-                                                } else {
-                                                    on_event_cb(MonitorEvent::ToggleStandby);
-                                                }
-                                            }
-                                            if is_active {
-                                                return CallbackResult::Drop;
                                             }
                                         } else if open {
                                             let epoch = latch_cb.trip();
@@ -218,7 +198,7 @@ mod macos {
                                         if code == KeyCode::SPACE {
                                             hotkey_held.set(false);
                                             on_event_cb(MonitorEvent::DeactivateFromHold);
-                                            if is_active {
+                                            if _is_active {
                                                 return CallbackResult::Drop;
                                             }
                                         }
@@ -275,6 +255,10 @@ mod macos {
                 // Ctrl+Space so macOS Input Sources doesn't also switch keyboards.
                 let (tap, is_active) = if prefer_active {
                     if let Ok(t) =
+                        make_tap(CGEventTapLocation::HID, CGEventTapOptions::Default, true)
+                    {
+                        (t, true)
+                    } else if let Ok(t) =
                         make_tap(CGEventTapLocation::Session, CGEventTapOptions::Default, true)
                     {
                         (t, true)

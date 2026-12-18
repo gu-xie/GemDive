@@ -2,6 +2,18 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.3]
+
+### Fixed
+- **Interactions API `step_list` format:** Fixed `400 Bad Request: When using the steps-based API version, use step_list input format instead of turn_list` by switching Live seeded handoff and Hydrogen inputs from `{ "role": "user" }` to `{ "type": "user_input" }`, and updated Hydrogen response parsing to read `steps` (`model_output`) with concise REST error messages.
+- **Global shortcut reliability:** Switched wake/toggle shortcut registration to `tauri-plugin-global-shortcut` (Carbon `RegisterEventHotKey` on macOS — works reliably without stale Accessibility/Input Monitoring TCC grants, supporting both Toggle and Hold modes).
+- **Audio output & Live WebSocket attach:** Added `I16` sample format support alongside `F32` for macOS input/output streams (AirPods/Bluetooth/USB audio) and waited up to 5s for `interaction.connected` confirmation so WebSocket attach errors surface immediately instead of stalling silently.
+
+### Added
+- **Shortcut picker & status badge** in **Settings → General** (`⌃ Space`, `⌥ Space`, `⌥ G`, `⌘ ⇧ G`) with conflict detection if another app already owns the key.
+- **Test speaker button** in **Settings → Voice & AI** (plays a short two-tone chime and reports the active output device/format).
+- **Expanded Telemetry:** Logs audio device initialization, WebSocket close/error reasons, and early server event types.
+
 ## [0.1.2]
 
 ### Added

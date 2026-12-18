@@ -31,7 +31,19 @@
           <div class="group">
             <div class="row">
               <div class="copy">
-                <strong>Global shortcut (<kbd>⌃ Space</kbd>)</strong>
+                <strong>Global shortcut</strong>
+                <small class="mono" id="hotkeyStatus">Checking shortcut…</small>
+              </div>
+              <select id="shortcutSelect" aria-label="Global shortcut">
+                <option value="Control+Space">⌃ Space (Control + Space)</option>
+                <option value="Alt+Space">⌥ Space (Option + Space)</option>
+                <option value="Alt+KeyG">⌥ G (Option + G)</option>
+                <option value="Super+Shift+KeyG">⌘ ⇧ G (Cmd + Shift + G)</option>
+              </select>
+            </div>
+            <div class="row sub-row">
+              <div class="copy">
+                <strong>Shortcut behavior</strong>
                 <small>Choose whether pressing the shortcut toggles listening or acts as push-to-talk.</small>
               </div>
               <div class="seg" role="group" aria-label="Hotkey mode">
@@ -119,10 +131,12 @@
             <div class="row sub-row">
               <div class="copy">
                 <small>Output volume</small>
+                <small class="mono" id="audioTestStatus"></small>
               </div>
               <div class="vol-wrap">
                 <input id="voiceVolume" type="range" min="0" max="100" step="5" value="100" />
                 <span class="mono vol-val" id="voiceVolumeVal">100%</span>
+                <button class="btn-sm" id="testSpeakerBtn" type="button">Test speaker</button>
               </div>
             </div>
 

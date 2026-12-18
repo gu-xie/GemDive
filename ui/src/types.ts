@@ -138,6 +138,7 @@ export type LiveModelId = "duplex-1" | "live-1";
 
 export interface AppSettings {
   hotkeyMode: HotkeyMode;
+  hotkeyShortcut: string;
   autoHideDock: boolean;
   autoHideDelayMs: number;
   voiceEnabled: boolean;

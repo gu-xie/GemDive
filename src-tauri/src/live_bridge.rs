@@ -346,6 +346,7 @@ impl LiveRuntime {
         let latch = handle.latch().clone();
         let onset_handle = handle.clone();
         let playback = self.playback.clone();
+        let audio_rt = self.clone();
 
         let _ = std::thread::Builder::new()
             .name("gemdive-audio".into())
@@ -356,11 +357,25 @@ impl LiveRuntime {
                         latch_epoch: Some(epoch),
                     });
                 });
+                let desc = streams.describe();
                 info!(
                     has_input = streams.has_input(),
                     has_output = streams.has_output(),
+                    %desc,
                     "audio streams initialized"
                 );
+                audio_rt.telemetry.record(
+                    "audio",
+                    format!(
+                        "Audio streams (in={}, out={})",
+                        streams.has_input(),
+                        streams.has_output()
+                    ),
+                    Some(0),
+                    streams.has_input() && streams.has_output(),
+                    Some(desc),
+                );
+                audio_rt.emit_telemetry();
                 let _ = stop_rx.recv();
                 drop(streams);
             });
@@ -454,6 +469,7 @@ impl LiveRuntime {
         let runtime = self.clone();
         tokio::spawn(async move {
             let mut usage_tick = tokio::time::interval(Duration::from_secs(10));
+            let mut raw_event_count: usize = 0;
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -553,17 +569,53 @@ impl LiveRuntime {
                             }
                             LiveInbound::Closed { reason } => {
                                 info!(%reason, "live session closed");
+                                runtime.telemetry.record(
+                                    "live_event",
+                                    "WebSocket closed",
+                                    None,
+                                    false,
+                                    Some(reason),
+                                );
+                                runtime.emit_telemetry();
                                 runtime.stop();
                                 handle.send(Event::RefreshSnapshot);
                                 break;
                             }
                             LiveInbound::Error { message } => {
                                 warn!(%message, "live session error");
+                                runtime.telemetry.record(
+                                    "live_event",
+                                    "Live server error",
+                                    None,
+                                    false,
+                                    Some(message.clone()),
+                                );
+                                runtime.emit_telemetry();
                                 *runtime.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
                                     Some(message);
                                 runtime.stop();
                                 handle.send(Event::RefreshSnapshot);
                                 break;
+                            }
+                            LiveInbound::ServerEvent {
+                                event_type,
+                                preview,
+                            } => {
+                                if raw_event_count < 12
+                                    && !event_type.starts_with("step.")
+                                    && event_type != "output.audio.start"
+                                    && event_type != "output.audio.stop"
+                                {
+                                    raw_event_count += 1;
+                                    runtime.telemetry.record(
+                                        "live_event",
+                                        format!("WS: {event_type}"),
+                                        None,
+                                        event_type != "attach.timeout",
+                                        Some(preview),
+                                    );
+                                    runtime.emit_telemetry();
+                                }
                             }
                         }
                     }

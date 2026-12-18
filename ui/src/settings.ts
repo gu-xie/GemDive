@@ -38,6 +38,8 @@ const STAGE_LABELS: Record<string, string> = {
   local_cmd: "Local cmd",
   hotkey: "Hotkey",
   interrupt: "Interrupt",
+  audio: "Audio",
+  live_event: "Live WS",
   dispatch: "Dispatch",
   hydrogen: "Hydrogen",
   decision2: "Decision 2",
@@ -53,12 +55,16 @@ const panels: Record<string, HTMLElement> = {
 };
 
 const hotkeyButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-hotkey]"));
+const shortcutSelect = document.getElementById("shortcutSelect") as HTMLSelectElement;
+const hotkeyStatus = document.getElementById("hotkeyStatus")!;
 const autoHideToggle = document.getElementById("autoHideToggle") as HTMLInputElement;
 const autoHideDelayRow = document.getElementById("autoHideDelayRow")!;
 const delayButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-delay]"));
 const voiceEnabledToggle = document.getElementById("voiceEnabledToggle") as HTMLInputElement;
 const voiceVolume = document.getElementById("voiceVolume") as HTMLInputElement;
 const voiceVolumeVal = document.getElementById("voiceVolumeVal")!;
+const testSpeakerBtn = document.getElementById("testSpeakerBtn") as HTMLButtonElement;
+const audioTestStatus = document.getElementById("audioTestStatus")!;
 const greetToggle = document.getElementById("greetToggle") as HTMLInputElement;
 const voiceSelect = document.getElementById("voiceSelect") as HTMLSelectElement;
 const langSelect = document.getElementById("langSelect") as HTMLSelectElement;
@@ -92,6 +98,7 @@ for (const [name, trait] of VOICES) {
 
 let current: AppSettings = {
   hotkeyMode: "toggle",
+  hotkeyShortcut: "Control+Space",
   autoHideDock: true,
   autoHideDelayMs: 4000,
   voiceEnabled: true,
@@ -124,6 +131,7 @@ function renderSettings(s: AppSettings): void {
   for (const btn of hotkeyButtons) {
     btn.setAttribute("aria-pressed", String(btn.dataset.hotkey === s.hotkeyMode));
   }
+  shortcutSelect.value = s.hotkeyShortcut || "Control+Space";
   autoHideToggle.checked = s.autoHideDock;
   autoHideDelayRow.classList.toggle("disabled", !s.autoHideDock);
   for (const btn of delayButtons) {
@@ -260,6 +268,34 @@ hotkeyButtons.forEach((btn) =>
     void persist({ hotkeyMode: btn.dataset.hotkey as HotkeyMode }),
   ),
 );
+
+shortcutSelect.addEventListener("change", async () => {
+  await persist({ hotkeyShortcut: shortcutSelect.value });
+  void refreshHotkeyStatus();
+});
+
+async function refreshHotkeyStatus(): Promise<void> {
+  try {
+    const status = await bridge.getHotkeyStatus();
+    hotkeyStatus.textContent = status;
+    hotkeyStatus.style.color = status.startsWith("Active") ? "#2EE59D" : "#FFB3BA";
+  } catch {
+    hotkeyStatus.textContent = "Unavailable";
+  }
+}
+
+testSpeakerBtn.addEventListener("click", async () => {
+  testSpeakerBtn.disabled = true;
+  audioTestStatus.textContent = "Playing chime…";
+  try {
+    const desc = await bridge.testAudioOutput();
+    audioTestStatus.textContent = `✓ ${desc}`;
+  } catch (err) {
+    audioTestStatus.textContent = String(err);
+  } finally {
+    testSpeakerBtn.disabled = false;
+  }
+});
 
 autoHideToggle.addEventListener("change", () =>
   void persist({ autoHideDock: autoHideToggle.checked }),
@@ -451,4 +487,5 @@ void bridge.getAppVersion().then((v) => {
 }).catch(() => {});
 void bridge.getPendingUpdate().then(renderUpdate).catch(() => {});
 void bridge.getSettings().then(renderSettings);
+void refreshHotkeyStatus();
 void refreshTelemetry();
