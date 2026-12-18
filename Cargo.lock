@@ -1287,6 +1287,7 @@ dependencies = [
 name = "gemdive-capture"
 version = "0.1.11"
 dependencies = [
+ "cc",
  "core-foundation",
  "core-graphics",
  "gemdive-core",

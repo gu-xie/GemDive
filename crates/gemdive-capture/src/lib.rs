@@ -3,12 +3,14 @@
 
 pub mod annotate;
 pub mod ocr;
+#[cfg(target_os = "macos")]
+pub mod sck;
 
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use annotate::{crop_jpeg, render_marked_copy, MarkedBox};
 pub use ocr::recognize_text;
@@ -266,16 +268,34 @@ pub fn patch_matches(a: &CapturedFrame, b: &CapturedFrame, rect: Rect, max_diff:
     count > 0 && (sum as f64 / count as f64) <= max_diff
 }
 
-/// Bounded ring buffer paired with the 180 ms frame reuse cache.
-#[derive(Debug, Default)]
+/// Maximum FPS requested from the persistent `ScreenCaptureKit` stream.
+/// On macOS 14+, `SCStream` is event-driven and only delivers frames on change.
+pub const SCK_MAX_FPS: u32 = 15;
+
+/// Bounded ring buffer paired with the frame reuse cache and a condition
+/// variable so callers can await the next hardware-captured `SCStream` frame
+/// instead of spawning a blocking `screencapture` subprocess.
+#[derive(Debug)]
 pub struct FrameCache {
     ring: VecDeque<Arc<CapturedFrame>>,
+    version: u64,
+    stream_active: bool,
+    notify: Arc<Condvar>,
+}
+
+impl Default for FrameCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FrameCache {
     pub fn new() -> Self {
         Self {
             ring: VecDeque::with_capacity(RING_BUFFER_CAPACITY),
+            version: 0,
+            stream_active: false,
+            notify: Arc::new(Condvar::new()),
         }
     }
 
@@ -285,7 +305,65 @@ impl FrameCache {
             self.ring.pop_front();
         }
         self.ring.push_back(Arc::clone(&arc));
+        self.version = self.version.wrapping_add(1);
+        self.notify.notify_all();
         arc
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn is_stream_active(&self) -> bool {
+        self.stream_active
+    }
+
+    pub fn set_stream_active(&mut self, active: bool) {
+        self.stream_active = active;
+        if !active {
+            self.notify.notify_all();
+        }
+    }
+
+    /// Blocks up to `timeout` waiting for a frame pushed after `since_version`
+    /// for `display_id` (or any display when `None`). Returns immediately if
+    /// the frame already arrived or if the underlying `SCStream` stops.
+    pub fn wait_for_new(
+        cache: &Mutex<FrameCache>,
+        since_version: u64,
+        display_id: Option<u32>,
+        timeout: Duration,
+    ) -> Option<Arc<CapturedFrame>> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = cache.lock().ok()?;
+        let notify = Arc::clone(&guard.notify);
+        loop {
+            if guard.version != since_version {
+                if let Some(latest) = guard.latest() {
+                    if display_id.is_none_or(|id| latest.meta.display_id == id) {
+                        return Some(latest);
+                    }
+                }
+            }
+            if !guard.stream_active {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_guard, res) = notify.wait_timeout(guard, remaining).ok()?;
+            guard = next_guard;
+            if res.timed_out() {
+                return if guard.version != since_version {
+                    guard
+                        .latest()
+                        .filter(|f| display_id.is_none_or(|id| f.meta.display_id == id))
+                } else {
+                    None
+                };
+            }
+        }
     }
 
     /// Returns the most recent frame if it was captured within `FRAME_CACHE_TTL_MS`.
@@ -404,22 +482,68 @@ impl CaptureWorker {
             .name("gemdive-capture".into())
             .spawn(move || {
                 let mut seq = 0u64;
+                #[cfg(target_os = "macos")]
+                let mut stream: Option<sck::SckStream> = None;
+                #[cfg(target_os = "macos")]
+                let mut stream_display: Option<u32> = None;
+                #[cfg(target_os = "macos")]
+                let mut stream_started_at: Option<Instant> = None;
+
                 while !stop_flag.load(Ordering::Acquire) {
                     if should_capture() {
+                        let desired = target_display();
+                        #[cfg(target_os = "macos")]
+                        {
+                            let stream_ok = stream.as_ref().is_some_and(|s| s.is_running());
+                            if stream.is_none() {
+                                stream = sck::SckStream::start(
+                                    Arc::clone(&cache),
+                                    desired,
+                                    LIVE_MAX_LONG_EDGE,
+                                    SCK_MAX_FPS,
+                                );
+                                stream_display = desired;
+                                stream_started_at = Some(Instant::now());
+                            } else if desired != stream_display {
+                                if let Some(s) = stream.as_ref() {
+                                    s.set_display(desired, LIVE_MAX_LONG_EDGE);
+                                }
+                                stream_display = desired;
+                            } else if !stream_ok
+                                && stream_started_at
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+                            {
+                                // Restart if SCStream failed or stopped (e.g. display hotplug).
+                                stream = None;
+                            }
+                            let delivered =
+                                cache.lock().map(|c| c.is_stream_active()).unwrap_or(false);
+                            if stream_ok && delivered {
+                                // SCStream pushes frames directly on change; just watch for stop/switch.
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        }
                         seq += 1;
                         let ts = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map_or(0, |d| d.as_millis() as u64);
-                        if let Ok(frame) =
-                            capture_display(target_display(), format!("warm-{seq}"), ts)
-                        {
+                        if let Ok(frame) = capture_display(desired, format!("warm-{seq}"), ts) {
                             if let Ok(mut guard) = cache.lock() {
                                 guard.push(frame);
                             }
                         }
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        if stream.is_some() {
+                            stream = None;
+                            stream_started_at = None;
+                        }
                     }
                     std::thread::sleep(interval);
                 }
+                #[cfg(target_os = "macos")]
+                drop(stream);
             })
             .ok();
         Self { stop, thread }
@@ -911,5 +1035,36 @@ mod tests {
         assert_eq!(decoded.width(), LIVE_MAX_LONG_EDGE);
         assert_eq!(decoded.height(), 576);
         eprintln!("2560x1440 -> 1024x576 JPEG: {first_ms} ms ({} bytes), cache hit: {second_us} us", a.len());
+
+        // Pre-scaled 1024x576 frame (as delivered by ScreenCaptureKit GPU scaling).
+        let gpu_scaled = solid_frame("sck", 11, LIVE_MAX_LONG_EDGE, 576, [24, 96, 220, 255]);
+        let t2 = Instant::now();
+        let c = gpu_scaled.encode_live_jpeg().unwrap();
+        eprintln!("1024x576 (SCStream GPU-scaled) -> JPEG: {} us ({} bytes)", t2.elapsed().as_micros(), c.len());
+    }
+
+    #[test]
+    fn wait_for_new_wakes_immediately_on_push_and_filters_display() {
+        let cache = Arc::new(Mutex::new(FrameCache::new()));
+        let since = {
+            let mut g = cache.lock().unwrap();
+            g.set_stream_active(true);
+            g.version()
+        };
+        let producer = Arc::clone(&cache);
+        let t0 = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            let mut wrong = solid_frame("w", 1, 4, 4, [0, 0, 0, 255]);
+            wrong.meta.display_id = 99;
+            producer.lock().unwrap().push(wrong);
+            std::thread::sleep(Duration::from_millis(8));
+            let mut right = solid_frame("r", 2, 4, 4, [1, 2, 3, 255]);
+            right.meta.display_id = 7;
+            producer.lock().unwrap().push(right);
+        });
+        let got = FrameCache::wait_for_new(&cache, since, Some(7), Duration::from_millis(500));
+        assert_eq!(got.unwrap().meta.frame_id, "r");
+        assert!(t0.elapsed() < Duration::from_millis(200));
     }
 }

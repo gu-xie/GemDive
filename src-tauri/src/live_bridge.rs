@@ -1,6 +1,106 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Doppio-inspired stabilization delay (ms) before executing a fast-path Do
+/// gesture from a provisional (non-final) ASR transcript delta. Any newer
+/// transcript delta resets/cancels the timer so `"up"` -> `"up to you"` never fires.
+const PROVISIONAL_CMD_STABILIZE_MS: u64 = 85;
+
+/// Window (ms) in which a duplicate `request_step` emitted by Gemini Live for
+/// an already-executed local fast-path action is acknowledged without re-firing.
+const LOCAL_DEDUP_TTL_MS: u64 = 2_500;
+
+type RecentLocalActions = Arc<Mutex<VecDeque<(String, Instant)>>>;
+
+fn record_local_action(recent: &RecentLocalActions, fingerprint: String) {
+    let now = Instant::now();
+    if let Ok(mut guard) = recent.lock() {
+        while guard.front().is_some_and(|(_, exp)| *exp <= now) {
+            guard.pop_front();
+        }
+        if guard.len() >= 8 {
+            guard.pop_front();
+        }
+        guard.push_back((fingerprint, now + Duration::from_millis(LOCAL_DEDUP_TTL_MS)));
+    }
+}
+
+fn consume_recent_local_action(recent: &RecentLocalActions, fingerprint: &str) -> bool {
+    let now = Instant::now();
+    let Ok(mut guard) = recent.lock() else {
+        return false;
+    };
+    guard.retain(|(_, exp)| *exp > now);
+    if let Some(pos) = guard.iter().position(|(fp, _)| fp == fingerprint) {
+        guard.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn try_dispatch_fast_do_action(
+    app: &AppHandle,
+    handle: &TaskHandle,
+    recent: &RecentLocalActions,
+    telemetry: &TelemetryLog,
+    cmd: LocalCommand,
+    provisional: bool,
+) -> bool {
+    let LocalCommand::Action {
+        label,
+        action,
+        effect,
+    } = cmd
+    else {
+        return false;
+    };
+    if effect.requires_consent() {
+        return false;
+    }
+    let snap = handle.snapshot();
+    let Some(brief) = snap.active_brief.as_ref().filter(|_| {
+        !snap.standby
+            && snap.mode == Mode::Do
+            && snap.phase == TaskPhase::Running
+            && snap.gate_open
+            && snap.pending_consent.is_none()
+            && snap.permissions.accessibility
+    }) else {
+        return false;
+    };
+    let fp = gemdive_core::local_cmd::action_fingerprint(&action);
+    record_local_action(recent, fp.clone());
+    static FAST_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = FAST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = now_ms();
+    handle.send(Event::SubmitProposal {
+        proposal: Proposal {
+            task_id: brief.task_id.clone(),
+            revision: snap.revision,
+            epoch: snap.epoch,
+            step_id: format!("fast-{ts}-{seq}"),
+            observation_id: format!("fast-obs-{ts}-{seq}"),
+            label: label.clone(),
+            target: None,
+            action,
+            effect,
+            expected_result: label.clone(),
+        },
+        now_ms: ts,
+        target_context: "Fast local path".into(),
+    });
+    let detail = if provisional {
+        format!("{fp} · provisional")
+    } else {
+        fp
+    };
+    telemetry.record("local_cmd", format!("Fast: {label}"), Some(0), true, Some(detail));
+    let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+    true
+}
 
 use gemdive_audio::{silence_chunk_100ms, start_streams, PlaybackQueue};
 use gemdive_capture::{
@@ -69,6 +169,8 @@ pub struct LiveRuntime {
     active_display_id: Arc<AtomicU32>,
     /// Lock-free flag mirrored from `inner.active.is_some()` for `CaptureWorker`.
     connected: Arc<AtomicBool>,
+    /// Recently dispatched local fast-path actions awaiting dedup against Live tool calls.
+    recent_local_actions: RecentLocalActions,
     memory: MemoryStore,
     telemetry: Arc<TelemetryLog>,
     voice_prefs: Arc<Mutex<VoicePrefs>>,
@@ -113,6 +215,7 @@ impl LiveRuntime {
             frames: Arc::new(Mutex::new(FrameCache::new())),
             active_display_id: Arc::new(AtomicU32::new(0)),
             connected: Arc::new(AtomicBool::new(false)),
+            recent_local_actions: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
             memory,
             telemetry,
             voice_prefs: Arc::new(Mutex::new(VoicePrefs::default())),
@@ -604,10 +707,15 @@ impl LiveRuntime {
                         seq += 1;
                         let ts = now_ms();
                         let frame_id = format!("f-{seq}");
-                        let cached = frames
-                            .lock()
-                            .ok()
-                            .and_then(|c| c.get_fresh_for(ts, target_display));
+                        let cached = frames.lock().ok().and_then(|c| {
+                            // SCStream is event-driven on macOS 14+: while active, reuse the
+                            // latest frame for this display instead of spawning screencapture.
+                            if c.is_stream_active() {
+                                c.latest_for(target_display)
+                            } else {
+                                c.get_fresh_for(ts, target_display)
+                            }
+                        });
                         let (next_gate, frame_and_jpeg) = tokio::task::spawn_blocking(move || {
                             let frame = match cached {
                                 Some(f) => Some((f, false)),
@@ -666,10 +774,17 @@ impl LiveRuntime {
             let mut usage_tick = tokio::time::interval(Duration::from_secs(10));
             let mut raw_event_count: usize = 0;
             let mut voice_target = None;
+            let mut pending_fast_cmd: Option<tokio::task::AbortHandle> = None;
+            let turn_fast_dispatched = Arc::new(AtomicBool::new(false));
             loop {
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => break,
+                    _ = cancel.cancelled() => {
+                        if let Some(h) = pending_fast_cmd.take() {
+                            h.abort();
+                        }
+                        break;
+                    }
                     _ = usage_tick.tick() => {
                         runtime.record_elapsed(&session, started_at_ms);
                     }
@@ -695,15 +810,42 @@ impl LiveRuntime {
                                 runtime.flush_audio();
                             }
                             LiveInbound::UserSpeechStarted => {
+                                if let Some(h) = pending_fast_cmd.take() {
+                                    h.abort();
+                                }
+                                turn_fast_dispatched.store(false, Ordering::Release);
                                 voice_target = Some(VoiceTarget::from_snapshot(&handle.snapshot()));
                             }
                             LiveInbound::UserTranscript { text, is_final } => {
                                 let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                 if cancel.is_cancelled() { break; }
+                                if let Some(h) = pending_fast_cmd.take() {
+                                    h.abort();
+                                }
                                 voice_target.get_or_insert_with(|| VoiceTarget::from_snapshot(&handle.snapshot()));
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
+                                if !is_final && !turn_fast_dispatched.load(Ordering::Acquire) {
+                                    if let Some(cmd) = gemdive_core::local_cmd::parse_fast_do_action(&text) {
+                                        let app = runtime.app.clone();
+                                        let h = handle.clone();
+                                        let recent = Arc::clone(&runtime.recent_local_actions);
+                                        let tel = Arc::clone(&runtime.telemetry);
+                                        let flag = Arc::clone(&turn_fast_dispatched);
+                                        let c = cancel.clone();
+                                        let task = tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_millis(PROVISIONAL_CMD_STABILIZE_MS)).await;
+                                            if !c.is_cancelled() && !flag.load(Ordering::Acquire)
+                                                && try_dispatch_fast_do_action(&app, &h, &recent, &tel, cmd, true)
+                                            {
+                                                flag.store(true, Ordering::Release);
+                                            }
+                                        });
+                                        pending_fast_cmd = Some(task.abort_handle());
+                                    }
+                                }
                                 if is_final {
                                     runtime.telemetry.mark_turn_start();
+                                    let already_dispatched = turn_fast_dispatched.swap(false, Ordering::AcqRel);
                                     let target = voice_target.take().unwrap_or(VoiceTarget::None);
                                     match gemdive_core::parse_local_command(&text) {
                                         Some(LocalCommand::Interrupt(reason)) => {
@@ -713,11 +855,28 @@ impl LiveRuntime {
                                             handle.send(Event::SetMode(mode));
                                         }
                                         _ => {
-                                            if let Some(event) = target.command(&text, now_ms()) {
-                                                if let Event::ConsentDecision { now_ms, .. } = &event {
-                                                    runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
+                                            let fired = if !already_dispatched {
+                                                gemdive_core::local_cmd::parse_fast_do_action(&text)
+                                                    .is_some_and(|cmd| {
+                                                        try_dispatch_fast_do_action(
+                                                            &runtime.app,
+                                                            &handle,
+                                                            &runtime.recent_local_actions,
+                                                            &runtime.telemetry,
+                                                            cmd,
+                                                            false,
+                                                        )
+                                                    })
+                                            } else {
+                                                false
+                                            };
+                                            if !fired {
+                                                if let Some(event) = target.command(&text, now_ms()) {
+                                                    if let Event::ConsentDecision { now_ms, .. } = &event {
+                                                        runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
+                                                    }
+                                                    handle.send(event);
                                                 }
-                                                handle.send(event);
                                             }
                                         }
                                     }
@@ -743,6 +902,7 @@ impl LiveRuntime {
                                         &handle,
                                         &runtime.frames,
                                         &runtime.active_display_id,
+                                        &runtime.recent_local_actions,
                                         &call_id,
                                         &name,
                                         &arguments,
@@ -843,17 +1003,35 @@ impl LiveRuntime {
                                             {
                                                 let ts = now_ms();
                                                 let did = display.id;
+                                                let frames_bg = Arc::clone(&frames);
                                                 let cap = tokio::task::spawn_blocking(move || {
+                                                    let (stream_on, ver) = frames_bg
+                                                        .lock()
+                                                        .map(|c| (c.is_stream_active(), c.version()))
+                                                        .unwrap_or((false, 0));
+                                                    if stream_on {
+                                                        if let Some(f) = FrameCache::wait_for_new(
+                                                            &frames_bg,
+                                                            ver,
+                                                            Some(did),
+                                                            Duration::from_millis(220),
+                                                        ) {
+                                                            let jpeg = f.encode_live_jpeg().ok()?;
+                                                            return Some((None, jpeg));
+                                                        }
+                                                    }
                                                     let f = capture_display(Some(did), format!("sw-{did}-{ts}"), ts).ok()?;
                                                     let jpeg = f.encode_live_jpeg().ok()?;
-                                                    Some((f, jpeg))
+                                                    Some((Some(f), jpeg))
                                                 })
                                                 .await
                                                 .ok()
                                                 .flatten();
-                                                if let Some((frame, jpeg)) = cap {
-                                                    if let Ok(mut cache) = frames.lock() {
-                                                        cache.push(frame);
+                                                if let Some((frame_opt, jpeg)) = cap {
+                                                    if let Some(frame) = frame_opt {
+                                                        if let Ok(mut cache) = frames.lock() {
+                                                            cache.push(frame);
+                                                        }
                                                     }
                                                     let _ = session.send(LiveOutbound::VideoFrame((*jpeg).clone())).await;
                                                 }
@@ -1377,11 +1555,13 @@ fn action_summary(action: &ActionKind) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_tool_call(
     app: &AppHandle,
     handle: &TaskHandle,
     frames: &Arc<Mutex<FrameCache>>,
     active_display_id: &Arc<AtomicU32>,
+    recent_local_actions: &RecentLocalActions,
     call_id: &str,
     name: &str,
     args: &Value,
@@ -1610,6 +1790,19 @@ fn handle_tool_call(
                 Ok(a) => a,
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
             };
+            let fp = gemdive_core::local_cmd::action_fingerprint(&action);
+            if consume_recent_local_action(recent_local_actions, &fp) {
+                return ToolOutcome::Immediate {
+                    output: json!({
+                        "ok": true,
+                        "verified": true,
+                        "silent": true,
+                        "deduplicated": true,
+                        "completed_steps": snap.completed_steps,
+                    }),
+                    detail: Some(format!("dedup:{fp}")),
+                };
+            }
             // On macOS, scroll events always target the window under the cursor.
             // If no explicit (x, y) was given and the cursor sits on a different
             // display, move to the center of the active display before scrolling.
@@ -2058,6 +2251,24 @@ mod tests {
         assert_eq!(find_display_arg(&json!("next"), &displays, Some(10)).unwrap().id, 20);
         assert_eq!(find_display_arg(&json!("next"), &displays, Some(20)).unwrap().id, 10);
         assert!(find_display_arg(&json!(3), &displays, None).is_none());
+    }
+
+    #[test]
+    fn local_action_dedup_consumes_once_and_allows_repeats() {
+        let recent: RecentLocalActions = Arc::new(Mutex::new(VecDeque::new()));
+        assert!(!consume_recent_local_action(&recent, "key:up"));
+        record_local_action(&recent, "key:up".into());
+        record_local_action(&recent, "key:up".into());
+        assert!(consume_recent_local_action(&recent, "key:up"));
+        assert!(consume_recent_local_action(&recent, "key:up"));
+        assert!(!consume_recent_local_action(&recent, "key:up"));
+        // Expired entries are ignored and pruned.
+        recent
+            .lock()
+            .unwrap()
+            .push_back(("key:down".into(), Instant::now() - Duration::from_millis(10)));
+        assert!(!consume_recent_local_action(&recent, "key:down"));
+        assert!(recent.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
