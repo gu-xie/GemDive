@@ -1,18 +1,26 @@
+mod keychain;
 mod live_bridge;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gemdive_capture::{capture_main_display, patch_matches};
+use gemdive_acp::{is_agy_installed, AcpSession, AcpSessionInfo};
+use gemdive_capture::{
+    capture_main_display, patch_matches, LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE,
+};
 use gemdive_core::guard::{
     validate_batch, DEFAULT_PATCH_MAX_DIFF, UNCHANGED_FRAME_RETRY_MS,
 };
 use gemdive_core::{
     parse_local_command, ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind,
-    Event, InterruptReason, LocalCommand, MemoryStore, Mode, OverlayVisualState, Proposal,
-    StopLatch, TaskBrief, TaskCheckpoint, TaskController, TaskHandle, TaskSnapshot, UsageTotals,
+    EngineStatus, Event, InterruptReason, LocalCommand, MemoryStore, Mode, OverlayVisualState,
+    Proposal, StopLatch, TaskBrief, TaskCheckpoint, TaskController, TaskHandle, TaskSnapshot,
+    UsageEntry, UsageTotals,
 };
+use gemdive_gemini::hydrogen::{plan_step, DesktopAction, HydrogenRequest};
 use gemdive_gemini::live::LiveModel;
+use gemdive_gemini::MODEL_HYDROGEN_4;
 use gemdive_input::{
     check_permissions, probe_element_at, request_accessibility_prompt, InputDriver, MonitorEvent,
     TakeoverMonitor,
@@ -36,6 +44,8 @@ struct AppState {
     live: LiveRuntime,
     memory: MemoryStore,
     monitor: Mutex<Option<TakeoverMonitor>>,
+    acp: Arc<tokio::sync::Mutex<Option<AcpSession>>>,
+    acp_available: bool,
 }
 
 struct ShellHandler {
@@ -160,7 +170,11 @@ impl CommandHandler for ShellHandler {
     }
 
     fn on_snapshot(&self, snapshot: &TaskSnapshot) {
-        let _ = self.app.emit(SNAPSHOT_EVENT, snapshot);
+        let mut enriched = snapshot.clone();
+        if let Some(state) = self.app.try_state::<AppState>() {
+            enrich_snapshot(&mut enriched, state.acp_available);
+        }
+        let _ = self.app.emit(SNAPSHOT_EVENT, &enriched);
     }
 }
 
@@ -195,9 +209,23 @@ fn try_start_monitor(handle: &TaskHandle) -> Option<TakeoverMonitor> {
     }
 }
 
+fn enrich_snapshot(snap: &mut TaskSnapshot, acp_available: bool) {
+    if let Some(card) = snap.engines.iter_mut().find(|e| e.id == "agy-acp") {
+        if acp_available {
+            card.status = EngineStatus::Linked;
+            card.detail = "Linked".into();
+        } else {
+            card.status = EngineStatus::Offline;
+            card.detail = "Not installed".into();
+        }
+    }
+}
+
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> TaskSnapshot {
-    state.handle.snapshot()
+    let mut snap = state.handle.snapshot();
+    enrich_snapshot(&mut snap, state.acp_available);
+    snap
 }
 
 #[tauri::command]
@@ -287,8 +315,8 @@ fn quit_app(app: AppHandle) {
 
 #[tauri::command]
 async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> Result<String, String> {
-    let api_key = std::env::var("GEMINI_API_KEY")
-        .map_err(|_| "Set GEMINI_API_KEY in environment (Keychain UI lands in Milestone 4)".to_string())?;
+    let api_key = keychain::load_api_key()
+        .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
     let chosen = model.unwrap_or(LiveModel::Duplex1);
     state
         .live
@@ -307,12 +335,164 @@ async fn send_typed_turn(state: State<'_, AppState>, text: String) -> Result<(),
         state.handle.interrupt_now(reason);
         return Ok(());
     }
-    let api_key = std::env::var("GEMINI_API_KEY")
-        .map_err(|_| "Set GEMINI_API_KEY in environment".to_string())?;
+    let api_key = keychain::load_api_key()
+        .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
     state
         .live
         .send_typed_turn(text, api_key, state.handle.clone())
         .await
+}
+
+#[tauri::command]
+fn has_api_key() -> bool {
+    keychain::has_api_key()
+}
+
+#[tauri::command]
+fn save_api_key(key: String) -> Result<(), String> {
+    keychain::save_api_key(&key)
+}
+
+#[tauri::command]
+fn delete_api_key() -> Result<(), String> {
+    keychain::delete_api_key()
+}
+
+#[tauri::command]
+async fn escalate_hydrogen(
+    state: State<'_, AppState>,
+    goal: String,
+    context: Option<String>,
+) -> Result<usize, String> {
+    let api_key = keychain::load_api_key()
+        .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
+    if !check_permissions().screen_recording {
+        return Err("Grant Screen Recording permission before escalating to Hydrogen".into());
+    }
+    let snap = state.handle.snapshot();
+    let obs_id = format!("h-obs-{}", now_ms());
+    let ts = now_ms();
+    let obs_clone = obs_id.clone();
+    let frame = tauri::async_runtime::spawn_blocking(move || capture_main_display(obs_clone, ts))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let meta = frame.meta.clone();
+    let jpeg = frame
+        .encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = state.live.frames().lock() {
+        cache.push(frame);
+    }
+
+    let req = HydrogenRequest {
+        goal,
+        context,
+        screenshot_jpeg: jpeg,
+        task_id: format!("task-rev-{}", snap.revision),
+        revision: snap.revision,
+        epoch: snap.epoch,
+        observation_id: obs_id.clone(),
+    };
+    let resp = plan_step(&api_key, &req).await.map_err(|e| e.to_string())?;
+    let _ = state.memory.record_usage(&UsageEntry {
+        request_id: if resp.interaction_id.is_empty() {
+            format!("h-{}", now_ms())
+        } else {
+            resp.interaction_id.clone()
+        },
+        model: MODEL_HYDROGEN_4.into(),
+        duplex_seconds: 0,
+        input_tokens: resp.usage.input_tokens,
+        output_tokens: resp.usage.output_tokens,
+        recorded_at_ms: now_ms(),
+    });
+
+    let mut queued = 0usize;
+    for planned in resp.actions {
+        let action = match planned.action {
+            DesktopAction::Move { x, y } => ActionKind::Move {
+                to: meta.normalized_to_display(x, y),
+            },
+            DesktopAction::Click { x, y } => ActionKind::Click {
+                at: meta.normalized_to_display(x, y),
+            },
+            DesktopAction::DoubleClick { x, y } => ActionKind::DoubleClick {
+                at: meta.normalized_to_display(x, y),
+            },
+            DesktopAction::Scroll { dx, dy } => ActionKind::Scroll { dx, dy },
+            DesktopAction::TypeText { text } => ActionKind::TypeText { text },
+            DesktopAction::KeyCombination { keys } => {
+                if let Some((last, mods)) = keys.split_last() {
+                    ActionKind::KeyChord {
+                        key: last.clone(),
+                        modifiers: mods.to_vec(),
+                    }
+                } else {
+                    continue;
+                }
+            }
+            DesktopAction::Wait { ms } => ActionKind::Wait { ms },
+            DesktopAction::Screenshot => continue,
+        };
+        let effect = if planned.requires_confirmation {
+            EffectKind::Send
+        } else {
+            EffectKind::Edit
+        };
+        state.handle.send(Event::SubmitProposal {
+            proposal: Proposal {
+                task_id: req.task_id.clone(),
+                revision: snap.revision,
+                epoch: snap.epoch,
+                step_id: planned.call_id,
+                observation_id: obs_id.clone(),
+                label: planned.intent.clone(),
+                target: None,
+                action,
+                effect,
+                expected_result: planned.intent,
+            },
+            now_ms: now_ms(),
+            target_context: "Gemini 4 Hydrogen".into(),
+        });
+        queued += 1;
+    }
+    Ok(queued)
+}
+
+#[tauri::command]
+fn acp_status(state: State<'_, AppState>) -> bool {
+    state.acp_available
+}
+
+#[tauri::command]
+async fn delegate_coding_task(
+    state: State<'_, AppState>,
+    workspace: String,
+    prompt: String,
+) -> Result<AcpSessionInfo, String> {
+    let rev = state.handle.snapshot().revision;
+    let sess = AcpSession::start(&PathBuf::from(workspace), rev)
+        .await
+        .map_err(|e| e.to_string())?;
+    sess.send_prompt(&prompt).await.map_err(|e| e.to_string())?;
+    let info = sess.info();
+    let mut guard = state.acp.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.cancel().await;
+    }
+    *guard = Some(sess);
+    Ok(info)
+}
+
+#[tauri::command]
+async fn cancel_coding_task(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.acp.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.cancel().await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -578,7 +758,7 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
         WebviewUrl::App("onboarding.html".into()),
     )
     .title("Welcome to GemDive")
-    .inner_size(480.0, 360.0)
+    .inner_size(480.0, 440.0)
     .center()
     .resizable(false)
     .visible(show_onboarding)
@@ -679,12 +859,15 @@ pub fn run() {
                     MemoryStore::open_in_memory().expect("in-memory sqlite")
                 });
 
+            let acp_available = is_agy_installed();
             app.manage(AppState {
                 handle,
                 driver,
                 live,
                 memory,
                 monitor: Mutex::new(monitor),
+                acp: Arc::new(tokio::sync::Mutex::new(None)),
+                acp_available,
             });
 
             build_windows(app.handle(), !perms.accessibility)?;
@@ -707,6 +890,13 @@ pub fn run() {
             connect_live,
             disconnect_live,
             send_typed_turn,
+            has_api_key,
+            save_api_key,
+            delete_api_key,
+            escalate_hydrogen,
+            acp_status,
+            delegate_coding_task,
+            cancel_coding_task,
             run_local_command,
             get_usage_totals,
             clear_memory,

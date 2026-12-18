@@ -13,7 +13,7 @@
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-164BFF" /></a>
   <img alt="Rust + Tauri 2" src="https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202-0A1230" />
   <img alt="Gemini Live Duplex 1" src="https://img.shields.io/badge/AI-Gemini%20Live%20Duplex%201-43F0F7?labelColor=0A1230" />
-  <img alt="Status: Design" src="https://img.shields.io/badge/status-design%20%26%20prep-0A1230" />
+  <img alt="Status: v0.1" src="https://img.shields.io/badge/status-v0.1%20macOS-0A1230" />
 </p>
 
 ---
@@ -36,6 +36,34 @@ GemDive separates continuous conversation, fast verification, deep reasoning, an
 - **Visual branding & identity mockups:** [`docs/brand-mockups.html`](docs/brand-mockups.html)
 - **Reference teardown (Opensky):** [`docs/opensky-reference.html`](docs/opensky-reference.html)
 - **Brand kit & usage guide:** [`assets/brand/README.md`](assets/brand/README.md) (SVGs, PNGs, `GemDive.icns`, outlined cursors, and `png/github-preview.png`)
+
+## Workspace layout
+
+- `crates/gemdive-core` — lock-free `StopLatch`, pure task reducer, Tier-1 local command parser, 6-step batch guard validator, and SQLite checkpoint/usage store.
+- `crates/gemdive-input` — tagged CoreGraphics `CGEvent` driver (including `KeyChord`), dedicated-thread `CGEventTap` takeover monitor (`Esc`, `⌃ Space`, physical mouse/key), and off-thread Accessibility probe.
+- `crates/gemdive-capture` — display capture, 30-frame ring buffer, 180 ms reuse cache, 1 FPS deduplicated JPEG gate, and `patch_matches` luminance verifier.
+- `crates/gemdive-audio` — 16 kHz in / 24 kHz out PCM resampling, local energy-based VAD, 20 ms silence chunks, bounded playback queue, and `cpal` CoreAudio streams.
+- `crates/gemdive-gemini` — `v1beta` Live Interactions WebSocket (`gemini-live-duplex-1` / `gemini-live-1`), Decisions API (`gemini-decision-2`), and Computer Use escalation (`gemini-4-hydrogen`).
+- `crates/gemdive-acp` — stdio JSON-RPC adapter for `agy acp` with workspace isolation, zero desktop input grants, and `session/cancel` quarantine.
+- `src-tauri` & `ui/` — Tauri 2 macOS shell and multi-page Vite + vanilla TypeScript UI using the Sapphire Facet tokens.
+
+## Quickstart (macOS 14+)
+
+```bash
+npm --prefix ui install
+cargo tauri dev
+```
+
+Store your Gemini API key in the first-launch Setup window (saved to macOS Keychain under `com.guxie.gemdive`) or export `GEMINI_API_KEY`. Grant **Accessibility** and **Screen Recording** permissions in System Settings when prompted.
+
+### Checks & build
+
+```bash
+npm --prefix ui run build
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo tauri build
+```
 
 ## License
 

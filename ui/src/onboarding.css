@@ -90,6 +90,34 @@ body {
   border: 1px solid rgba(46, 229, 157, 0.35);
 }
 
+.key-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.key-row {
+  display: flex;
+  gap: 6px;
+}
+
+.key-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(241, 247, 255, 0.18);
+  background: rgba(4, 9, 28, 0.55);
+  color: var(--gd-dock-ink);
+  font: 12px var(--gd-font-mono);
+}
+
+.key-row button.btn-danger {
+  background: rgba(255, 77, 94, 0.18);
+  color: #FFB3BA;
+  border: 1px solid rgba(255, 77, 94, 0.38);
+}
+
 .onboard-foot {
   margin-top: auto;
   display: flex;
