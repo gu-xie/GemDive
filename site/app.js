@@ -256,20 +256,25 @@
     }
   });
 
+  function startAuto(startIndex = 0) {
+    stopAuto();
+    const order = ["listening", "watching", "preview", "typing", "paused"];
+    let i = startIndex % order.length;
+    autoPlayBtn.textContent = "❚❚ Pause demo";
+    autoPlayBtn.classList.add("playing");
+    applyState(order[i]);
+    autoTimer = setInterval(() => {
+      i = (i + 1) % order.length;
+      applyState(order[i]);
+    }, 2200);
+  }
+
   autoPlayBtn.addEventListener("click", () => {
     if (autoTimer !== null) {
       stopAuto();
       return;
     }
-    const order = ["listening", "watching", "preview", "typing", "paused"];
-    let i = 0;
-    autoPlayBtn.textContent = "❚❚ Pause demo";
-    autoPlayBtn.classList.add("playing");
-    applyState(order[0]);
-    autoTimer = setInterval(() => {
-      i = (i + 1) % order.length;
-      applyState(order[i]);
-    }, 2000);
+    startAuto(0);
   });
 
   // Real physical mouse takeover while acting in the simulated window.
@@ -415,5 +420,12 @@
     }
   });
 
-  requestAnimationFrame(() => applyState("preview"));
+  requestAnimationFrame(() => {
+    if (reducedMotion) {
+      applyState("preview");
+    } else {
+      // Start auto-playing from the preview state so the hero feels alive immediately.
+      startAuto(2);
+    }
+  });
 })();
