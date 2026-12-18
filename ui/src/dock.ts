@@ -69,10 +69,10 @@ function render(snap: TaskSnapshot): void {
       snap.liveConnected && !snap.standby ? `${snap.statusTitle} · Live` : snap.statusTitle;
     if (isReady && snap.activeBrief) {
       modeSub.textContent = `Review scope above — ${snap.activeBrief.goal}`;
-    } else if (snap.transcript && !snap.standby) {
-      modeSub.textContent = snap.transcript;
     } else if (snap.liveError && !snap.liveConnected) {
       modeSub.textContent = snap.liveError;
+    } else if (snap.transcript && !snap.standby) {
+      modeSub.textContent = snap.transcript;
     } else {
       modeSub.textContent = snap.statusSubtitle;
     }
@@ -201,9 +201,6 @@ typedBar.addEventListener("submit", async (e) => {
     }
     typedInput.value = "";
     void setExpanded(false);
-    if (latest?.phase === "paused") {
-      void bridge.resumeRun();
-    }
   } catch (err) {
     modeSub.textContent = String(err);
     modeSub.title = modeSub.textContent;

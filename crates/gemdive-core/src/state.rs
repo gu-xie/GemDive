@@ -76,6 +76,7 @@ pub enum InterruptReason {
     SpeechOnset,
     PauseButton,
     TargetShifted,
+    VerificationFailed,
     PermissionLost,
     FocusLost,
 }
@@ -92,6 +93,7 @@ impl InterruptReason {
             Self::PhysicalMouse => "Paused · Your mouse",
             Self::PhysicalKey => "Paused · Your keyboard",
             Self::SpeechOnset => "Paused · Listening",
+            Self::VerificationFailed => "Paused · Check the action result",
             Self::TargetShifted => "Paused · Target moved",
             Self::PermissionLost => "Paused · Permission lost",
             Self::FocusLost => "Paused · Focus changed",

@@ -262,10 +262,12 @@ fn sync_dock_and_overlay_visibility(
                 || snap.overlay.pill.is_some()
                 || snap.overlay.target_ring.is_some()
                 || snap.overlay.typing_caret.is_some());
-        if show_overlay {
-            let _ = overlay.show();
-        } else {
-            let _ = overlay.hide();
+        if overlay.is_visible().ok() != Some(show_overlay) {
+            if show_overlay {
+                let _ = overlay.show();
+            } else {
+                let _ = overlay.hide();
+            }
         }
     }
 
@@ -287,7 +289,9 @@ fn sync_dock_and_overlay_visibility(
     if keep_dock || !settings.auto_hide_dock {
         hide_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(dock) = app.get_webview_window("dock") {
-            let _ = dock.show();
+            if !dock.is_visible().unwrap_or(false) {
+                let _ = dock.show();
+            }
         }
         return;
     }
@@ -341,12 +345,19 @@ struct ShellHandler {
     last_approved_ms: Arc<AtomicU64>,
 }
 
+// Event taps must never wait for a main-thread window query.
+static DOCK_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+fn needs_screen_change(action: &ActionKind) -> bool {
+    !matches!(action, ActionKind::Move { .. } | ActionKind::Wait { .. })
+}
+
 impl CommandHandler for ShellHandler {
     fn on_release_held_input(&self) {
         self.driver.release_held();
     }
 
-    fn on_dispatch(&self, proposal: Proposal, _token: CancellationToken) {
+    fn on_dispatch(&self, proposal: Proposal, token: CancellationToken) {
         let driver = self.driver.clone();
         let app = self.app.clone();
         let frames = self.live.frames();
@@ -354,6 +365,11 @@ impl CommandHandler for ShellHandler {
         tauri::async_runtime::spawn_blocking(move || {
             let epoch = proposal.epoch;
             let step_id = proposal.step_id.clone();
+            let handle = app.state::<AppState>().handle.clone();
+            let stale = || token.is_cancelled() || !handle.latch().allows(epoch);
+            if stale() {
+                return;
+            }
 
             if let Err(err) = validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision) {
                 warn!(%err, "proposal rejected by guard validator");
@@ -382,34 +398,45 @@ impl CommandHandler for ShellHandler {
                 }
             }
 
-            // Pre-action pixel-patch re-check when a target rect & screen access exist.
-            let prev_frame = frames
-                .lock()
-                .ok()
-                .and_then(|c| c.latest());
-            let mut before_hash = prev_frame.as_ref().map(|f| f.content_hash());
-            if let (Some(target), Some(prev)) = (proposal.target, prev_frame) {
-                if check_permissions().screen_recording {
-                    if let Ok(fresh) = capture_main_display(format!("pre-{step_id}"), now_ms()) {
-                        let scaled = gemdive_core::Rect {
-                            x: target.x * fresh.meta.scale,
-                            y: target.y * fresh.meta.scale,
-                            width: target.width * fresh.meta.scale,
-                            height: target.height * fresh.meta.scale,
-                        };
-                        before_hash = Some(fresh.content_hash());
-                        let shifted = !patch_matches(&prev, &fresh, scaled, DEFAULT_PATCH_MAX_DIFF);
-                        if let Ok(mut cache) = frames.lock() {
-                            cache.push(fresh);
+            // Compare against the last observation, but always verify change
+            // against a fresh baseline taken after the approval sheet closes.
+            let needs_change = needs_screen_change(&proposal.action);
+            let mut before_hash = None;
+            if needs_change {
+                if stale() {
+                    return;
+                }
+                if !check_permissions().screen_recording || is_secure_event_input_enabled() {
+                    handle.interrupt_now(InterruptReason::VerificationFailed);
+                    return;
+                }
+                let Ok(fresh) = capture_main_display(format!("pre-{step_id}"), now_ms()) else {
+                    if !stale() {
+                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                    }
+                    return;
+                };
+                if let Some(target) = proposal.target {
+                    let prev = frames.lock().ok().and_then(|c| c.latest());
+                    let scaled = gemdive_core::Rect {
+                        x: target.x * fresh.meta.scale,
+                        y: target.y * fresh.meta.scale,
+                        width: target.width * fresh.meta.scale,
+                        height: target.height * fresh.meta.scale,
+                    };
+                    if !prev.is_some_and(|f| patch_matches(&f, &fresh, scaled, DEFAULT_PATCH_MAX_DIFF)) {
+                        if !stale() {
+                            handle.interrupt_now(InterruptReason::TargetShifted);
                         }
-                        if shifted {
-                            warn!(%step_id, "target pixel patch shifted; blocking action");
-                            let state = app.state::<AppState>();
-                            state.handle.interrupt_now(InterruptReason::TargetShifted);
-                            return;
-                        }
+                        return;
                     }
                 }
+                before_hash = Some(fresh.content_hash());
+                if let Ok(mut cache) = frames.lock() {
+                    cache.push(fresh);
+                }
+            }
+            if let Some(target) = proposal.target {
                 if let Some(ax) = probe_element_at(target.center()) {
                     if !matches_expected(&ax, &proposal.label) {
                         warn!(%step_id, ?ax, label = %proposal.label, "AX identity mismatch; blocking");
@@ -421,21 +448,34 @@ impl CommandHandler for ShellHandler {
                 }
             }
 
+            if stale() {
+                return;
+            }
+            if needs_change && !check_permissions().screen_recording {
+                handle.interrupt_now(InterruptReason::VerificationFailed);
+                return;
+            }
             // Actuate strictly once — never blind retry.
             match driver.execute(epoch, &proposal.action) {
                 Ok(()) => {
                     // Post-action read-only change check with a single 120 ms retry.
+                    let mut observed = !needs_change;
                     if let Some(before) = before_hash {
                         if check_permissions().screen_recording {
                             for attempt in 0..2 {
-                                if let Ok(after) =
-                                    capture_main_display(format!("post-{step_id}-{attempt}"), now_ms())
-                                {
+                                if stale() {
+                                    return;
+                                }
+                                if let Ok(after) = capture_main_display(
+                                    format!("post-{step_id}-{attempt}"),
+                                    now_ms(),
+                                ) {
                                     let changed = after.content_hash() != before;
                                     if let Ok(mut cache) = frames.lock() {
                                         cache.push(after);
                                     }
                                     if changed {
+                                        observed = true;
                                         break;
                                     }
                                 }
@@ -446,6 +486,13 @@ impl CommandHandler for ShellHandler {
                                 }
                             }
                         }
+                    }
+                    if stale() {
+                        return;
+                    }
+                    if !observed {
+                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                        return;
                     }
                     let state = app.state::<AppState>();
                     let _ = state.memory.save_checkpoint(&TaskCheckpoint {
@@ -464,6 +511,9 @@ impl CommandHandler for ShellHandler {
                 }
                 Err(err) => {
                     warn!(%err, "action dispatch aborted");
+                    if !stale() {
+                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                    }
                 }
             }
         });
@@ -481,6 +531,21 @@ impl CommandHandler for ShellHandler {
         if let Some(win) = self.app.get_webview_window("consent") {
             let _ = win.hide();
         }
+    }
+
+    fn on_start_live(&self) {
+        if let Some(state) = self.app.try_state::<AppState>() {
+            let model = state
+                .settings
+                .lock()
+                .map(|s| s.default_model)
+                .unwrap_or(LiveModel::Duplex1);
+            maybe_autoconnect_live(self.live.clone(), state.handle.clone(), model);
+        }
+    }
+
+    fn on_stop_live(&self) {
+        self.live.stop();
     }
 
     fn on_flush_audio(&self) {
@@ -562,7 +627,6 @@ fn try_start_monitor(
     handle: &TaskHandle,
     live: &LiveRuntime,
     telemetry: &Arc<TelemetryLog>,
-    settings: &Arc<Mutex<AppSettings>>,
     hold_mode: &Arc<AtomicBool>,
     acp: &Arc<tokio::sync::Mutex<Option<AcpSession>>>,
     acp_ui: &Arc<Mutex<AcpUiState>>,
@@ -572,7 +636,6 @@ fn try_start_monitor(
     let cb_handle = handle.clone();
     let cb_live = live.clone();
     let cb_tel = Arc::clone(telemetry);
-    let cb_settings = Arc::clone(settings);
     let cb_acp = Arc::clone(acp);
     let cb_acp_ui = Arc::clone(acp_ui);
     match TakeoverMonitor::start(latch, Arc::clone(hold_mode), move |ev| match ev {
@@ -585,7 +648,14 @@ fn try_start_monitor(
                         snap.phase,
                         TaskPhase::Running | TaskPhase::Paused | TaskPhase::Ready
                     );
-                if !active_task && snap.pending_consent.is_none() && !acp_active {
+                let dock_focused = DOCK_FOCUSED.load(Ordering::Acquire);
+                // The dock owns Escape while editing. Its key handler closes the
+                // text field first, then stops on a second press.
+                if !active_task
+                    && (dock_focused || snap.standby)
+                    && snap.pending_consent.is_none()
+                    && !acp_active
+                {
                     return;
                 }
             }
@@ -611,73 +681,9 @@ fn try_start_monitor(
                 );
             }
         }
-        MonitorEvent::ToggleStandby => {
-            let was_standby = cb_handle.snapshot().standby;
-            let model = cb_settings
-                .lock()
-                .map(|s| s.default_model)
-                .unwrap_or(LiveModel::Duplex1);
-            if was_standby {
-                cb_tel.mark_turn_start();
-            }
-            record_telemetry(
-                &cb_app,
-                &cb_tel,
-                "hotkey",
-                if was_standby {
-                    "⌃ Space → Wake (toggle)"
-                } else {
-                    "⌃ Space → Standby (toggle)"
-                },
-                Some(0),
-                true,
-                None,
-            );
-            cb_handle.send(Event::ToggleStandby);
-            maybe_autoconnect_live(cb_live.clone(), cb_handle.clone(), model, !was_standby);
-        }
-        MonitorEvent::ActivateFromHold => {
-            let was_standby = cb_handle.snapshot().standby;
-            if was_standby {
-                let model = cb_settings
-                    .lock()
-                    .map(|s| s.default_model)
-                    .unwrap_or(LiveModel::Duplex1);
-                cb_tel.mark_turn_start();
-                record_telemetry(
-                    &cb_app,
-                    &cb_tel,
-                    "hotkey",
-                    "⌃ Space → Hold start",
-                    Some(0),
-                    true,
-                    None,
-                );
-                cb_handle.send(Event::ToggleStandby);
-                maybe_autoconnect_live(cb_live.clone(), cb_handle.clone(), model, false);
-            }
-        }
-        MonitorEvent::DeactivateFromHold => {
-            let was_standby = cb_handle.snapshot().standby;
-            if !was_standby {
-                record_telemetry(
-                    &cb_app,
-                    &cb_tel,
-                    "hotkey",
-                    "⌃ Space → Hold release",
-                    Some(0),
-                    true,
-                    None,
-                );
-                cb_handle.send(Event::ToggleStandby);
-                maybe_autoconnect_live(
-                    cb_live.clone(),
-                    cb_handle.clone(),
-                    LiveModel::Duplex1,
-                    true,
-                );
-            }
-        }
+        MonitorEvent::ToggleStandby => cb_handle.send(Event::ToggleStandby),
+        MonitorEvent::ActivateFromHold => cb_handle.send(Event::BeginHold),
+        MonitorEvent::DeactivateFromHold => cb_handle.send(Event::EndHold),
     }) {
         Ok(mon) => {
             info!(active = mon.is_active(), "global CGEventTap takeover monitor started");
@@ -763,21 +769,15 @@ fn maybe_autoconnect_live(
     live: LiveRuntime,
     handle: TaskHandle,
     model: LiveModel,
-    entering_standby: bool,
 ) {
-    if entering_standby {
-        live.stop();
-        handle.send(Event::RefreshSnapshot);
-        return;
-    }
-    if live.is_connected() {
-        return;
-    }
     let Some(api_key) = keychain::load_api_key() else {
         return;
     };
+    let Some(owner) = live.reserve_idle() else {
+        return;
+    };
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = live.connect(model, api_key, handle.clone(), None).await {
+        if let Err(err) = live.connect(model, api_key, handle.clone(), owner).await {
             warn!(%err, "auto-connect to Gemini Live failed");
         }
         handle.send(Event::RefreshSnapshot);
@@ -799,28 +799,12 @@ fn get_snapshot(state: State<'_, AppState>) -> TaskSnapshot {
 
 #[tauri::command]
 fn set_mode(state: State<'_, AppState>, mode: Mode) {
-    let model = state
-        .settings
-        .lock()
-        .map(|s| s.default_model)
-        .unwrap_or(LiveModel::Duplex1);
     state.handle.send(Event::SetMode(mode));
-    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), model, false);
 }
 
 #[tauri::command]
 fn toggle_standby(state: State<'_, AppState>) {
-    let was_standby = state.handle.snapshot().standby;
-    let model = state
-        .settings
-        .lock()
-        .map(|s| s.default_model)
-        .unwrap_or(LiveModel::Duplex1);
-    if was_standby {
-        state.telemetry.mark_turn_start();
-    }
     state.handle.send(Event::ToggleStandby);
-    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), model, !was_standby);
 }
 
 #[tauri::command]
@@ -915,7 +899,6 @@ fn refresh_permissions(app: AppHandle, state: State<'_, AppState>) {
                 &state.handle,
                 &state.live,
                 &state.telemetry,
-                &state.settings,
                 &state.hold_mode,
                 &state.acp,
                 &state.acp_ui,
@@ -1067,9 +1050,7 @@ fn register_configured_shortcut(
     shortcut: &str,
     hold_mode: Arc<AtomicBool>,
     handle: TaskHandle,
-    live: LiveRuntime,
     telemetry: Arc<TelemetryLog>,
-    settings: Arc<Mutex<AppSettings>>,
     status_slot: &Arc<Mutex<String>>,
 ) -> String {
     let gs = app.global_shortcut();
@@ -1077,82 +1058,40 @@ fn register_configured_shortcut(
     let label = format_shortcut_label(shortcut);
     let label_cb = label.clone();
     let app_cb = app.clone();
-    let held_active = Arc::new(AtomicBool::new(false));
-    let held_cb = Arc::clone(&held_active);
-
+    let pressed = AtomicBool::new(false);
+    let held = AtomicBool::new(false);
     let res = gs.on_shortcut(shortcut, move |_app, _sc, event| {
-        let is_hold = hold_mode.load(Ordering::Relaxed);
-        match event.state() {
+        let (action, label) = match event.state() {
             ShortcutState::Pressed => {
-                if is_hold {
-                    if held_cb.swap(true, Ordering::AcqRel) {
-                        return;
-                    }
-                    if handle.snapshot().standby {
-                        let model = settings
-                            .lock()
-                            .map(|s| s.default_model)
-                            .unwrap_or(LiveModel::Duplex1);
-                        telemetry.mark_turn_start();
-                        record_telemetry(
-                            &app_cb,
-                            &telemetry,
-                            "hotkey",
-                            format!("{label_cb} → Hold start"),
-                            Some(0),
-                            true,
-                            None,
-                        );
-                        handle.send(Event::ToggleStandby);
-                        maybe_autoconnect_live(live.clone(), handle.clone(), model, false);
-                    }
+                if pressed.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                if hold_mode.load(Ordering::Acquire) {
+                    held.store(true, Ordering::Release);
+                    (Event::BeginHold, "Hold start")
                 } else {
-                    let was_standby = handle.snapshot().standby;
-                    let model = settings
-                        .lock()
-                        .map(|s| s.default_model)
-                        .unwrap_or(LiveModel::Duplex1);
-                    if was_standby {
-                        telemetry.mark_turn_start();
-                    }
-                    record_telemetry(
-                        &app_cb,
-                        &telemetry,
-                        "hotkey",
-                        if was_standby {
-                            format!("{label_cb} → Wake (toggle)")
-                        } else {
-                            format!("{label_cb} → Standby (toggle)")
-                        },
-                        Some(0),
-                        true,
-                        None,
-                    );
-                    handle.send(Event::ToggleStandby);
-                    maybe_autoconnect_live(live.clone(), handle.clone(), model, !was_standby);
+                    (Event::ToggleStandby, "Toggle")
                 }
             }
             ShortcutState::Released => {
-                if is_hold && held_cb.swap(false, Ordering::AcqRel) && !handle.snapshot().standby {
-                    record_telemetry(
-                        &app_cb,
-                        &telemetry,
-                        "hotkey",
-                        format!("{label_cb} → Hold release"),
-                        Some(0),
-                        true,
-                        None,
-                    );
-                    handle.send(Event::ToggleStandby);
-                    maybe_autoconnect_live(
-                        live.clone(),
-                        handle.clone(),
-                        LiveModel::Duplex1,
-                        true,
-                    );
+                pressed.store(false, Ordering::Release);
+                if !held.swap(false, Ordering::AcqRel) {
+                    return;
                 }
+                (Event::EndHold, "Hold release")
             }
-        }
+        };
+        let started = std::time::Instant::now();
+        handle.send(action);
+        record_telemetry(
+            &app_cb,
+            &telemetry,
+            "hotkey",
+            format!("{label_cb} → {label}"),
+            Some(started.elapsed().as_millis() as u64),
+            true,
+            None,
+        );
     });
 
     let msg = match res {
@@ -1235,14 +1174,13 @@ fn update_settings(
         .hold_mode
         .store(settings.hotkey_mode == HotkeyMode::Hold, Ordering::Release);
     if settings.hotkey_shortcut != prev_shortcut {
+        state.handle.send(Event::EndHold);
         register_configured_shortcut(
             &app,
             &settings.hotkey_shortcut,
             Arc::clone(&state.hold_mode),
             state.handle.clone(),
-            state.live.clone(),
             Arc::clone(&state.telemetry),
-            Arc::clone(&state.settings),
             &state.hotkey_status,
         );
     }
@@ -1424,9 +1362,14 @@ async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> R
             .map(|s| s.default_model)
             .unwrap_or(LiveModel::Duplex1)
     });
+    let owner = state
+        .live
+        .reserve_idle()
+        .ok_or("Live session already active")?;
+    state.handle.send(Event::Wake);
     let res = state
         .live
-        .connect(chosen, api_key, state.handle.clone(), None)
+        .connect(chosen, api_key, state.handle.clone(), owner)
         .await;
     state.handle.send(Event::RefreshSnapshot);
     res
@@ -1435,6 +1378,7 @@ async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> R
 #[tauri::command]
 fn disconnect_live(state: State<'_, AppState>) {
     state.live.stop();
+    state.handle.send(Event::EnterStandby);
     state.handle.send(Event::RefreshSnapshot);
 }
 
@@ -2162,6 +2106,11 @@ fn build_windows(
         .visible(true)
         .build()?;
     let _ = dock.set_size(LogicalSize::new(dock_w, dock_h));
+    dock.on_window_event(|event| {
+        if let WindowEvent::Focused(focused) = event {
+            DOCK_FOCUSED.store(*focused, Ordering::Release);
+        }
+    });
 
     // Menu bar popover (hidden until tray click; hides on blur with macOS grace window).
     let tray_h = if DEV_MODE { 652.0 } else { 512.0 };
@@ -2442,7 +2391,6 @@ pub fn run() {
                 &handle,
                 &live,
                 &telemetry,
-                &settings,
                 &hold_mode,
                 &acp,
                 &acp_ui,
@@ -2465,9 +2413,7 @@ pub fn run() {
                 &initial_settings.hotkey_shortcut,
                 Arc::clone(&hold_mode),
                 handle.clone(),
-                live.clone(),
                 Arc::clone(&telemetry),
-                Arc::clone(&settings),
                 &hotkey_status,
             );
 
@@ -2580,4 +2526,20 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running GemDive");
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    #[test]
+    fn desk_writes_require_an_observable_change() {
+        let at = gemdive_core::Point::default();
+        assert!(needs_screen_change(&ActionKind::Click { at }));
+        assert!(needs_screen_change(&ActionKind::TypeText {
+            text: "sample".into()
+        }));
+        assert!(!needs_screen_change(&ActionKind::Move { to: at }));
+        assert!(!needs_screen_change(&ActionKind::Wait { ms: 10 }));
+    }
 }

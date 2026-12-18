@@ -81,7 +81,7 @@ impl TelemetryLog {
         Some(self.record("first_audio", "First audio chunk", Some(elapsed), true, None))
     }
 
-    pub fn record_first_transcript_if_pending(&self, preview: &str) -> Option<TelemetryEvent> {
+    pub fn record_first_transcript_if_pending(&self) -> Option<TelemetryEvent> {
         let start = self.turn_started_ms.load(Ordering::Acquire);
         if start == 0 {
             return None;
@@ -90,13 +90,12 @@ impl TelemetryLog {
             return None;
         }
         let elapsed = now_ms().saturating_sub(start);
-        let trimmed: String = preview.chars().take(60).collect();
         Some(self.record(
             "first_transcript",
             "First model transcript",
             Some(elapsed),
             true,
-            if trimmed.is_empty() { None } else { Some(trimmed) },
+            None,
         ))
     }
 
@@ -126,6 +125,7 @@ impl TelemetryLog {
     }
 
     pub fn clear(&self) {
+        self.turn_started_ms.store(0, Ordering::Release);
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -189,6 +189,20 @@ fn percentile(sorted: &[u64], q: f64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_timing_is_content_free_and_clear_ends_pending_turn() {
+        let log = TelemetryLog::new();
+        log.mark_turn_start();
+        assert!(log
+            .record_first_transcript_if_pending()
+            .unwrap()
+            .detail
+            .is_none());
+        log.clear();
+        assert!(log.record_first_audio_if_pending().is_none());
+        assert!(log.snapshot().events.is_empty());
+    }
 
     #[test]
     fn computes_percentiles_and_ring_bound() {

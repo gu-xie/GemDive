@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::{extract_error_message, GeminiError, MODEL_DUPLEX_1, MODEL_LIVE_1};
 
@@ -119,7 +119,6 @@ pub enum LiveInbound {
     },
     ServerEvent {
         event_type: String,
-        preview: String,
     },
 }
 
@@ -540,6 +539,18 @@ impl LiveSession {
         let (ws, _) = tokio_tungstenite::connect_async(req)
             .await
             .map_err(|e| GeminiError::WebSocket(e.to_string()))?;
+        Self::attach_socket(model, interaction_id, ws, Duration::from_secs(5)).await
+    }
+
+    async fn attach_socket<S>(
+        model: LiveModel,
+        interaction_id: String,
+        ws: tokio_tungstenite::WebSocketStream<S>,
+        timeout: Duration,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<LiveInbound>), GeminiError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (mut sink, mut stream) = ws.split();
 
         // Attach to the pre-created interaction via `interaction.connect`.
@@ -555,8 +566,7 @@ impl LiveSession {
         // so attach failures surface immediately instead of stalling silently.
         let mut transcript_sources = HashMap::new();
         let mut early_events = Vec::new();
-        let mut confirmed = false;
-        let wait_res = tokio::time::timeout(Duration::from_secs(5), async {
+        let wait_res = tokio::time::timeout(timeout, async {
             while let Some(msg) = stream.next().await {
                 match msg {
                     Ok(Message::Text(txt)) => {
@@ -565,7 +575,6 @@ impl LiveSession {
                         {
                             match parsed {
                                 LiveInbound::SessionReady { .. } => {
-                                    confirmed = true;
                                     return Ok(());
                                 }
                                 LiveInbound::Error { message } => {
@@ -573,8 +582,6 @@ impl LiveSession {
                                 }
                                 other => {
                                     early_events.push(other);
-                                    confirmed = true;
-                                    return Ok(());
                                 }
                             }
                         } else if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -584,10 +591,8 @@ impl LiveSession {
                                 .and_then(Value::as_str)
                                 .unwrap_or("unknown")
                                 .to_string();
-                            let preview: String = txt.chars().take(180).collect();
                             early_events.push(LiveInbound::ServerEvent {
                                 event_type: et,
-                                preview,
                             });
                         }
                     }
@@ -607,13 +612,11 @@ impl LiveSession {
         })
         .await;
 
-        match wait_res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                warn!("timed out waiting for interaction.connected; continuing");
-            }
-        }
+        wait_res.map_err(|_| {
+            GeminiError::WebSocket(
+                "Timed out waiting for Gemini Live to confirm the connection".into(),
+            )
+        })??;
 
         let (out_tx, mut out_rx) = mpsc::channel::<LiveOutbound>(128);
         let (in_tx, in_rx) = mpsc::unbounded_channel::<LiveInbound>();
@@ -621,16 +624,11 @@ impl LiveSession {
         let _ = in_tx.send(LiveInbound::SessionReady {
             interaction_id: interaction_id.clone(),
         });
-        if !confirmed {
-            let _ = in_tx.send(LiveInbound::ServerEvent {
-                event_type: "attach.timeout".into(),
-                preview: "No interaction.connected received within 5s".into(),
-            });
-        }
         for ev in early_events {
             let _ = in_tx.send(ev);
         }
 
+        let errors = in_tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = out_rx.recv().await {
                 if matches!(ev, LiveOutbound::Close) {
@@ -642,6 +640,9 @@ impl LiveSession {
                 if let Some(payload) = encode_outbound(&ev) {
                     if let Err(err) = sink.send(Message::Text(payload.to_string().into())).await {
                         warn!(%err, "failed to send live WS message");
+                        let _ = errors.send(LiveInbound::Error {
+                            message: err.to_string(),
+                        });
                         break;
                     }
                 }
@@ -649,7 +650,17 @@ impl LiveSession {
         });
 
         tokio::spawn(async move {
-            while let Some(msg) = stream.next().await {
+            loop {
+                let msg = tokio::select! {
+                    _ = in_tx.closed() => break,
+                    msg = stream.next() => match msg {
+                        Some(msg) => msg,
+                        None => {
+                            let _ = in_tx.send(LiveInbound::Error { message: "Live socket ended unexpectedly".into() });
+                            break;
+                        }
+                    }
+                };
                 match msg {
                     Ok(Message::Text(txt)) => {
                         if let Some(parsed) =
@@ -657,17 +668,14 @@ impl LiveSession {
                         {
                             let _ = in_tx.send(parsed);
                         } else {
-                            debug!(payload = %txt, "ignored unrecognized live event");
                             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                 if let Some(et) = v
                                     .get("event_type")
                                     .or_else(|| v.get("type"))
                                     .and_then(Value::as_str)
                                 {
-                                    let preview: String = txt.chars().take(180).collect();
                                     let _ = in_tx.send(LiveInbound::ServerEvent {
                                         event_type: et.to_string(),
-                                        preview,
                                     });
                                 }
                             }
@@ -723,6 +731,65 @@ impl LiveSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn attach_requires_confirmation_and_reports_transport_loss() {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        for confirm in [false, true] {
+            let (a, b) = tokio::io::duplex(4096);
+            let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+            let peer = async {
+                let msg = server.next().await.unwrap().unwrap();
+                let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                assert_eq!(frame["event_type"], "interaction.connect");
+                assert_eq!(frame["id"], "test");
+                server
+                    .send(Message::Text(
+                        r#"{"event_type":"output.audio.append","data":"AQI="}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
+                if confirm {
+                    server
+                        .send(Message::Text(
+                            r#"{"event_type":"interaction.connected"}"#.into(),
+                        ))
+                        .await
+                        .unwrap();
+                }
+            };
+            let attach = LiveSession::attach_socket(
+                LiveModel::Live1,
+                "test".into(),
+                client,
+                Duration::from_millis(100),
+            );
+            let (result, ()) = tokio::join!(attach, peer);
+            if !confirm {
+                assert!(
+                    matches!(result, Err(GeminiError::WebSocket(msg)) if msg.contains("Timed out"))
+                );
+                continue;
+            }
+            let (_session, mut inbound) = result.unwrap();
+            assert!(matches!(
+                inbound.recv().await,
+                Some(LiveInbound::SessionReady { .. })
+            ));
+            assert_eq!(
+                inbound.recv().await,
+                Some(LiveInbound::AudioDelta {
+                    pcm24k_le: vec![1, 2]
+                })
+            );
+            drop(server);
+            let end = tokio::time::timeout(Duration::from_secs(1), inbound.recv())
+                .await
+                .unwrap();
+            assert!(matches!(end, Some(LiveInbound::Error { .. })));
+        }
+    }
 
     #[test]
     fn live_model_deserializes_hyphenated_and_aliases() {
