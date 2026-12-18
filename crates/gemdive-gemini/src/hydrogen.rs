@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::live::INTERACTIONS_URL;
-use crate::{GeminiError, UsageDelta, MODEL_HYDROGEN_4};
+use crate::{extract_error_message, GeminiError, UsageDelta, MODEL_HYDROGEN_4};
 
 #[derive(Debug, Clone)]
 pub struct HydrogenRequest {
@@ -63,7 +63,7 @@ pub fn build_hydrogen_payload(req: &HydrogenRequest) -> Value {
     json!({
         "model": MODEL_HYDROGEN_4,
         "store": false,
-        "input": [{ "role": "user", "content": parts }],
+        "input": [{ "type": "user_input", "content": parts }],
         "tools": [{
             "type": "computer_use",
             "environment": "desktop",
@@ -93,12 +93,27 @@ pub fn parse_hydrogen_response(body: &Value) -> Result<HydrogenResponse, GeminiE
     let mut text_parts = Vec::new();
     let mut actions = Vec::new();
 
-    if let Some(outputs) = body.get("outputs").and_then(Value::as_array) {
-        for item in outputs {
+    if let Some(items) = body
+        .get("steps")
+        .or_else(|| body.get("outputs"))
+        .and_then(Value::as_array)
+    {
+        for item in items {
             match item.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     if let Some(t) = item.get("text").and_then(Value::as_str) {
                         text_parts.push(t.to_string());
+                    }
+                }
+                Some("model_output") => {
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for part in content {
+                            if part.get("type").and_then(Value::as_str) == Some("text") {
+                                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                        }
                     }
                 }
                 Some("computer_use_call") | Some("function_call") | Some("tool_call") => {
@@ -214,7 +229,12 @@ pub async fn plan_step(api_key: &str, req: &HydrogenRequest) -> Result<HydrogenR
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(GeminiError::Http(format!("{status}: {text}")));
+        let detail = extract_error_message(&text);
+        return Err(GeminiError::Http(if detail.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status}: {detail}")
+        }));
     }
     let body: Value = resp
         .json()
@@ -241,12 +261,17 @@ mod tests {
         let payload = build_hydrogen_payload(&req);
         assert_eq!(payload["model"], MODEL_HYDROGEN_4);
         assert_eq!(payload["store"], false);
+        assert_eq!(payload["input"][0]["type"], "user_input");
         assert_eq!(payload["tools"][0]["environment"], "desktop");
 
         let resp = parse_hydrogen_response(&json!({
             "id": "int-h1",
             "usage": { "input_tokens": 1200, "output_tokens": 80 },
-            "outputs": [
+            "steps": [
+                {
+                    "type": "model_output",
+                    "content": [{ "type": "text", "text": "Clicking Overdue." }]
+                },
                 {
                     "type": "computer_use_call",
                     "id": "call-1",

@@ -253,6 +253,8 @@ impl PlaybackQueue {
 pub struct AudioStreams {
     input: Option<Stream>,
     output: Option<Stream>,
+    input_desc: String,
+    output_desc: String,
 }
 
 impl AudioStreams {
@@ -263,6 +265,81 @@ impl AudioStreams {
     pub fn has_output(&self) -> bool {
         self.output.is_some()
     }
+
+    pub fn describe(&self) -> String {
+        format!("in=[{}] out=[{}]", self.input_desc, self.output_desc)
+    }
+}
+
+/// Plays a brief, gentle two-tone chime (440 Hz → 660 Hz, ~320 ms) through the
+/// default macOS output device to verify audio playback and volume.
+pub fn play_test_chime(volume: f32) -> Result<String, String> {
+    let host = cpal::default_host();
+    let dev = host
+        .default_output_device()
+        .ok_or_else(|| "No default audio output device found".to_string())?;
+    let name = dev.name().unwrap_or_else(|_| "unknown".into());
+    let supported = dev.default_output_config().map_err(|e| e.to_string())?;
+    let fmt = supported.sample_format();
+    let channels = supported.channels() as usize;
+    let rate = supported.sample_rate().0 as f32;
+    let desc = format!("{name} ({fmt:?}, {rate}Hz, {channels}ch)");
+    let config: StreamConfig = supported.into();
+    let gain = volume.clamp(0.0, 1.0) * 0.25;
+
+    let total_frames = (rate * 0.34) as usize;
+    let half = total_frames / 2;
+    let idx = Arc::new(AtomicU32::new(0));
+    let idx_cb = Arc::clone(&idx);
+
+    let next_sample = move || -> f32 {
+        let n = idx_cb.fetch_add(1, Ordering::Relaxed) as usize;
+        if n >= total_frames {
+            return 0.0;
+        }
+        let freq = if n < half { 523.25 } else { 659.25 };
+        let env = {
+            let local = if n < half { n } else { n - half } as f32 / half.max(1) as f32;
+            let attack = (local * 12.0).min(1.0);
+            let release = ((1.0 - local) * 4.0).min(1.0);
+            attack * release
+        };
+        (2.0 * std::f32::consts::PI * freq * (n as f32) / rate).sin() * gain * env
+    };
+
+    let err_fn = |err| warn!(%err, "test chime output stream error");
+    let stream = match fmt {
+        SampleFormat::F32 => dev
+            .build_output_stream(
+                &config,
+                move |data: &mut [f32], _| {
+                    for frame in data.chunks_mut(channels.max(1)) {
+                        frame.fill(next_sample());
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        SampleFormat::I16 => dev
+            .build_output_stream(
+                &config,
+                move |data: &mut [i16], _| {
+                    for frame in data.chunks_mut(channels.max(1)) {
+                        let s = (next_sample() * i16::MAX as f32) as i16;
+                        frame.fill(s);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+        other => return Err(format!("Unsupported output sample format: {other:?}")),
+    };
+    stream.play().map_err(|e| e.to_string())?;
+    std::thread::sleep(std::time::Duration::from_millis(380));
+    drop(stream);
+    Ok(desc)
 }
 
 /// Opens the default macOS input/output streams if available.
@@ -280,11 +357,15 @@ where
     let host = cpal::default_host();
     let on_onset = Arc::new(on_onset);
 
+    let mut input_desc = "none".to_string();
     let input = host.default_input_device().and_then(|dev| {
+        let name = dev.name().unwrap_or_else(|_| "unknown".into());
         let supported = dev.default_input_config().ok()?;
+        let fmt = supported.sample_format();
         let channels = supported.channels() as usize;
         let from_hz = supported.sample_rate().0;
-        let config: StreamConfig = supported.clone().into();
+        input_desc = format!("{name} ({fmt:?}, {from_hz}Hz, {channels}ch)");
+        let config: StreamConfig = supported.into();
         let vad = Arc::new(Mutex::new(EnergyVad::default()));
         let latch_cb = latch.clone();
         let onset_cb = Arc::clone(&on_onset);
@@ -292,7 +373,7 @@ where
         let tx = mic_tx.clone();
 
         let err_fn = |err| warn!(%err, "audio input stream error");
-        let stream = match supported.sample_format() {
+        let stream = match fmt {
             SampleFormat::F32 => dev
                 .build_input_stream(
                     &config,
@@ -316,20 +397,54 @@ where
                     None,
                 )
                 .ok()?,
-            _ => return None,
+            SampleFormat::I16 => dev
+                .build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let mono: Vec<f32> = data
+                            .iter()
+                            .step_by(channels.max(1))
+                            .map(|&s| s as f32 / i16::MAX as f32)
+                            .collect();
+                        let echo_rms = pb_for_in.recent_rms();
+                        if let Ok(mut v) = vad.lock() {
+                            let onset = v.process_with_echo_floor(&mono, echo_rms);
+                            if onset && latch_cb.is_open() {
+                                pb_for_in.set_ducked(true);
+                                let epoch = latch_cb.trip();
+                                onset_cb(epoch);
+                            } else if !v.is_speaking() {
+                                pb_for_in.set_ducked(false);
+                            }
+                        }
+                        let pcm = resample_f32_to_pcm16le(&mono, from_hz, INPUT_SAMPLE_RATE);
+                        let _ = tx.try_send(pcm);
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            _ => {
+                input_desc.push_str(" unsupported");
+                return None;
+            }
         };
         stream.play().ok()?;
         Some(stream)
     });
 
+    let mut output_desc = "none".to_string();
     let output = host.default_output_device().and_then(|dev| {
+        let name = dev.name().unwrap_or_else(|_| "unknown".into());
         let supported = dev.default_output_config().ok()?;
+        let fmt = supported.sample_format();
         let channels = supported.channels() as usize;
         let to_hz = supported.sample_rate().0;
-        let config: StreamConfig = supported.clone().into();
+        output_desc = format!("{name} ({fmt:?}, {to_hz}Hz, {channels}ch)");
+        let config: StreamConfig = supported.into();
         let pb = playback.clone();
         let err_fn = |err| warn!(%err, "audio output stream error");
-        let stream = match supported.sample_format() {
+        let stream = match fmt {
             SampleFormat::F32 => dev
                 .build_output_stream(
                     &config,
@@ -354,13 +469,47 @@ where
                     None,
                 )
                 .ok()?,
-            _ => return None,
+            SampleFormat::I16 => dev
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [i16], _| {
+                        let frames = data.len() / channels.max(1);
+                        let needed_24k =
+                            ((frames as f64) * OUTPUT_SAMPLE_RATE as f64 / to_hz as f64).ceil()
+                                as usize;
+                        let samples = pb.pop_samples(needed_24k);
+                        if samples.is_empty() {
+                            data.fill(0);
+                            return;
+                        }
+                        let mono = resample_i16_to_f32(&samples, OUTPUT_SAMPLE_RATE, to_hz);
+                        let gain = pb.gain();
+                        for (i, frame) in data.chunks_mut(channels.max(1)).enumerate() {
+                            let v = (mono.get(i).copied().unwrap_or(0.0) * gain * i16::MAX as f32)
+                                .clamp(i16::MIN as f32, i16::MAX as f32)
+                                as i16;
+                            frame.fill(v);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            _ => {
+                output_desc.push_str(" unsupported");
+                return None;
+            }
         };
         stream.play().ok()?;
         Some(stream)
     });
 
-    AudioStreams { input, output }
+    AudioStreams {
+        input,
+        output,
+        input_desc,
+        output_desc,
+    }
 }
 
 #[cfg(test)]

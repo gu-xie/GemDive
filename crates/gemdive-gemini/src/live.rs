@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -115,6 +116,10 @@ pub enum LiveInbound {
     },
     Error {
         message: String,
+    },
+    ServerEvent {
+        event_type: String,
+        preview: String,
     },
 }
 
@@ -247,7 +252,7 @@ pub fn build_create_payload(cfg: &LiveConfig) -> Value {
     });
     if let Some(seed) = &cfg.seed_context {
         body["input"] = json!([{
-            "role": "user",
+            "type": "user_input",
             "content": [{ "type": "text", "text": seed }]
         }]);
         body["input_mode"] = json!("silent");
@@ -546,12 +551,85 @@ impl LiveSession {
             .await
             .map_err(|e| GeminiError::WebSocket(e.to_string()))?;
 
+        // Wait briefly for the server to confirm `interaction.connected` or report an error
+        // so attach failures surface immediately instead of stalling silently.
+        let mut transcript_sources = HashMap::new();
+        let mut early_events = Vec::new();
+        let mut confirmed = false;
+        let wait_res = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = stream.next().await {
+                match msg {
+                    Ok(Message::Text(txt)) => {
+                        if let Some(parsed) =
+                            parse_inbound_with_sources(&txt, &mut transcript_sources)
+                        {
+                            match parsed {
+                                LiveInbound::SessionReady { .. } => {
+                                    confirmed = true;
+                                    return Ok(());
+                                }
+                                LiveInbound::Error { message } => {
+                                    return Err(GeminiError::Protocol(message));
+                                }
+                                other => {
+                                    early_events.push(other);
+                                    confirmed = true;
+                                    return Ok(());
+                                }
+                            }
+                        } else if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            let et = v
+                                .get("event_type")
+                                .or_else(|| v.get("type"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let preview: String = txt.chars().take(180).collect();
+                            early_events.push(LiveInbound::ServerEvent {
+                                event_type: et,
+                                preview,
+                            });
+                        }
+                    }
+                    Ok(Message::Close(frame)) => {
+                        let reason = frame
+                            .map(|f| format!("{} ({})", f.reason, f.code))
+                            .unwrap_or_else(|| "closed by server".into());
+                        return Err(GeminiError::WebSocket(format!(
+                            "closed before attach: {reason}"
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(err) => return Err(GeminiError::WebSocket(err.to_string())),
+                }
+            }
+            Err(GeminiError::WebSocket("stream ended before attach".into()))
+        })
+        .await;
+
+        match wait_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                warn!("timed out waiting for interaction.connected; continuing");
+            }
+        }
+
         let (out_tx, mut out_rx) = mpsc::channel::<LiveOutbound>(128);
         let (in_tx, in_rx) = mpsc::unbounded_channel::<LiveInbound>();
 
         let _ = in_tx.send(LiveInbound::SessionReady {
             interaction_id: interaction_id.clone(),
         });
+        if !confirmed {
+            let _ = in_tx.send(LiveInbound::ServerEvent {
+                event_type: "attach.timeout".into(),
+                preview: "No interaction.connected received within 5s".into(),
+            });
+        }
+        for ev in early_events {
+            let _ = in_tx.send(ev);
+        }
 
         tokio::spawn(async move {
             while let Some(ev) = out_rx.recv().await {
@@ -571,7 +649,6 @@ impl LiveSession {
         });
 
         tokio::spawn(async move {
-            let mut transcript_sources = HashMap::new();
             while let Some(msg) = stream.next().await {
                 match msg {
                     Ok(Message::Text(txt)) => {
@@ -581,6 +658,19 @@ impl LiveSession {
                             let _ = in_tx.send(parsed);
                         } else {
                             debug!(payload = %txt, "ignored unrecognized live event");
+                            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                if let Some(et) = v
+                                    .get("event_type")
+                                    .or_else(|| v.get("type"))
+                                    .and_then(Value::as_str)
+                                {
+                                    let preview: String = txt.chars().take(180).collect();
+                                    let _ = in_tx.send(LiveInbound::ServerEvent {
+                                        event_type: et.to_string(),
+                                        preview,
+                                    });
+                                }
+                            }
                         }
                     }
                     Ok(Message::Close(frame)) => {
@@ -671,7 +761,7 @@ mod tests {
         assert_eq!(payload["store"], false);
         assert!(payload.get("response_modalities").is_none());
         assert_eq!(payload["input_mode"], "silent");
-        assert_eq!(payload["input"][0]["role"], "user");
+        assert_eq!(payload["input"][0]["type"], "user_input");
         assert_eq!(
             payload["generation_config"]["audio_config"]["input_stream"],
             "audio/pcm;rate=16000"

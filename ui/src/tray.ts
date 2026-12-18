@@ -214,8 +214,22 @@ document.getElementById("quitBtn")?.addEventListener("click", () => {
   void bridge.quitApp();
 });
 
+function formatShortcut(sc?: string): string {
+  switch (sc) {
+    case "Alt+Space":
+      return "⌥ Space";
+    case "Alt+KeyG":
+      return "⌥ G";
+    case "Super+Shift+KeyG":
+      return "⌘ ⇧ G";
+    default:
+      return "⌃ Space";
+  }
+}
+
 function applyHotkeyHint(s: AppSettings): void {
-  hotkeyHint.textContent = s.hotkeyMode === "hold" ? "Hold: ⌃ Space" : "Toggle: ⌃ Space";
+  const key = formatShortcut(s.hotkeyShortcut);
+  hotkeyHint.textContent = s.hotkeyMode === "hold" ? `Hold: ${key}` : `Toggle: ${key}`;
 }
 
 function showUpdateBanner(info: UpdateInfo | null): void {

@@ -45,6 +45,8 @@ export const bridge = {
     invoke<void>("open_settings", { tab }),
   getSettings: () => invoke<AppSettings>("get_settings"),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>("update_settings", { settings }),
+  getHotkeyStatus: () => invoke<string>("get_hotkey_status"),
+  testAudioOutput: () => invoke<string>("test_audio_output"),
   getTelemetry: () => invoke<TelemetrySnapshot>("get_telemetry"),
   clearTelemetry: () => invoke<void>("clear_telemetry"),
   setDockPinned: (pinned: boolean) => invoke<void>("set_dock_pinned", { pinned }),

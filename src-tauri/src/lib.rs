@@ -45,6 +45,7 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_updater::UpdaterExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -84,6 +85,8 @@ pub enum HotkeyMode {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub hotkey_mode: HotkeyMode,
+    #[serde(default = "default_hotkey_shortcut")]
+    pub hotkey_shortcut: String,
     pub auto_hide_dock: bool,
     pub auto_hide_delay_ms: u64,
     pub voice_enabled: bool,
@@ -96,10 +99,25 @@ pub struct AppSettings {
     pub default_model: LiveModel,
 }
 
+fn default_hotkey_shortcut() -> String {
+    "Control+Space".into()
+}
+
+fn format_shortcut_label(shortcut: &str) -> String {
+    match shortcut {
+        "Control+Space" => "⌃ Space".into(),
+        "Alt+Space" => "⌥ Space".into(),
+        "Alt+KeyG" => "⌥ G".into(),
+        "Super+Shift+KeyG" => "⌘ ⇧ G".into(),
+        other => other.to_string(),
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             hotkey_mode: HotkeyMode::Toggle,
+            hotkey_shortcut: default_hotkey_shortcut(),
             auto_hide_dock: true,
             auto_hide_delay_ms: 4_000,
             voice_enabled: true,
@@ -120,6 +138,14 @@ impl AppSettings {
         if let Some(v) = memory.get_setting("hotkey_mode") {
             if v == "hold" {
                 s.hotkey_mode = HotkeyMode::Hold;
+            }
+        }
+        if let Some(v) = memory.get_setting("hotkey_shortcut") {
+            if matches!(
+                v.as_str(),
+                "Control+Space" | "Alt+Space" | "Alt+KeyG" | "Super+Shift+KeyG"
+            ) {
+                s.hotkey_shortcut = v;
             }
         }
         if let Some(v) = memory.get_setting("auto_hide_dock") {
@@ -175,6 +201,7 @@ impl AppSettings {
                 HotkeyMode::Hold => "hold",
             },
         );
+        let _ = memory.set_setting("hotkey_shortcut", &self.hotkey_shortcut);
         let _ = memory.set_setting("auto_hide_dock", if self.auto_hide_dock { "1" } else { "0" });
         let _ = memory.set_setting("auto_hide_delay_ms", &self.auto_hide_delay_ms.to_string());
         let _ = memory.set_setting("voice_enabled", if self.voice_enabled { "1" } else { "0" });
@@ -292,6 +319,7 @@ struct AppState {
     telemetry: Arc<TelemetryLog>,
     settings: Arc<Mutex<AppSettings>>,
     hold_mode: Arc<AtomicBool>,
+    hotkey_status: Arc<Mutex<String>>,
     hide_dock_gen: Arc<AtomicU64>,
     dock_pinned: Arc<AtomicBool>,
     pending_update: Arc<Mutex<Option<UpdateInfo>>>,
@@ -1035,6 +1063,138 @@ fn hide_onboarding(app: AppHandle, state: State<'_, AppState>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn register_configured_shortcut(
+    app: &AppHandle,
+    shortcut: &str,
+    hold_mode: Arc<AtomicBool>,
+    handle: TaskHandle,
+    live: LiveRuntime,
+    telemetry: Arc<TelemetryLog>,
+    settings: Arc<Mutex<AppSettings>>,
+    status_slot: &Arc<Mutex<String>>,
+) -> String {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    let label = format_shortcut_label(shortcut);
+    let label_cb = label.clone();
+    let app_cb = app.clone();
+    let held_active = Arc::new(AtomicBool::new(false));
+    let held_cb = Arc::clone(&held_active);
+
+    let res = gs.on_shortcut(shortcut, move |_app, _sc, event| {
+        let is_hold = hold_mode.load(Ordering::Relaxed);
+        match event.state() {
+            ShortcutState::Pressed => {
+                if is_hold {
+                    if held_cb.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    if handle.snapshot().standby {
+                        let model = settings
+                            .lock()
+                            .map(|s| s.default_model)
+                            .unwrap_or(LiveModel::Duplex1);
+                        telemetry.mark_turn_start();
+                        record_telemetry(
+                            &app_cb,
+                            &telemetry,
+                            "hotkey",
+                            format!("{label_cb} → Hold start"),
+                            Some(0),
+                            true,
+                            None,
+                        );
+                        handle.send(Event::ToggleStandby);
+                        maybe_autoconnect_live(live.clone(), handle.clone(), model, false);
+                    }
+                } else {
+                    let was_standby = handle.snapshot().standby;
+                    let model = settings
+                        .lock()
+                        .map(|s| s.default_model)
+                        .unwrap_or(LiveModel::Duplex1);
+                    if was_standby {
+                        telemetry.mark_turn_start();
+                    }
+                    record_telemetry(
+                        &app_cb,
+                        &telemetry,
+                        "hotkey",
+                        if was_standby {
+                            format!("{label_cb} → Wake (toggle)")
+                        } else {
+                            format!("{label_cb} → Standby (toggle)")
+                        },
+                        Some(0),
+                        true,
+                        None,
+                    );
+                    handle.send(Event::ToggleStandby);
+                    maybe_autoconnect_live(live.clone(), handle.clone(), model, !was_standby);
+                }
+            }
+            ShortcutState::Released => {
+                if is_hold && held_cb.swap(false, Ordering::AcqRel) && !handle.snapshot().standby {
+                    record_telemetry(
+                        &app_cb,
+                        &telemetry,
+                        "hotkey",
+                        format!("{label_cb} → Hold release"),
+                        Some(0),
+                        true,
+                        None,
+                    );
+                    handle.send(Event::ToggleStandby);
+                    maybe_autoconnect_live(
+                        live.clone(),
+                        handle.clone(),
+                        LiveModel::Duplex1,
+                        true,
+                    );
+                }
+            }
+        }
+    });
+
+    let msg = match res {
+        Ok(()) => {
+            info!(%shortcut, "global shortcut registered");
+            format!("Active ({label})")
+        }
+        Err(err) => {
+            warn!(%shortcut, %err, "failed to register global shortcut");
+            format!("Could not bind {label}: {err} — pick another shortcut.")
+        }
+    };
+    *status_slot.lock().unwrap_or_else(|e| e.into_inner()) = msg.clone();
+    msg
+}
+
+#[tauri::command]
+fn get_hotkey_status(state: State<'_, AppState>) -> String {
+    state
+        .hotkey_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+async fn test_audio_output(state: State<'_, AppState>) -> Result<String, String> {
+    let vol = state
+        .settings
+        .lock()
+        .map(|s| if s.voice_enabled { s.voice_volume } else { 0.0 })
+        .unwrap_or(1.0);
+    if vol <= 0.0 {
+        return Err("Voice replies are muted or volume is 0%.".into());
+    }
+    tokio::task::spawn_blocking(move || gemdive_audio::play_test_chime(vol))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> AppSettings {
     state
@@ -1061,10 +1221,33 @@ fn update_settings(
     if !matches!(settings.thinking_level.as_str(), "low" | "medium" | "high") {
         settings.thinking_level = "medium".into();
     }
+    if !matches!(
+        settings.hotkey_shortcut.as_str(),
+        "Control+Space" | "Alt+Space" | "Alt+KeyG" | "Super+Shift+KeyG"
+    ) {
+        settings.hotkey_shortcut = default_hotkey_shortcut();
+    }
+    let prev_shortcut = state
+        .settings
+        .lock()
+        .map(|s| s.hotkey_shortcut.clone())
+        .unwrap_or_default();
     settings.save(&state.memory);
     state
         .hold_mode
         .store(settings.hotkey_mode == HotkeyMode::Hold, Ordering::Release);
+    if settings.hotkey_shortcut != prev_shortcut {
+        register_configured_shortcut(
+            &app,
+            &settings.hotkey_shortcut,
+            Arc::clone(&state.hold_mode),
+            state.handle.clone(),
+            state.live.clone(),
+            Arc::clone(&state.telemetry),
+            Arc::clone(&state.settings),
+            &state.hotkey_status,
+        );
+    }
     state
         .live
         .set_audio_output(settings.voice_enabled, settings.voice_volume);
@@ -2157,6 +2340,7 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             #[cfg(target_os = "macos")]
@@ -2178,6 +2362,7 @@ pub fn run() {
             let hold_mode = Arc::new(AtomicBool::new(
                 initial_settings.hotkey_mode == HotkeyMode::Hold,
             ));
+            let hotkey_status = Arc::new(Mutex::new("Registering…".to_string()));
             let hide_dock_gen = Arc::new(AtomicU64::new(0));
             let dock_pinned = Arc::new(AtomicBool::new(false));
             let pending_update = Arc::new(Mutex::new(None));
@@ -2224,6 +2409,17 @@ pub fn run() {
             let has_key = keychain::has_api_key();
             let acp_available = is_agy_installed();
             let overlay_origin = Arc::new(Mutex::new((0.0, 0.0)));
+            register_configured_shortcut(
+                app.handle(),
+                &initial_settings.hotkey_shortcut,
+                Arc::clone(&hold_mode),
+                handle.clone(),
+                live.clone(),
+                Arc::clone(&telemetry),
+                Arc::clone(&settings),
+                &hotkey_status,
+            );
+
             app.manage(AppState {
                 handle: handle.clone(),
                 driver,
@@ -2232,6 +2428,7 @@ pub fn run() {
                 telemetry,
                 settings: Arc::clone(&settings),
                 hold_mode,
+                hotkey_status,
                 hide_dock_gen: Arc::clone(&hide_dock_gen),
                 dock_pinned: Arc::clone(&dock_pinned),
                 pending_update: Arc::clone(&pending_update),
@@ -2289,6 +2486,8 @@ pub fn run() {
             hide_onboarding,
             get_settings,
             update_settings,
+            get_hotkey_status,
+            test_audio_output,
             get_telemetry,
             clear_telemetry,
             open_settings,
