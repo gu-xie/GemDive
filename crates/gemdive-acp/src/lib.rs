@@ -232,7 +232,7 @@ impl AcpSession {
                     "desktopInput": false,
                     "externalWrites": false,
                 },
-                "clientInfo": { "name": "GemDive", "version": "0.1.3" }
+                "clientInfo": { "name": "GemDive", "version": "0.1.4" }
             }),
         ))
         .await?;

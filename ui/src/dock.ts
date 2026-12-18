@@ -8,8 +8,10 @@ const modeSub = document.getElementById("modeSub")!;
 const pauseBtn = document.getElementById("pauseBtn") as HTMLButtonElement;
 const actionBtn = document.getElementById("actionBtn") as HTMLButtonElement;
 const typeToggle = document.getElementById("typeToggle") as HTMLButtonElement;
+const settingsBtn = document.getElementById("settingsBtn") as HTMLButtonElement;
 const typedBar = document.getElementById("typedBar") as HTMLFormElement;
 const typedInput = document.getElementById("typedInput") as HTMLInputElement;
+const typedClose = document.getElementById("typedClose") as HTMLButtonElement;
 const briefCard = document.getElementById("briefCard")!;
 const briefTag = document.getElementById("briefTag")!;
 const briefGoal = document.getElementById("briefGoal")!;
@@ -109,7 +111,15 @@ function render(snap: TaskSnapshot): void {
     btn.setAttribute("aria-pressed", String(!snap.standby && btn.dataset.mode === snap.mode));
   }
 
-  pauseBtn.hidden = !isRunning;
+  if (isRunning) {
+    pauseBtn.hidden = false;
+    pauseBtn.textContent = "Pause";
+  } else if (isPaused) {
+    pauseBtn.hidden = false;
+    pauseBtn.textContent = "Stop";
+  } else {
+    pauseBtn.hidden = true;
+  }
 
   if (missingKey) {
     actionBtn.textContent = "Open Setup";
@@ -120,12 +130,9 @@ function render(snap: TaskSnapshot): void {
   } else if (isReady) {
     actionBtn.textContent = "Approve & run";
     actionBtn.className = "dock-action approve";
-  } else if (isPaused && snap.activeBrief) {
+  } else if (isPaused) {
     actionBtn.textContent = "Resume";
     actionBtn.className = "dock-action resume";
-  } else if (isPaused) {
-    actionBtn.textContent = "Standby";
-    actionBtn.className = "dock-action muted";
   } else {
     actionBtn.textContent = "■ Stop · Esc";
     actionBtn.className = "dock-action";
@@ -139,7 +146,15 @@ for (const btn of modeButtons) {
 }
 
 pauseBtn.addEventListener("click", () => {
-  void bridge.pauseRun();
+  if (latest?.phase === "paused") {
+    void bridge.stopRun();
+  } else {
+    void bridge.pauseRun();
+  }
+});
+
+settingsBtn.addEventListener("click", () => {
+  void bridge.openSettings();
 });
 
 actionBtn.addEventListener("click", () => {
@@ -150,10 +165,8 @@ actionBtn.addEventListener("click", () => {
     void bridge.toggleStandby();
   } else if (latest.phase === "ready" && latest.activeBrief) {
     void bridge.approveBrief(latest.activeBrief.revision);
-  } else if (latest.phase === "paused" && latest.activeBrief) {
-    void bridge.resumeRun();
   } else if (latest.phase === "paused") {
-    void bridge.toggleStandby();
+    void bridge.resumeRun();
   } else {
     void bridge.stopRun();
   }
@@ -173,6 +186,10 @@ typeToggle.addEventListener("click", () => {
   void setExpanded(!expanded);
 });
 
+typedClose.addEventListener("click", () => {
+  void setExpanded(false);
+});
+
 typedBar.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = typedInput.value.trim();
@@ -183,6 +200,10 @@ typedBar.addEventListener("submit", async (e) => {
       await bridge.sendTypedTurn(text);
     }
     typedInput.value = "";
+    void setExpanded(false);
+    if (latest?.phase === "paused") {
+      void bridge.resumeRun();
+    }
   } catch (err) {
     modeSub.textContent = String(err);
     modeSub.title = modeSub.textContent;
@@ -202,6 +223,9 @@ window.addEventListener("keydown", (e) => {
   } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     void setExpanded(!expanded);
+  } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+    e.preventDefault();
+    void bridge.openSettings();
   }
 });
 

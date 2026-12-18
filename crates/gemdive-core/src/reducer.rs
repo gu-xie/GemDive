@@ -644,7 +644,37 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
 
         Event::Resume => {
             // Stopped runs cannot be resumed; they require a fresh brief/approval.
-            if engine.phase != TaskPhase::Paused || engine.brief.is_none() {
+            if engine.phase != TaskPhase::Paused {
+                return cmds;
+            }
+            if engine.brief.is_none() {
+                engine.bump_epoch(None);
+                engine.standby = false;
+                engine.phase = TaskPhase::Idle;
+                engine.last_interrupt = None;
+                engine.status_override = None;
+                engine.gate_open = false;
+                engine.overlay = OverlayState {
+                    visual: if engine.mode == Mode::Watch {
+                        OverlayVisualState::Watching
+                    } else {
+                        OverlayVisualState::Idle
+                    },
+                    cursor_visible: engine.mode == Mode::Watch,
+                    pill: if engine.mode == Mode::Watch {
+                        Some("Watching · 1 FPS".into())
+                    } else {
+                        None
+                    },
+                    pill_tone: PillTone::Glacier,
+                    x: engine.overlay.x,
+                    y: engine.overlay.y,
+                    origin_x: engine.overlay.origin_x,
+                    origin_y: engine.overlay.origin_y,
+                    target_ring: None,
+                    typing_caret: None,
+                };
+                cmds.push(Command::PublishSnapshot);
                 return cmds;
             }
             if engine.mode == Mode::Do && !engine.permissions.accessibility {
@@ -1206,5 +1236,28 @@ mod tests {
         assert!(!latch.open_for_epoch(1));
         assert!(latch.open_for_epoch(2));
         assert!(latch.allows(2));
+    }
+
+    #[test]
+    fn resume_without_brief_exits_paused_to_idle_with_gate_closed() {
+        let mut e = TaskEngine::new(false);
+        e.standby = false;
+        e.mode = Mode::Talk;
+        reduce(
+            &mut e,
+            Event::Interrupt {
+                reason: InterruptReason::PauseButton,
+                latch_epoch: None,
+            },
+        );
+        assert_eq!(e.phase, TaskPhase::Paused);
+        assert!(e.brief.is_none());
+
+        reduce(&mut e, Event::Resume);
+        assert_eq!(e.phase, TaskPhase::Idle);
+        assert!(!e.standby);
+        assert!(!e.gate_open);
+        assert!(e.last_interrupt.is_none());
+        assert_eq!(e.overlay.visual, OverlayVisualState::Idle);
     }
 }

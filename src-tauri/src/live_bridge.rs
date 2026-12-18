@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gemdive_audio::{silence_chunk_20ms, start_streams, PlaybackQueue};
+use gemdive_audio::{silence_chunk_100ms, start_streams, PlaybackQueue};
 use gemdive_capture::{capture_main_display, FrameCache, LiveFrameGate, LIVE_STREAM_INTERVAL_MS};
 use gemdive_core::{
     ActionKind, EffectKind, Event, InterruptReason, LocalCommand, MemoryStore, Mode, Point,
-    Proposal, Rect, TaskBrief, TaskHandle, UsageEntry,
+    Proposal, Rect, TaskBrief, TaskHandle, TaskPhase, UsageEntry,
 };
 use gemdive_gemini::live::{
     LiveConfig, LiveInbound, LiveModel, LiveOutbound, LiveSession, DEFAULT_SYSTEM_INSTRUCTION,
@@ -177,6 +177,19 @@ impl LiveRuntime {
         handle: TaskHandle,
         seed_context: Option<String>,
     ) -> Result<String, String> {
+        let allow_greeting = seed_context.is_none();
+        self.connect_inner(model, api_key, handle, seed_context, allow_greeting)
+            .await
+    }
+
+    async fn connect_inner(
+        &self,
+        model: LiveModel,
+        api_key: String,
+        handle: TaskHandle,
+        seed_context: Option<String>,
+        allow_greeting: bool,
+    ) -> Result<String, String> {
         self.stop();
         self.connecting.store(true, Ordering::Release);
         handle.send(Event::RefreshSnapshot);
@@ -186,10 +199,11 @@ impl LiveRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let should_greet = prefs.greet_on_connect && allow_greeting;
         let mut system_instruction = DEFAULT_SYSTEM_INSTRUCTION.to_string();
-        if prefs.greet_on_connect && seed_context.is_none() {
+        if should_greet {
             system_instruction.push_str(
-                " Greet the user briefly with your voice when the session begins.",
+                " Immediately greet the user aloud in one short, friendly sentence as soon as the session starts, without waiting for them to speak first.",
             );
         }
         if !prefs.system_prompt_extra.trim().is_empty() {
@@ -244,6 +258,9 @@ impl LiveRuntime {
 
         let started_at_ms = now_ms();
         let cancel = CancellationToken::new();
+        self.playback.push_chime(true);
+        let refresh_handle = handle.clone();
+        let greet_session = session.clone();
         let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
         self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
         self.spawn_inbound_loop(
@@ -262,7 +279,17 @@ impl LiveRuntime {
             cancel,
             audio_stop,
         });
-        // Trigger snapshot refresh after storing active session.
+        refresh_handle.send(Event::RefreshSnapshot);
+
+        // Live 1 is turn-based and waits for a user turn before speaking.
+        if model == LiveModel::Live1 && should_greet {
+            let _ = greet_session
+                .send(LiveOutbound::TextTurn(
+                    "Give a brief, friendly one-sentence greeting and let me know you're listening."
+                        .into(),
+                ))
+                .await;
+        }
         Ok(interaction_id)
     }
 
@@ -321,17 +348,45 @@ impl LiveRuntime {
                     .map_err(|e| e.to_string())
             }
             Some(_) => {
-                handle.interrupt_now(InterruptReason::PauseButton);
                 let snap = handle.snapshot();
+                if snap.phase == TaskPhase::Running {
+                    handle.interrupt_now(InterruptReason::PauseButton);
+                }
                 let seed = format!(
-                    "Handoff from Duplex 1 (mode={:?}, phase={:?}, rev={}, completed_steps={}). User typed correction: {}",
-                    snap.mode, snap.phase, snap.revision, snap.completed_steps, text
+                    "Handoff from Duplex 1 (mode={:?}, phase={:?}, rev={}, completed_steps={}). Continue assisting the user with their next typed message.",
+                    snap.mode, snap.phase, snap.revision, snap.completed_steps
                 );
-                self.connect(LiveModel::Live1, api_key, handle, Some(seed))
+                self.connect_inner(LiveModel::Live1, api_key, handle, Some(seed), false)
                     .await?;
-                Ok(())
+                let next_sess = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|a| a.session.clone())
+                    .ok_or_else(|| "Live 1 session closed immediately after handoff".to_string())?;
+                self.telemetry.mark_turn_start();
+                next_sess
+                    .send(LiveOutbound::TextTurn(text))
+                    .await
+                    .map_err(|e| e.to_string())
             }
-            None => Err("No active Live session".into()),
+            None => {
+                self.connect_inner(LiveModel::Live1, api_key, handle, None, false)
+                    .await?;
+                let next_sess = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|a| a.session.clone())
+                    .ok_or_else(|| "Live 1 session closed immediately after connect".to_string())?;
+                self.telemetry.mark_turn_start();
+                next_sess
+                    .send(LiveOutbound::TextTurn(text))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
         }
     }
 
@@ -382,8 +437,8 @@ impl LiveRuntime {
 
         let is_duplex = session.model() == LiveModel::Duplex1;
         tokio::spawn(async move {
-            let mut silence_tick = tokio::time::interval(Duration::from_millis(20));
-            let silence = silence_chunk_20ms();
+            let mut silence_tick = tokio::time::interval(Duration::from_millis(100));
+            let silence = silence_chunk_100ms();
             let mut saw_mic = false;
             loop {
                 tokio::select! {

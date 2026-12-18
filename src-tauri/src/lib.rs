@@ -41,6 +41,8 @@ use live_bridge::{LiveRuntime, VoicePrefs};
 use telemetry::{TelemetryLog, TelemetrySnapshot};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+#[cfg(target_os = "macos")]
+use tauri::window::{Effect, EffectState, EffectsBuilder};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
@@ -845,7 +847,7 @@ fn approve_brief(state: State<'_, AppState>, revision: u64) {
 
 const DOCK_WIDTH: f64 = 680.0;
 const DOCK_BASE_HEIGHT: f64 = 86.0;
-const TRAY_WIDTH: f64 = 308.0;
+const TRAY_WIDTH: f64 = 290.0;
 
 #[tauri::command]
 fn set_dock_height(app: AppHandle, height: f64) {
@@ -1045,11 +1047,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn open_onboarding(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("onboarding") {
-        let _ = win.center();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    activate_and_focus(&app, "onboarding", true);
     if let Some(tray) = app.get_webview_window("tray") {
         let _ = tray.hide();
     }
@@ -1282,10 +1280,8 @@ fn open_settings(app: AppHandle, tab: Option<String>) {
         if let Some(t) = tab {
             let _ = win.emit("gemdive://settings-tab", t);
         }
-        let _ = win.center();
-        let _ = win.show();
-        let _ = win.set_focus();
     }
+    activate_and_focus(&app, "settings", true);
     if let Some(tray) = app.get_webview_window("tray") {
         let _ = tray.hide();
     }
@@ -2065,10 +2061,42 @@ fn sync_overlay_bounds(app: &AppHandle, overlay_origin: &Arc<Mutex<(f64, f64)>>)
     let _ = overlay.set_size(LogicalSize::new(w, h));
 }
 
+fn activate_and_focus(app: &AppHandle, label: &str, center: bool) {
+    let app_handle = app.clone();
+    let label = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app_handle.show();
+            unsafe {
+                if let Some(cls) = objc2::runtime::AnyClass::get(c"NSApplication") {
+                    let shared: *mut objc2::runtime::AnyObject =
+                        objc2::msg_send![cls, sharedApplication];
+                    if !shared.is_null() {
+                        let _: () = objc2::msg_send![
+                            shared,
+                            activateIgnoringOtherApps: objc2::runtime::Bool::YES
+                        ];
+                    }
+                }
+            }
+        }
+        if let Some(win) = app_handle.get_webview_window(&label) {
+            if center {
+                let _ = win.center();
+            }
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    });
+}
+
 fn build_windows(
     app: &AppHandle,
     show_onboarding: bool,
     overlay_origin: Arc<Mutex<(f64, f64)>>,
+    tray_opened_at_ms: Arc<AtomicU64>,
+    tray_hidden_at_ms: Arc<AtomicU64>,
 ) -> tauri::Result<()> {
     let (mon_x, mon_y, mon_w, mon_h, scale) = app
         .primary_monitor()?
@@ -2135,23 +2163,39 @@ fn build_windows(
         .build()?;
     let _ = dock.set_size(LogicalSize::new(dock_w, dock_h));
 
-    // Menu bar popover (hidden until tray click; hides on blur).
-    let tray_h = if DEV_MODE { 680.0 } else { 540.0 };
-    let tray = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("tray.html".into()))
+    // Menu bar popover (hidden until tray click; hides on blur with macOS grace window).
+    let tray_h = if DEV_MODE { 652.0 } else { 512.0 };
+    let tray_builder = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("tray.html".into()))
         .title("GemDive Menu")
         .inner_size(TRAY_WIDTH, tray_h)
         .transparent(true)
         .decorations(false)
-        .shadow(false)
+        .shadow(true)
         .resizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
-        .visible(false)
-        .build()?;
+        .visible_on_all_workspaces(true)
+        .visible(false);
+    #[cfg(target_os = "macos")]
+    let tray_builder = tray_builder.effects(
+        EffectsBuilder::new()
+            .effect(Effect::Popover)
+            .state(EffectState::Active)
+            .radius(12.0)
+            .build(),
+    );
+    let tray = tray_builder.build()?;
     let tray_ref = tray.clone();
     tray.on_window_event(move |ev| {
         if let WindowEvent::Focused(false) = ev {
-            let _ = tray_ref.hide();
+            let opened_at = tray_opened_at_ms.load(Ordering::Acquire);
+            if now_ms().saturating_sub(opened_at) < 400 {
+                return;
+            }
+            if tray_ref.is_visible().unwrap_or(false) {
+                tray_hidden_at_ms.store(now_ms(), Ordering::Release);
+                let _ = tray_ref.hide();
+            }
         }
     });
 
@@ -2255,7 +2299,11 @@ fn build_windows(
     Ok(())
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+fn setup_tray(
+    app: &AppHandle,
+    tray_opened_at_ms: Arc<AtomicU64>,
+    tray_hidden_at_ms: Arc<AtomicU64>,
+) -> tauri::Result<()> {
     let icon = Image::from_bytes(include_bytes!("../icons/tray-template.png"))?;
     #[cfg(target_os = "macos")]
     let builder = TrayIconBuilder::with_id("gemdive-tray").icon_templated(icon);
@@ -2264,7 +2312,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
     builder
         .tooltip("GemDive")
-        .on_tray_icon_event(|tray, event| {
+        .on_tray_icon_event(move |tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -2275,8 +2323,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 let app = tray.app_handle();
                 if let Some(win) = app.get_webview_window("tray") {
                     if win.is_visible().unwrap_or(false) {
+                        tray_hidden_at_ms.store(now_ms(), Ordering::Release);
                         let _ = win.hide();
-                    } else {
+                    } else if now_ms().saturating_sub(tray_hidden_at_ms.load(Ordering::Acquire))
+                        >= 300
+                    {
                         let scale = win.scale_factor().unwrap_or(2.0);
                         let (rx, ry, rw, rh) = match (rect.position, rect.size) {
                             (tauri::Position::Physical(p), tauri::Size::Physical(s)) => (
@@ -2295,7 +2346,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                                 (p.x, p.y, s.width as f64 / scale, s.height as f64 / scale)
                             }
                         };
-                        let desired_h: f64 = if DEV_MODE { 680.0 } else { 540.0 };
+                        let desired_h: f64 = if DEV_MODE { 652.0 } else { 512.0 };
                         let (mon_x, mon_w, mon_h) = app
                             .available_monitors()
                             .unwrap_or_default()
@@ -2317,11 +2368,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         let clamped_h = desired_h.min((mon_h - 24.0).max(320.0));
                         let x = (rx + rw / 2.0 - TRAY_WIDTH / 2.0)
                             .clamp(mon_x + 4.0, (mon_x + mon_w - TRAY_WIDTH - 4.0).max(mon_x + 4.0));
-                        let y = ry + rh - 6.0;
+                        let y = ry + rh + 4.0;
+                        tray_opened_at_ms.store(now_ms(), Ordering::Release);
                         let _ = win.set_size(LogicalSize::new(TRAY_WIDTH, clamped_h));
                         let _ = win.set_position(LogicalPosition::new(x, y));
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                        activate_and_focus(app, "tray", false);
                     }
                 }
             }
@@ -2444,8 +2495,16 @@ pub fn run() {
             let needs_onboarding = !has_key
                 || (!dismissed
                     && (!perms.accessibility || !perms.screen_recording || !perms.microphone));
-            build_windows(app.handle(), needs_onboarding, overlay_origin)?;
-            setup_tray(app.handle())?;
+            let tray_opened_at_ms = Arc::new(AtomicU64::new(0));
+            let tray_hidden_at_ms = Arc::new(AtomicU64::new(0));
+            build_windows(
+                app.handle(),
+                needs_onboarding,
+                overlay_origin,
+                Arc::clone(&tray_opened_at_ms),
+                Arc::clone(&tray_hidden_at_ms),
+            )?;
+            setup_tray(app.handle(), tray_opened_at_ms, tray_hidden_at_ms)?;
             handle.send(Event::RefreshSnapshot);
 
             // Silent background update check shortly after launch (release builds).
