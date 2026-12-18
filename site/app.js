@@ -1,7 +1,11 @@
 (() => {
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /* ==================== Interactive Desktop Stage ==================== */
   const desktop = document.getElementById("desktop");
   const sandbox = document.getElementById("sandbox");
   const cursor = document.getElementById("gdCursor");
+  const trail = document.getElementById("gdTrail");
   const cursorImg = document.getElementById("gdCursorImg");
   const pill = document.getElementById("gdPill");
   const mbLabel = document.getElementById("mbLabel");
@@ -10,11 +14,13 @@
   const dockSub = document.getElementById("dockSub");
   const dockStop = document.getElementById("dockStop");
   const fltOverdue = document.getElementById("fltOverdue");
+  const clickRipple = document.getElementById("clickRipple");
   const searchBox = document.getElementById("searchBox");
   const searchTxt = document.getElementById("searchTxt");
   const stageHint = document.getElementById("stageHint");
   const autoPlayBtn = document.getElementById("autoPlayBtn");
   const chips = Array.from(document.querySelectorAll(".chip[data-st]"));
+  const invRows = Array.from(document.querySelectorAll(".inv-row[data-status]"));
 
   const states = {
     idle: {
@@ -32,9 +38,10 @@
       ring: false,
       selected: false,
       typing: false,
+      filter: null,
     },
     listening: {
-      anchor: () => ({ x: 300, y: 180 }),
+      anchor: () => ({ x: 320, y: 185 }),
       hidden: true,
       arrow: false,
       pill: "",
@@ -48,9 +55,10 @@
       ring: false,
       selected: false,
       typing: false,
+      filter: null,
     },
     watching: {
-      anchor: () => relCenter(fltOverdue, 10, 56),
+      anchor: () => relCenter(fltOverdue, 10, 58),
       hidden: false,
       arrow: true,
       pill: "Watching · 1 FPS",
@@ -64,9 +72,10 @@
       ring: false,
       selected: false,
       typing: false,
+      filter: "overdue",
     },
     preview: {
-      anchor: () => relCenter(fltOverdue, 18, 6),
+      anchor: () => relCenter(fltOverdue, 16, 4),
       hidden: false,
       arrow: true,
       pill: "Click “Overdue”",
@@ -80,9 +89,11 @@
       ring: true,
       selected: false,
       typing: false,
+      filter: null,
+      ripple: true,
     },
     typing: {
-      anchor: () => relCenter(searchBox, -120, 0),
+      anchor: () => relCenter(searchBox, -110, 0),
       hidden: false,
       arrow: false,
       pill: "Typing in Safari",
@@ -96,6 +107,7 @@
       ring: false,
       selected: true,
       typing: true,
+      filter: "northwind",
     },
     paused: {
       anchor: () => relCenter(fltOverdue, 10, 10),
@@ -112,6 +124,7 @@
       ring: false,
       selected: false,
       typing: false,
+      filter: null,
     },
   };
 
@@ -126,11 +139,41 @@
 
   let current = "preview";
   let autoTimer = null;
+  let typeTimer = null;
   let moveOrigin = null;
+
+  function triggerRipple() {
+    if (!clickRipple || reducedMotion) return;
+    clickRipple.classList.remove("pop");
+    void clickRipple.offsetWidth;
+    clickRipple.classList.add("pop");
+  }
+
+  function startTypingText(target) {
+    if (typeTimer !== null) {
+      clearInterval(typeTimer);
+      typeTimer = null;
+    }
+    if (reducedMotion) {
+      searchTxt.innerHTML = `${target}<span class="caret"></span>`;
+      return;
+    }
+    let idx = 0;
+    searchTxt.innerHTML = '<span class="caret"></span>';
+    typeTimer = setInterval(() => {
+      idx += 1;
+      searchTxt.innerHTML = `${target.slice(0, idx)}<span class="caret"></span>`;
+      if (idx >= target.length) {
+        clearInterval(typeTimer);
+        typeTimer = null;
+      }
+    }, 68);
+  }
 
   function applyState(key, customHint) {
     const s = states[key];
     if (!s) return;
+    const prev = current;
     current = key;
     moveOrigin = null;
     chips.forEach((c) => c.setAttribute("aria-pressed", String(c.dataset.st === key)));
@@ -141,6 +184,9 @@
     cursor.style.transform = `translate3d(${pos.x - hx}px, ${pos.y - hy}px, 0)`;
     cursor.classList.toggle("hidden", s.hidden);
     cursor.classList.toggle("no-arrow", !s.arrow);
+    trail.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+    trail.classList.toggle("hidden", s.hidden || !s.arrow);
+
     cursorImg.hidden = !s.arrow;
     pill.hidden = !s.pill;
     pill.textContent = s.pill;
@@ -153,12 +199,32 @@
     dockSub.textContent = s.sub;
     dockStop.textContent = s.stop;
     dockStop.className = `dock-stop${s.stopCls ? ` ${s.stopCls}` : ""}`;
+
     fltOverdue.classList.toggle("ring", s.ring);
     fltOverdue.classList.toggle("selected", s.selected);
+    if (s.ripple && prev !== "preview") {
+      setTimeout(triggerRipple, 320);
+    }
+
     searchBox.classList.toggle("typing", s.typing);
-    searchTxt.innerHTML = s.typing
-      ? 'Northwind<span class="caret"></span>'
-      : "Filter by client or invoice…";
+    if (s.typing) {
+      startTypingText("Northwind");
+    } else {
+      if (typeTimer !== null) {
+        clearInterval(typeTimer);
+        typeTimer = null;
+      }
+      searchTxt.textContent = "Filter by client or invoice…";
+    }
+
+    invRows.forEach((row) => {
+      const match =
+        !s.filter ||
+        row.dataset.status === s.filter ||
+        row.dataset.client === s.filter;
+      row.classList.toggle("dimmed", Boolean(s.filter) && !match);
+      row.classList.toggle("matched", Boolean(s.filter) && match);
+    });
 
     if (customHint) {
       stageHint.textContent = customHint;
@@ -170,6 +236,7 @@
       clearInterval(autoTimer);
       autoTimer = null;
       autoPlayBtn.textContent = "▶ Auto-play";
+      autoPlayBtn.classList.remove("playing");
     }
   }
 
@@ -197,11 +264,12 @@
     const order = ["listening", "watching", "preview", "typing", "paused"];
     let i = 0;
     autoPlayBtn.textContent = "❚❚ Pause demo";
+    autoPlayBtn.classList.add("playing");
     applyState(order[0]);
     autoTimer = setInterval(() => {
       i = (i + 1) % order.length;
       applyState(order[i]);
-    }, 1800);
+    }, 2000);
   });
 
   // Real physical mouse takeover while acting in the simulated window.
@@ -230,7 +298,111 @@
 
   window.addEventListener("resize", () => applyState(current));
 
-  // Copy quickstart commands
+  /* ==================== Scroll Progress & Navbar ==================== */
+  const navWrap = document.getElementById("navWrap");
+  const scrollBar = document.getElementById("scrollBar");
+
+  function onScroll() {
+    const y = window.scrollY;
+    navWrap.classList.toggle("scrolled", y > 10);
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    const pct = max > 0 ? Math.min(100, Math.max(0, (y / max) * 100)) : 0;
+    scrollBar.style.width = `${pct}%`;
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  onScroll();
+
+  /* ==================== Scroll Reveals & Metric Count-Up ==================== */
+  const revealEls = Array.from(document.querySelectorAll("[data-reveal]"));
+  if (!reducedMotion && "IntersectionObserver" in window) {
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          entry.target.classList.add("is-visible");
+          const counter = entry.target.querySelector("[data-count]");
+          if (counter && !counter.dataset.counted) {
+            counter.dataset.counted = "1";
+            animateCount(counter);
+          }
+          io.unobserve(entry.target);
+        }
+      },
+      { threshold: 0.14, rootMargin: "0px 0px -36px 0px" },
+    );
+    revealEls.forEach((el) => io.observe(el));
+  } else {
+    revealEls.forEach((el) => el.classList.add("is-visible"));
+  }
+
+  function animateCount(el) {
+    const target = Number(el.dataset.count || 0);
+    const prefix = el.dataset.prefix || "";
+    const suffix = el.dataset.suffix || "";
+    const start = performance.now();
+    const duration = 700;
+    function step(now) {
+      const p = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = `${prefix}${Math.round(target * eased)}${suffix}`;
+      if (p < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  }
+
+  /* ==================== 3D Card Tilt & Specular Spotlight ==================== */
+  if (!reducedMotion) {
+    const tiltCards = Array.from(document.querySelectorAll("[data-tilt]"));
+    tiltCards.forEach((card) => {
+      card.addEventListener("pointermove", (e) => {
+        if (e.pointerType !== "mouse") return;
+        const r = card.getBoundingClientRect();
+        const x = e.clientX - r.left;
+        const y = e.clientY - r.top;
+        const px = x / r.width - 0.5;
+        const py = y / r.height - 0.5;
+        card.style.setProperty("--mx", `${x}px`);
+        card.style.setProperty("--my", `${y}px`);
+        card.style.transform = `perspective(900px) rotateX(${(-py * 5).toFixed(2)}deg) rotateY(${(
+          px * 5
+        ).toFixed(2)}deg) translateY(-4px)`;
+      });
+      card.addEventListener("pointerleave", () => {
+        card.style.transform = "";
+      });
+    });
+
+    /* ==================== Smooth Mouse Parallax on Prism Facets ==================== */
+    const parallaxEls = Array.from(document.querySelectorAll("[data-parallax]"));
+    let targetX = 0;
+    let targetY = 0;
+    let curX = 0;
+    let curY = 0;
+
+    window.addEventListener(
+      "pointermove",
+      (e) => {
+        targetX = e.clientX / window.innerWidth - 0.5;
+        targetY = e.clientY / window.innerHeight - 0.5;
+      },
+      { passive: true },
+    );
+
+    function tickParallax() {
+      curX += (targetX - curX) * 0.06;
+      curY += (targetY - curY) * 0.06;
+      for (const el of parallaxEls) {
+        const depth = Number(el.dataset.parallax || 0);
+        el.style.transform = `translate3d(${(curX * depth).toFixed(2)}px, ${(
+          curY * depth
+        ).toFixed(2)}px, 0)`;
+      }
+      requestAnimationFrame(tickParallax);
+    }
+    requestAnimationFrame(tickParallax);
+  }
+
+  /* ==================== Copy Quickstart Commands ==================== */
   const copyBtn = document.getElementById("copyCmd");
   const installCode = document.getElementById("installCode");
   copyBtn.addEventListener("click", async () => {
