@@ -1,46 +1,87 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "site/**"
+      - "**.md"
+      - "LICENSE"
+      - "scripts/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  check-macos:
-    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Release v') }}
-    # Public repo: run pushes and same-repo PRs on the Mac mini runner; keep external fork PRs on hosted macos-latest.
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "gemdive-mac"]') || 'macos-latest' }}
+  check-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      rust_changed: ${{ steps.changes.outputs.rust }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
-      - name: Configure self-hosted toolchain and shared Cargo target
-        if: runner.environment == 'self-hosted'
+      - name: Detect Rust or CI workflow changes
+        id: changes
         run: |
-          echo "/Users/guxie/.cargo/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "CARGO_TARGET_DIR=/Users/guxie/src/actions-runner-gemdive/_shared-cargo-target" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" \
+            | grep -qE '^(Cargo\.(toml|lock)|crates/|src-tauri/|\.github/workflows/(ci|release)\.yml$)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Build UI
+        run: npm --prefix ui ci --ignore-scripts && npm --prefix ui run build
+
+  check-macos:
+    needs: check-ui
+    if: needs.check-ui.outputs.rust_changed == 'true' && github.event.pull_request.draft != true
+    # Same-repo PRs and manual dispatches run on the isolated Mac mini runner
+    # (also enforced in a root-owned runner job-started hook + repo-level
+    # all_external_contributors approval policy). Fork PRs stay on hosted macos-15.
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "mac-mini"]') || 'macos-15' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: runner.environment != 'self-hosted'
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: runner.environment != 'self-hosted'
 
-      - name: Build UI
-        run: npm --prefix ui ci && npm --prefix ui run build
+      - name: Build UI (for Tauri frontendDist)
+        run: npm --prefix ui ci --ignore-scripts && npm --prefix ui run build
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
