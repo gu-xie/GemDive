@@ -131,7 +131,7 @@ impl Default for AppSettings {
             thinking_level: "low".into(),
             greet_on_connect: true,
             system_prompt_extra: String::new(),
-            default_model: LiveModel::Duplex1,
+            default_model: LiveModel::Live1,
         }
     }
 }
@@ -615,7 +615,7 @@ impl CommandHandler for ShellHandler {
                 .settings
                 .lock()
                 .map(|s| s.default_model)
-                .unwrap_or(LiveModel::Duplex1);
+                .unwrap_or(LiveModel::Live1);
             maybe_autoconnect_live(self.live.clone(), state.handle.clone(), model);
         }
     }
@@ -1507,7 +1507,7 @@ async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> R
             .settings
             .lock()
             .map(|s| s.default_model)
-            .unwrap_or(LiveModel::Duplex1)
+            .unwrap_or(LiveModel::Live1)
     });
     let owner = state
         .live
@@ -2348,17 +2348,28 @@ fn build_windows(
     });
 
     // First-launch onboarding window (hide on close so it can always be reopened).
-    let onboarding = WebviewWindowBuilder::new(
+    let onboarding_builder = WebviewWindowBuilder::new(
         app,
         "onboarding",
         WebviewUrl::App("onboarding.html".into()),
     )
     .title("Welcome to GemDive")
-    .inner_size(560.0, 580.0)
+    .inner_size(600.0, 620.0)
     .center()
     .resizable(false)
-    .visible(show_onboarding)
-    .build()?;
+    .transparent(true)
+    .visible(show_onboarding);
+    #[cfg(target_os = "macos")]
+    let onboarding_builder = onboarding_builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .effects(
+            EffectsBuilder::new()
+                .effect(Effect::UnderWindowBackground)
+                .state(EffectState::FollowsWindowActiveState)
+                .build(),
+        );
+    let onboarding = onboarding_builder.build()?;
     let onboard_ref = onboarding.clone();
     onboarding.on_window_event(move |ev| {
         if let WindowEvent::CloseRequested { api, .. } = ev {

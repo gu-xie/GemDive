@@ -2,6 +2,7 @@ import "./settings.css";
 import { listen } from "@tauri-apps/api/event";
 import brandWhite from "@brand/svg/gemdive-white.svg";
 import { bridge } from "./bridge";
+import { VOICE_PRESETS } from "./voices";
 import type {
   AppSettings,
   HotkeyMode,
@@ -11,24 +12,7 @@ import type {
   UpdateProgress,
 } from "./types";
 
-const VOICES: Array<[string, string]> = [
-  ["Fola", "Default · Natural"],
-  ["Aoede", "Breezy"],
-  ["Kore", "Firm"],
-  ["Puck", "Upbeat"],
-  ["Zephyr", "Bright"],
-  ["Charon", "Informative"],
-  ["Fenrir", "Excitable"],
-  ["Leda", "Youthful"],
-  ["Orus", "Firm"],
-  ["Sulafat", "Warm"],
-  ["Achird", "Friendly"],
-  ["Vindemiatrix", "Gentle"],
-  ["Schedar", "Even"],
-  ["Iapetus", "Clear"],
-  ["Algieba", "Smooth"],
-  ["Achernar", "Soft"],
-];
+const VOICES: Array<[string, string]> = VOICE_PRESETS.map((v) => [v.name, v.trait]);
 
 const STAGE_LABELS: Record<string, string> = {
   live_connect: "Live connect",
@@ -108,7 +92,7 @@ let current: AppSettings = {
   thinkingLevel: "low",
   greetOnConnect: true,
   systemPromptExtra: "",
-  defaultModel: "duplex-1",
+  defaultModel: "live-1",
 };
 let latestTel: TelemetrySnapshot = { stats: [], events: [] };
 let saveTimer: number | null = null;

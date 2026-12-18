@@ -52,7 +52,7 @@ pub struct LiveConfig {
 impl Default for LiveConfig {
     fn default() -> Self {
         Self {
-            model: LiveModel::Duplex1,
+            model: LiveModel::Live1,
             api_key: String::new(),
             system_instruction: DEFAULT_SYSTEM_INSTRUCTION.into(),
             voice: "Fola".into(),

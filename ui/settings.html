@@ -183,11 +183,11 @@
             <div class="row">
               <div class="copy">
                 <strong>Live model</strong>
-                <small>Duplex 1 supports continuous overlapping speech; Live 1 supports typed turns mid-session.</small>
+                <small>Live 1 is fastest and most reliable for tool calls and mid-session typing; Duplex 1 adds continuous overlapping speech.</small>
               </div>
               <div class="seg" role="group" aria-label="Default Live model">
-                <button data-model="duplex-1" type="button" aria-pressed="true">Duplex 1</button>
-                <button data-model="live-1" type="button" aria-pressed="false">Live 1</button>
+                <button data-model="duplex-1" type="button" aria-pressed="false">Duplex 1</button>
+                <button data-model="live-1" type="button" aria-pressed="true">Live 1</button>
               </div>
             </div>
 
@@ -197,8 +197,8 @@
                 <small>Lower is faster; higher improves multi-step tool calls.</small>
               </div>
               <div class="pills" id="thinkingPills">
-                <button data-thinking="low" type="button">Low</button>
-                <button data-thinking="medium" type="button" aria-pressed="true">Medium</button>
+                <button data-thinking="low" type="button" aria-pressed="true">Low</button>
+                <button data-thinking="medium" type="button" aria-pressed="false">Medium</button>
                 <button data-thinking="high" type="button">High</button>
               </div>
             </div>
