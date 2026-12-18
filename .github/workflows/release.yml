@@ -26,6 +26,20 @@ jobs:
       - name: Install UI dependencies
         run: npm --prefix ui ci
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: python3 {0}
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          import os, re
+          ver = os.environ["TAG"].lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(ver)}\]\s*$([\s\S]*?)(?=^## \[|\Z)", text, re.M)
+          notes = m.group(1).strip() if m else f"macOS build of GemDive {os.environ['TAG']}."
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"body<<__EOF__\n{notes}\n__EOF__\n")
+
       - name: Build Tauri bundle (.app & .dmg)
         uses: tauri-apps/tauri-action@v0
         env:
@@ -36,9 +50,12 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
           releaseName: GemDive v__VERSION__
-          releaseBody: "macOS build of GemDive."
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false
+          includeUpdaterJson: true

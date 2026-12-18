@@ -2,7 +2,7 @@ import "./tray.css";
 import brandWhite from "@brand/svg/gemdive-white.svg";
 import { listen } from "@tauri-apps/api/event";
 import { bridge, subscribeSnapshot } from "./bridge";
-import type { AppSettings, Mode, OverlayVisualState, TaskSnapshot } from "./types";
+import type { AppSettings, Mode, OverlayVisualState, TaskSnapshot, UpdateInfo } from "./types";
 
 const brandLogo = document.getElementById("brandLogo") as HTMLImageElement;
 brandLogo.src = brandWhite;
@@ -16,6 +16,8 @@ const liveToggleBtn = document.getElementById("liveToggleBtn") as HTMLButtonElem
 const hydrogenForm = document.getElementById("hydrogenForm") as HTMLFormElement;
 const hydrogenGoal = document.getElementById("hydrogenGoal") as HTMLInputElement;
 const hotkeyHint = document.getElementById("hotkeyHint")!;
+const trayVersion = document.getElementById("trayVersion")!;
+const updateBanner = document.getElementById("updateBanner") as HTMLButtonElement;
 const toolStatus = document.getElementById("toolStatus")!;
 const usageText = document.getElementById("usageText")!;
 const clearMemBtn = document.getElementById("clearMemBtn") as HTMLButtonElement;
@@ -216,6 +218,24 @@ function applyHotkeyHint(s: AppSettings): void {
   hotkeyHint.textContent = s.hotkeyMode === "hold" ? "Hold: ⌃ Space" : "Toggle: ⌃ Space";
 }
 
+function showUpdateBanner(info: UpdateInfo | null): void {
+  if (!info) {
+    updateBanner.hidden = true;
+    return;
+  }
+  updateBanner.textContent = `↑ Update to v${info.version} · Release notes`;
+  updateBanner.hidden = false;
+}
+
+updateBanner.addEventListener("click", () => {
+  void bridge.openSettings("general");
+});
+
+void bridge.getAppVersion().then((v) => {
+  trayVersion.textContent = `v${v} · Rust`;
+}).catch(() => {});
+void bridge.getPendingUpdate().then(showUpdateBanner).catch(() => {});
+void listen<UpdateInfo>("gemdive://update-available", (ev) => showUpdateBanner(ev.payload));
 void bridge.getSettings().then(applyHotkeyHint).catch(() => {});
 void listen<AppSettings>("gemdive://settings", (ev) => applyHotkeyHint(ev.payload));
 void refreshUsage();

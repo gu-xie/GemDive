@@ -31,6 +31,21 @@ body {
   color: var(--gd-dock-muted);
 }
 
+.update-banner {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--gd-accent-ink);
+  background: linear-gradient(90deg, var(--gd-accent), #7dd3fc);
+  text-align: center;
+}
+
+.update-banner:hover {
+  filter: brightness(1.06);
+}
+
 .seg {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

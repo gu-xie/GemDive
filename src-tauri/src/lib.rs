@@ -45,13 +45,33 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_updater::UpdaterExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 const SNAPSHOT_EVENT: &str = "gemdive://snapshot";
 const SETTINGS_EVENT: &str = "gemdive://settings";
 pub const TELEMETRY_EVENT: &str = "gemdive://telemetry";
+const UPDATE_AVAILABLE_EVENT: &str = "gemdive://update-available";
+const UPDATE_PROGRESS_EVENT: &str = "gemdive://update-progress";
 const DEV_MODE: bool = cfg!(debug_assertions);
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub version: String,
+    pub current_version: String,
+    pub date: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub done: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -274,6 +294,7 @@ struct AppState {
     hold_mode: Arc<AtomicBool>,
     hide_dock_gen: Arc<AtomicU64>,
     dock_pinned: Arc<AtomicBool>,
+    pending_update: Arc<Mutex<Option<UpdateInfo>>>,
     monitor: Mutex<Option<TakeoverMonitor>>,
     _capture_worker: CaptureWorker,
     acp: Arc<tokio::sync::Mutex<Option<AcpSession>>>,
@@ -1119,6 +1140,93 @@ fn dismiss_dock(app: AppHandle, state: State<'_, AppState>) {
     if let Some(dock) = app.get_webview_window("dock") {
         let _ = dock.hide();
     }
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn get_pending_update(state: State<'_, AppState>) -> Option<UpdateInfo> {
+    state
+        .pending_update
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+async fn run_update_check(
+    app: &AppHandle,
+    pending_slot: &Arc<Mutex<Option<UpdateInfo>>>,
+) -> Result<Option<UpdateInfo>, String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return Ok(None);
+    };
+    let info = UpdateInfo {
+        version: update.version.clone(),
+        current_version: update.current_version.clone(),
+        date: update.date.map(|d| d.to_string()),
+        notes: update
+            .body
+            .clone()
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| "No release notes provided for this version.".into()),
+    };
+    *pending_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.clone());
+    let _ = app.emit(UPDATE_AVAILABLE_EVENT, &info);
+    Ok(Some(info))
+}
+
+#[tauri::command]
+async fn check_for_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<UpdateInfo>, String> {
+    let slot = Arc::clone(&state.pending_update);
+    run_update_check(&app, &slot).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Err("GemDive is already up to date.".into());
+    };
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let dl_ref = Arc::clone(&downloaded);
+    let app_prog = app.clone();
+    let app_done = app.clone();
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                let total_dl = dl_ref.fetch_add(chunk_len as u64, Ordering::Relaxed)
+                    + chunk_len as u64;
+                let _ = app_prog.emit(
+                    UPDATE_PROGRESS_EVENT,
+                    &UpdateProgress {
+                        downloaded: total_dl,
+                        total: content_len,
+                        done: false,
+                    },
+                );
+            },
+            move || {
+                let _ = app_done.emit(
+                    UPDATE_PROGRESS_EVENT,
+                    &UpdateProgress {
+                        downloaded: 0,
+                        total: None,
+                        done: true,
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    app.restart();
 }
 
 #[tauri::command]
@@ -2049,6 +2157,7 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -2071,6 +2180,7 @@ pub fn run() {
             ));
             let hide_dock_gen = Arc::new(AtomicU64::new(0));
             let dock_pinned = Arc::new(AtomicBool::new(false));
+            let pending_update = Arc::new(Mutex::new(None));
 
             let latch = StopLatch::new();
             let driver = InputDriver::new(latch.clone());
@@ -2124,6 +2234,7 @@ pub fn run() {
                 hold_mode,
                 hide_dock_gen: Arc::clone(&hide_dock_gen),
                 dock_pinned: Arc::clone(&dock_pinned),
+                pending_update: Arc::clone(&pending_update),
                 monitor: Mutex::new(monitor),
                 _capture_worker: capture_worker,
                 acp,
@@ -2139,6 +2250,18 @@ pub fn run() {
             build_windows(app.handle(), needs_onboarding, overlay_origin)?;
             setup_tray(app.handle())?;
             handle.send(Event::RefreshSnapshot);
+
+            // Silent background update check shortly after launch (release builds).
+            if !DEV_MODE {
+                let upd_app = app.handle().clone();
+                let upd_slot = Arc::clone(&pending_update);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    if let Ok(Some(info)) = run_update_check(&upd_app, &upd_slot).await {
+                        info!(version = %info.version, "GemDive update available");
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2171,6 +2294,10 @@ pub fn run() {
             open_settings,
             set_dock_pinned,
             dismiss_dock,
+            get_app_version,
+            get_pending_update,
+            check_for_update,
+            install_update,
             quit_app,
             connect_live,
             disconnect_live,
