@@ -641,15 +641,21 @@ impl LiveRuntime {
                                 if is_final {
                                     runtime.telemetry.mark_turn_start();
                                     let target = voice_target.take().unwrap_or(VoiceTarget::None);
-                                    if let Some(LocalCommand::Interrupt(reason)) =
-                                        gemdive_core::parse_local_command(&text)
-                                    {
-                                        handle.interrupt_now(reason);
-                                    } else if let Some(event) = target.command(&text, now_ms()) {
-                                        if let Event::ConsentDecision { now_ms, .. } = &event {
-                                            runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
+                                    match gemdive_core::parse_local_command(&text) {
+                                        Some(LocalCommand::Interrupt(reason)) => {
+                                            handle.interrupt_now(reason);
                                         }
-                                        handle.send(event);
+                                        Some(LocalCommand::SetMode(mode)) => {
+                                            handle.send(Event::SetMode(mode));
+                                        }
+                                        _ => {
+                                            if let Some(event) = target.command(&text, now_ms()) {
+                                                if let Event::ConsentDecision { now_ms, .. } = &event {
+                                                    runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
+                                                }
+                                                handle.send(event);
+                                            }
+                                        }
                                     }
                                 }
                             }

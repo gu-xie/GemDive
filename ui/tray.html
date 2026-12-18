@@ -6,14 +6,14 @@
     <title>GemDive Menu</title>
   </head>
   <body>
-    <div class="popover">
+    <div class="popover" id="popover">
       <header class="pop-head">
-        <img id="brandLogo" alt="GemDive" height="18" />
-        <span class="mono version" id="trayVersion">v0.1.9 · Rust</span>
+        <img id="brandLogo" alt="GemDive" height="17" />
+        <span class="version" id="trayVersion">v0.1.9</span>
       </header>
 
-      <button class="update-banner mono" id="updateBanner" type="button" hidden>
-        ↑ Update available · View release notes
+      <button class="update-banner" id="updateBanner" type="button" hidden>
+        ↑ Update available
       </button>
 
       <div class="seg" role="group" aria-label="Assistant mode">
@@ -23,72 +23,86 @@
       </div>
 
       <section class="live-row">
-        <span class="live-label" id="liveLabel" role="status" aria-live="polite">Live · Offline</span>
+        <span class="live-status" role="status" aria-live="polite">
+          <i class="status-dot" id="liveDot" aria-hidden="true"></i>
+          <span class="live-label" id="liveLabel">Offline</span>
+        </span>
         <button class="live-btn" id="liveToggleBtn" type="button">Connect</button>
       </section>
 
-      <section class="engines" id="engines"></section>
+      <section class="perms-summary" id="permsSummary" hidden>
+        <span>Permissions</span>
+        <span class="perms-ok">✓ All granted</span>
+      </section>
 
-      <section class="perms">
+      <section class="perms" id="permsList">
         <div class="perm-row">
           <span>Accessibility</span>
-          <button class="perm-badge mono" id="permAx" type="button">Checking</button>
+          <button class="perm-badge" id="permAx" type="button">Checking</button>
         </div>
         <div class="perm-row">
           <span>Screen Recording</span>
-          <button class="perm-badge mono" id="permScreen" type="button">Checking</button>
+          <button class="perm-badge" id="permScreen" type="button">Checking</button>
         </div>
         <div class="perm-row">
           <span>Microphone</span>
-          <button class="perm-badge mono" id="permMic" type="button">Checking</button>
+          <button class="perm-badge" id="permMic" type="button">Checking</button>
         </div>
       </section>
 
-      <details class="tools-box">
-        <summary class="mono adv-summary">Advanced tools</summary>
-        <form class="mini-form" id="hydrogenForm">
-          <input
-            id="hydrogenGoal"
-            type="text"
-            placeholder="Escalate goal to Hydrogen…"
-            aria-label="Escalate goal to Gemini 4 Hydrogen"
-          />
-          <button type="submit">Plan</button>
-        </form>
+      <div class="tool-status" id="toolStatus" role="status" aria-live="polite"></div>
+
+      <details class="tools-box" id="advancedBox">
+        <summary class="adv-summary">Advanced</summary>
+        <div class="adv-body">
+          <section class="engines" id="engines"></section>
+          <form class="mini-form" id="hydrogenForm">
+            <input
+              id="hydrogenGoal"
+              type="text"
+              placeholder="Escalate goal to Hydrogen…"
+              aria-label="Escalate goal to Gemini 4 Hydrogen"
+            />
+            <button type="submit">Plan</button>
+          </form>
+          <section class="usage-row mono">
+            <span id="usageText">0s · 0 in / 0 out</span>
+            <button id="clearMemBtn" type="button">Clear</button>
+          </section>
+          <section class="dev-panel" id="devPanel" hidden>
+            <div class="dev-title mono">DEV · OVERLAY &amp; INPUT</div>
+            <div class="dev-grid" id="devStates">
+              <button data-st="idle" type="button">Idle</button>
+              <button data-st="listening" type="button">Talk</button>
+              <button data-st="watching" type="button">Watch</button>
+              <button data-st="preview" type="button">Preview</button>
+              <button data-st="typing" type="button">Typing</button>
+              <button data-st="paused" type="button">Paused</button>
+            </div>
+            <div class="dev-actions">
+              <button id="devNudge" type="button">CGEvent nudge</button>
+              <button id="devConsentPay" type="button">Test pay sheet</button>
+            </div>
+            <div class="dev-status mono" id="devStatus"></div>
+          </section>
+        </div>
       </details>
-      <div class="tool-status mono" id="toolStatus" role="status" aria-live="polite"></div>
 
-      <section class="usage-row mono">
-        <span id="usageText">0s · 0 in / 0 out</span>
-        <button id="clearMemBtn" type="button">Clear</button>
-      </section>
-
-      <section class="dev-panel" id="devPanel" hidden>
-        <div class="dev-title mono">DEV · OVERLAY &amp; INPUT</div>
-        <div class="dev-grid" id="devStates">
-          <button data-st="idle" type="button">Idle</button>
-          <button data-st="listening" type="button">Talk</button>
-          <button data-st="watching" type="button">Watch</button>
-          <button data-st="preview" type="button">Preview</button>
-          <button data-st="typing" type="button">Typing</button>
-          <button data-st="paused" type="button">Paused</button>
-        </div>
-        <div class="dev-actions">
-          <button id="devNudge" type="button">CGEvent nudge</button>
-          <button id="devConsentPay" type="button">Test pay sheet</button>
-        </div>
-        <div class="dev-status mono" id="devStatus"></div>
-      </section>
-
-      <footer class="pop-foot mono">
-        <span id="hotkeyHint">Toggle: ⌃ Space</span>
-        <span>Stop: Esc</span>
-      </footer>
-      <div class="pop-links">
-        <button id="openSettings" type="button">Settings…</button>
-        <button id="openOnboard" type="button">Setup…</button>
-        <button id="quitBtn" type="button">Quit</button>
-      </div>
+      <nav class="menu-list" aria-label="GemDive actions">
+        <button class="menu-item" id="openSettings" type="button">
+          <span>Settings…</span>
+          <span class="menu-kbd mono" id="hotkeyHint">⌃ Space</span>
+        </button>
+        <button class="menu-item" id="openOnboard" type="button">
+          <span>Setup &amp; Voice…</span>
+          <span class="menu-kbd mono">Esc ×2 stop</span>
+        </button>
+        <div class="menu-sep" role="separator"></div>
+        <button class="menu-item" id="quitBtn" type="button">
+          <span>Quit GemDive</span>
+          <span class="menu-kbd mono">⌘Q</span>
+        </button>
+      </nav>
     </div>
     <script type="module" src="/src/tray.ts"></script>
   </body>

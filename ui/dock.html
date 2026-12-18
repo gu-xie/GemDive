@@ -8,11 +8,11 @@
   <body>
     <div class="island" id="island">
       <div class="cap" data-tauri-drag-region>
-        <div class="orb" aria-hidden="true" data-tauri-drag-region>
-          <div class="wave idle" id="wave" data-tauri-drag-region>
+        <button class="orb" id="orbBtn" type="button" aria-label="Switch mode" aria-expanded="false" title="Click to switch mode">
+          <div class="wave idle" id="wave">
             <i></i><i></i><i></i><i></i>
           </div>
-        </div>
+        </button>
         <div class="dock-copy" role="status" aria-live="polite" data-tauri-drag-region>
           <span class="dock-mode" id="modeTitle" data-tauri-drag-region>Standby · ⌃ Space</span>
           <span class="dock-sub" id="modeSub" data-tauri-drag-region>Press ⌃ Space to talk</span>
@@ -79,9 +79,9 @@
 
       <div class="controls" id="controls">
         <div class="mode-pills" role="group" aria-label="Mode">
-          <button data-mode="talk" type="button">Talk</button>
-          <button data-mode="watch" type="button">Watch</button>
-          <button data-mode="do" type="button">Do</button>
+          <button data-mode="talk" type="button"><span class="mode-dot" aria-hidden="true"></span>Talk</button>
+          <button data-mode="watch" type="button"><span class="mode-dot" aria-hidden="true"></span>Watch</button>
+          <button data-mode="do" type="button"><span class="mode-dot" aria-hidden="true"></span>Do</button>
         </div>
         <span class="controls-spacer"></span>
         <button class="dock-type mono" id="typeToggle" type="button" title="Type command (⌘K when dock focused)">⌘K</button>

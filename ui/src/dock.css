@@ -46,26 +46,47 @@ body {
   margin-left: 7px;
 }
 
+.island.mode-talk {
+  --mode-color: #2563EB;
+  --mode-glow: rgba(96, 148, 255, 0.9);
+  --mode-label: #7AA8FF;
+  --island-orb: rgba(37, 99, 235, 0.42);
+}
+
+.island.mode-watch {
+  --mode-color: #06B6D4;
+  --mode-glow: rgba(67, 240, 247, 0.92);
+  --mode-label: #43F0F7;
+  --island-orb: rgba(6, 182, 212, 0.42);
+}
+
+.island.mode-do {
+  --mode-color: #8B5CF6;
+  --mode-glow: rgba(168, 85, 247, 0.94);
+  --mode-label: #C4B5FD;
+  --island-orb: rgba(139, 92, 246, 0.42);
+}
+
 .island.live {
-  --island-edge: var(--island-state);
-  --island-orb: var(--gd-primary);
+  --island-edge: var(--mode-glow, var(--island-state));
+  --island-orb: var(--mode-color, var(--gd-primary));
 }
 
 .island.speaking {
-  --island-state: rgba(122, 160, 255, 0.95);
+  --island-edge: var(--mode-glow, rgba(122, 160, 255, 0.95));
 }
 
 .island.paused {
-  --island-state: rgba(245, 176, 65, 0.9);
-  --island-orb: rgba(245, 176, 65, 0.3);
+  --island-edge: rgba(245, 176, 65, 0.9);
+  --island-orb: rgba(245, 176, 65, 0.34);
 }
 
 .island.review {
-  --island-state: rgba(46, 229, 157, 0.85);
-  --island-orb: rgba(46, 229, 157, 0.3);
+  --island-edge: rgba(46, 229, 157, 0.85);
+  --island-orb: rgba(46, 229, 157, 0.34);
 }
 
-/* Solid status orb: the island's anchor, recognisable at a glance. */
+/* Clickable status orb: tinted by active mode, pops open the mode picker on click. */
 .orb {
   width: 36px;
   height: 36px;
@@ -75,7 +96,17 @@ body {
   align-items: center;
   justify-content: center;
   background: var(--island-orb);
-  transition: background 0.2s ease;
+  cursor: pointer;
+  transition: background 0.22s ease, transform 0.16s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.22s ease;
+}
+
+.orb:hover {
+  transform: scale(1.07);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.24);
+}
+
+.orb:active {
+  transform: scale(0.95);
 }
 
 .island.live .orb .wave i {
@@ -123,7 +154,7 @@ body {
 .wave.live i:nth-child(4) { animation-delay: 0.45s; }
 
 .island.speaking .orb {
-  background: #3D6BFF;
+  filter: brightness(1.16);
 }
 
 .wave.connecting i {
@@ -155,7 +186,7 @@ body {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--gd-accent);
+  color: var(--mode-label, var(--gd-accent));
   line-height: 1.15;
   white-space: nowrap;
   overflow: hidden;
@@ -443,7 +474,7 @@ body {
 }
 
 .voice-tip strong {
-  color: var(--gd-accent);
+  color: var(--mode-label, var(--gd-accent));
   font-size: 12px;
 }
 
@@ -513,6 +544,18 @@ body {
 
 .island.show-controls .controls {
   display: flex;
+  animation: controls-pop 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes controls-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .controls-spacer {
@@ -529,23 +572,52 @@ body {
 
 .mode-pills button {
   height: 28px;
-  padding: 0 12px;
+  padding: 0 11px;
   border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   font-weight: 600;
   color: var(--gd-dock-muted);
   transition: background 0.15s ease, color 0.15s ease;
 }
 
-.mode-pills button[aria-pressed="true"] {
-  background: var(--gd-primary);
-  color: var(--gd-primary-ink);
+.mode-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.mode-pills button[data-mode="talk"] .mode-dot { background: #3B82F6; }
+.mode-pills button[data-mode="watch"] .mode-dot { background: #22D3EE; }
+.mode-pills button[data-mode="do"] .mode-dot { background: #A855F7; }
+
+.mode-pills button[aria-pressed="true"] .mode-dot {
+  background: rgba(255, 255, 255, 0.9);
+}
+
+.mode-pills button[data-mode="talk"][aria-pressed="true"] {
+  background: #2563EB;
+  color: #FFFFFF;
   text-shadow: none;
 }
 
 .mode-pills button[data-mode="watch"][aria-pressed="true"] {
-  background: var(--gd-accent);
-  color: var(--gd-accent-ink);
+  background: #06B6D4;
+  color: #061826;
+  text-shadow: none;
+}
+
+.mode-pills button[data-mode="watch"][aria-pressed="true"] .mode-dot {
+  background: rgba(6, 24, 38, 0.75);
+}
+
+.mode-pills button[data-mode="do"][aria-pressed="true"] {
+  background: #8B5CF6;
+  color: #FFFFFF;
+  text-shadow: none;
 }
 
 .mode-pills button:hover:not([aria-pressed="true"]) {

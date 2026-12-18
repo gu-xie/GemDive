@@ -247,7 +247,7 @@ impl TaskEngine {
             engines: vec![
                 EngineCard {
                     id: "duplex-1".into(),
-                    name: "Gemini Live Duplex 1".into(),
+                    name: "Gemini Live 1".into(),
                     status: duplex_status,
                     detail: duplex_detail,
                 },

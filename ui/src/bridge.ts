@@ -23,6 +23,7 @@ export const bridge = {
   stopRun: () => invoke<void>("stop_run"),
   approveBrief: (revision: number, session = false) => invoke<void>("approve_brief", { revision, session }),
   setDockSize: (width: number, height: number) => invoke<void>("set_dock_size", { width, height }),
+  setTrayHeight: (height: number) => invoke<void>("set_tray_height", { height }),
   overlayCaptureRect: () =>
     invoke<[number, number, number, number] | null>("overlay_capture_rect"),
   resumeRun: () => invoke<void>("resume_run"),

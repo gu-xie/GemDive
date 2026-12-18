@@ -142,6 +142,7 @@ export interface AppSettings {
   hotkeyShortcut: string;
   autoHideDock: boolean;
   autoHideDelayMs: number;
+  allowScreenshots: boolean;
   voiceEnabled: boolean;
   voiceVolume: number;
   voiceName: string;

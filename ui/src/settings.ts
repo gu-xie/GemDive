@@ -43,6 +43,7 @@ const shortcutSelect = document.getElementById("shortcutSelect") as HTMLSelectEl
 const hotkeyStatus = document.getElementById("hotkeyStatus")!;
 const autoHideToggle = document.getElementById("autoHideToggle") as HTMLInputElement;
 const autoHideDelayRow = document.getElementById("autoHideDelayRow")!;
+const allowScreenshotsToggle = document.getElementById("allowScreenshotsToggle") as HTMLInputElement;
 const delayButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-delay]"));
 const voiceEnabledToggle = document.getElementById("voiceEnabledToggle") as HTMLInputElement;
 const voiceVolume = document.getElementById("voiceVolume") as HTMLInputElement;
@@ -85,6 +86,7 @@ let current: AppSettings = {
   hotkeyShortcut: "Control+Space",
   autoHideDock: true,
   autoHideDelayMs: 4000,
+  allowScreenshots: false,
   voiceEnabled: true,
   voiceVolume: 1,
   voiceName: "Fola",
@@ -118,6 +120,7 @@ function renderSettings(s: AppSettings): void {
   shortcutSelect.value = s.hotkeyShortcut || "Control+Space";
   autoHideToggle.checked = s.autoHideDock;
   autoHideDelayRow.classList.toggle("disabled", !s.autoHideDock);
+  allowScreenshotsToggle.checked = Boolean(s.allowScreenshots);
   for (const btn of delayButtons) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.delay) === s.autoHideDelayMs));
   }
@@ -167,7 +170,16 @@ function fmtTime(ms: number): string {
 
 function renderTelemetry(snap: TelemetrySnapshot): void {
   latestTel = snap;
-  const order = ["live_connect", "first_audio", "first_transcript", "tool_call", "hotkey", "interrupt"];
+  const order = [
+    "live_connect",
+    "first_audio",
+    "first_transcript",
+    "tool_call",
+    "decision2",
+    "hydrogen",
+    "hotkey",
+    "interrupt",
+  ];
   const byCat = new Map(snap.stats.map((s) => [s.category, s]));
   const cards = order.map((cat) => {
     const st = byCat.get(cat);
@@ -283,6 +295,10 @@ testSpeakerBtn.addEventListener("click", async () => {
 
 autoHideToggle.addEventListener("change", () =>
   void persist({ autoHideDock: autoHideToggle.checked }),
+);
+
+allowScreenshotsToggle.addEventListener("change", () =>
+  void persist({ allowScreenshots: allowScreenshotsToggle.checked }),
 );
 
 delayButtons.forEach((btn) =>
