@@ -54,14 +54,28 @@ pub fn request_screen_recording() -> bool {
     }
 }
 
+/// Requests macOS Microphone access if currently undetermined. Returns `true`
+/// if already authorized, `false` if prompted or previously denied.
+pub fn request_microphone_access() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_microphone_access()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
+    use block2::RcBlock;
     use core_foundation::base::TCFType;
     use core_foundation::boolean::CFBoolean;
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::string::CFString;
     use objc2::msg_send;
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
@@ -85,16 +99,35 @@ mod macos {
         unsafe { IsSecureEventInputEnabled() }
     }
 
-    pub fn is_microphone_authorized() -> bool {
+    fn mic_status() -> isize {
         let Some(cls) = AnyClass::get(c"AVCaptureDevice") else {
-            return false;
+            return -1;
         };
-        // AVMediaTypeAudio is the four-char NSString/CFString constant "soun".
         let media = CFString::new("soun");
         let media_ptr = media.as_CFTypeRef() as *const AnyObject;
-        // AVAuthorizationStatusAuthorized == 3.
-        let status: isize = unsafe { msg_send![cls, authorizationStatusForMediaType: media_ptr] };
-        status == 3
+        unsafe { msg_send![cls, authorizationStatusForMediaType: media_ptr] }
+    }
+
+    pub fn is_microphone_authorized() -> bool {
+        mic_status() == 3
+    }
+
+    pub fn request_microphone_access() -> bool {
+        let status = mic_status();
+        if status == 3 {
+            return true;
+        }
+        if status == 0 {
+            if let Some(cls) = AnyClass::get(c"AVCaptureDevice") {
+                let media = CFString::new("soun");
+                let media_ptr = media.as_CFTypeRef() as *const AnyObject;
+                let block = RcBlock::new(|_granted: Bool| {});
+                let _: () = unsafe {
+                    msg_send![cls, requestAccessForMediaType: media_ptr, completionHandler: &*block]
+                };
+            }
+        }
+        false
     }
 
     pub fn request_accessibility_prompt() -> bool {

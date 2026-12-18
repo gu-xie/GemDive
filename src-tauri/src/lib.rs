@@ -28,11 +28,13 @@ use gemdive_gemini::decision::{
 };
 use gemdive_gemini::hydrogen::{plan_step, DesktopAction, HydrogenRequest};
 use gemdive_gemini::live::LiveModel;
-use gemdive_gemini::{MODEL_DECISION_2, MODEL_HYDROGEN_4};
+use gemdive_gemini::{verify_api_key as verify_gemini_key, MODEL_DECISION_2, MODEL_HYDROGEN_4};
 use gemdive_input::{
     check_permissions, collect_visible_controls, is_secure_event_input_enabled, matches_expected,
-    probe_element_at, request_accessibility_prompt, InputDriver, MonitorEvent, TakeoverMonitor,
+    probe_element_at, request_accessibility_prompt, request_microphone_access, InputDriver,
+    MonitorEvent, TakeoverMonitor,
 };
+use keychain::ApiKeyStatus;
 use live_bridge::LiveRuntime;
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -487,6 +489,61 @@ fn request_screen_recording(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
+fn request_microphone(state: State<'_, AppState>) -> bool {
+    let granted = request_microphone_access();
+    refresh_permissions(state);
+    granted
+}
+
+#[tauri::command]
+fn open_privacy_settings(pane: String) -> Result<(), String> {
+    let url = match pane.as_str() {
+        "accessibility" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+        "screen" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        "microphone" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        }
+        _ => return Err("Unsupported privacy settings pane".into()),
+    };
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    const ALLOWED: &[&str] = &[
+        "https://aistudio.google.com/apikey",
+        "https://developers.google.com/profile/help/benefits",
+        "https://aistudio.google.com/docs/billing",
+    ];
+    if !ALLOWED.contains(&url.as_str()) {
+        return Err("URL is not in the GemDive allowlist".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn open_onboarding(app: AppHandle) {
     if let Some(win) = app.get_webview_window("onboarding") {
         let _ = win.center();
@@ -549,8 +606,61 @@ fn has_api_key() -> bool {
 }
 
 #[tauri::command]
-fn save_api_key(key: String) -> Result<(), String> {
-    keychain::save_api_key(&key)
+fn api_key_status() -> ApiKeyStatus {
+    keychain::api_key_status()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyKeyResult {
+    ok: bool,
+    models_found: usize,
+    message: String,
+    is_network_error: bool,
+}
+
+#[tauri::command]
+async fn verify_api_key(key: Option<String>) -> VerifyKeyResult {
+    let candidate = match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        Some(k) => k,
+        None => match keychain::load_api_key() {
+            Some(k) => k,
+            None => {
+                return VerifyKeyResult {
+                    ok: false,
+                    models_found: 0,
+                    message: "No API key provided or saved yet.".into(),
+                    is_network_error: false,
+                };
+            }
+        },
+    };
+    match verify_gemini_key(&candidate).await {
+        Ok(count) => VerifyKeyResult {
+            ok: true,
+            models_found: count,
+            message: format!("Verified with Google AI ({count}+ models accessible)."),
+            is_network_error: false,
+        },
+        Err(gemdive_gemini::GeminiError::InvalidApiKey(detail)) => VerifyKeyResult {
+            ok: false,
+            models_found: 0,
+            message: format!("Invalid key: {detail}"),
+            is_network_error: false,
+        },
+        Err(err) => VerifyKeyResult {
+            ok: false,
+            models_found: 0,
+            message: format!("Could not reach Google AI: {err}"),
+            is_network_error: true,
+        },
+    }
+}
+
+#[tauri::command]
+fn save_api_key(key: String) -> Result<ApiKeyStatus, String> {
+    keychain::save_api_key(&key)?;
+    Ok(keychain::api_key_status())
 }
 
 #[tauri::command]
@@ -1185,7 +1295,7 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
         WebviewUrl::App("onboarding.html".into()),
     )
     .title("Welcome to GemDive")
-    .inner_size(480.0, 440.0)
+    .inner_size(540.0, 520.0)
     .center()
     .resizable(false)
     .visible(show_onboarding)
@@ -1312,7 +1422,11 @@ pub fn run() {
                 last_approved_ms,
             });
 
-            build_windows(app.handle(), !perms.accessibility)?;
+            let needs_onboarding = !keychain::has_api_key()
+                || !perms.accessibility
+                || !perms.screen_recording
+                || !perms.microphone;
+            build_windows(app.handle(), needs_onboarding)?;
             setup_tray(app.handle())?;
             Ok(())
         })
@@ -1328,6 +1442,9 @@ pub fn run() {
             refresh_permissions,
             request_accessibility,
             request_screen_recording,
+            request_microphone,
+            open_privacy_settings,
+            open_external_url,
             open_onboarding,
             hide_onboarding,
             quit_app,
@@ -1335,6 +1452,8 @@ pub fn run() {
             disconnect_live,
             send_typed_turn,
             has_api_key,
+            api_key_status,
+            verify_api_key,
             save_api_key,
             delete_api_key,
             select_target_with_decision2,

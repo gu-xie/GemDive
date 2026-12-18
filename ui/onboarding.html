@@ -6,53 +6,198 @@
     <title>Welcome to GemDive</title>
   </head>
   <body>
-    <div class="onboard">
-      <div class="onboard-head">
-        <img id="onboardLogo" alt="GemDive" height="26" />
-        <span class="mono tag">v0.1 · macOS</span>
-      </div>
-      <h1>Your computer, in conversation.</h1>
-      <p>
-        Connect Gemini (stored in macOS Keychain), grant Accessibility &amp; Screen
-        Recording, and press <span class="mono">⌃ Space</span> to begin.
-      </p>
-      <div class="perm-cards">
-        <div class="perm-card key-card">
-          <div class="key-head">
-            <strong>Gemini API Key</strong>
-            <small id="keyStatus">Stored in macOS Keychain (or GEMINI_API_KEY)</small>
+    <div class="wizard">
+      <header class="wiz-head">
+        <img id="onboardLogo" alt="GemDive" height="24" />
+        <nav class="stepper" aria-label="Setup steps">
+          <button class="step-dot" data-step="0" type="button" aria-current="step">
+            <span class="mono">1</span> API Key
+          </button>
+          <span class="step-line" aria-hidden="true"></span>
+          <button class="step-dot" data-step="1" type="button">
+            <span class="mono">2</span> Permissions
+          </button>
+          <span class="step-line" aria-hidden="true"></span>
+          <button class="step-dot" data-step="2" type="button">
+            <span class="mono">3</span> Ready
+          </button>
+        </nav>
+      </header>
+
+      <!-- Step 1: Gemini API Key -->
+      <section class="step-panel" id="step-0">
+        <div class="eyebrow mono">Step 1 of 3</div>
+        <h1>Connect your Gemini API key</h1>
+        <p class="lead">
+          Your key is verified directly with Google AI (zero token cost) and stored in your
+          <strong>macOS Keychain</strong>. It is never sent anywhere else.
+        </p>
+
+        <div class="link-card">
+          <div>
+            <strong>Need a key? It takes ~30 seconds.</strong>
+            <small>Create or copy one from Google AI Studio, then paste it below.</small>
           </div>
-          <div class="key-row">
+          <button class="btn-secondary" id="openAiStudio" type="button">
+            Open AI Studio ↗
+          </button>
+        </div>
+
+        <div class="configured-banner" id="configuredBanner" hidden>
+          <div class="cfg-info">
+            <span class="badge-ok">✓ Configured</span>
+            <span class="mono cfg-hint" id="cfgHint"></span>
+          </div>
+          <div class="cfg-actions">
+            <button class="btn-sm" id="retestKeyBtn" type="button">Re-test</button>
+            <button class="btn-sm btn-danger" id="deleteKeyBtn" type="button">Remove</button>
+          </div>
+        </div>
+
+        <form class="key-form" id="keyForm">
+          <label class="field-label" for="apiKeyInput">Gemini API key</label>
+          <div class="key-input-wrap">
             <input
               id="apiKeyInput"
               type="password"
               autocomplete="off"
+              spellcheck="false"
               placeholder="Paste AIza… key"
-              aria-label="Gemini API Key"
             />
-            <button id="saveKeyBtn" type="button">Save</button>
-            <button id="deleteKeyBtn" class="btn-danger" type="button" hidden>Remove</button>
+            <button class="icon-btn" id="pasteBtn" type="button" title="Paste from clipboard">
+              Paste
+            </button>
+            <button
+              class="icon-btn"
+              id="toggleVisBtn"
+              type="button"
+              aria-pressed="false"
+              title="Show or hide key"
+            >
+              Show
+            </button>
+          </div>
+          <div class="verify-row">
+            <button class="btn-primary" id="verifySaveBtn" type="submit">
+              <span class="spinner" id="verifySpinner" hidden></span>
+              <span id="verifyLabel">Verify &amp; Save</span>
+            </button>
+            <button class="btn-ghost" id="saveAnywayBtn" type="button" hidden>
+              Save anyway (offline)
+            </button>
+            <button class="link-inline" id="openUltraLink" type="button">
+              Using AI Ultra? Claim credit ↗
+            </button>
+          </div>
+          <div class="feedback" id="keyFeedback" role="status" hidden></div>
+        </form>
+      </section>
+
+      <!-- Step 2: macOS Permissions -->
+      <section class="step-panel" id="step-1" hidden>
+        <div class="eyebrow mono">Step 2 of 3 · Auto-refreshing</div>
+        <h1>Grant macOS permissions</h1>
+        <p class="lead">
+          Each permission unlocks a specific capability. Toggle them on in System Settings —
+          this page updates automatically as soon as you grant them.
+        </p>
+
+        <div class="perm-list">
+          <div class="perm-card">
+            <div class="perm-copy">
+              <div class="perm-title">
+                <strong>Accessibility</strong>
+                <span class="mono pill-req">Do mode &amp; stop gate</span>
+              </div>
+              <small>Lets GemDive move the cursor and detect instant Esc or mouse takeover.</small>
+            </div>
+            <div class="perm-btns">
+              <button class="btn-primary btn-sm" id="axGrantBtn" type="button">Grant</button>
+              <button class="btn-sm" id="axSettingsBtn" type="button">Settings</button>
+              <span class="badge-ok" id="axOk" hidden>✓ Granted</span>
+            </div>
+          </div>
+
+          <div class="perm-card">
+            <div class="perm-copy">
+              <div class="perm-title">
+                <strong>Screen Recording</strong>
+                <span class="mono pill-req">Watch &amp; Do</span>
+              </div>
+              <small>
+                1 FPS screen sharing &amp; pre-click safety checks. macOS may ask to restart after
+                enabling.
+              </small>
+            </div>
+            <div class="perm-btns">
+              <button class="btn-primary btn-sm" id="screenGrantBtn" type="button">Grant</button>
+              <button class="btn-sm" id="screenSettingsBtn" type="button">Settings</button>
+              <span class="badge-ok" id="screenOk" hidden>✓ Granted</span>
+            </div>
+          </div>
+
+          <div class="perm-card">
+            <div class="perm-copy">
+              <div class="perm-title">
+                <strong>Microphone</strong>
+                <span class="mono pill-req">Voice</span>
+              </div>
+              <small>Streams voice to Gemini Live and pauses actions immediately when you speak.</small>
+            </div>
+            <div class="perm-btns">
+              <button class="btn-primary btn-sm" id="micGrantBtn" type="button">Grant</button>
+              <button class="btn-sm" id="micSettingsBtn" type="button">Settings</button>
+              <span class="badge-ok" id="micOk" hidden>✓ Granted</span>
+            </div>
           </div>
         </div>
-        <div class="perm-card">
-          <div>
-            <strong>Accessibility</strong>
-            <small>Required for cursor control &amp; global takeover gate</small>
+
+        <div class="perm-summary mono" id="permSummary">Checking permissions…</div>
+      </section>
+
+      <!-- Step 3: Ready -->
+      <section class="step-panel" id="step-2" hidden>
+        <div class="eyebrow mono">Step 3 of 3</div>
+        <h1 id="readyHeadline">You’re ready to dive in.</h1>
+        <p class="lead">
+          GemDive lives in your menu bar and floating dock. You can reopen this setup anytime from
+          the menu bar popover.
+        </p>
+
+        <div class="summary-grid" id="summaryGrid"></div>
+
+        <div class="modes-strip">
+          <div class="mode-item">
+            <strong class="mono">Talk</strong>
+            <small>Voice only — no screen sharing or input</small>
           </div>
-          <button id="axBtn" type="button">Grant</button>
-        </div>
-        <div class="perm-card">
-          <div>
-            <strong>Screen Recording</strong>
-            <small>Required for 1 FPS screen sharing &amp; verification</small>
+          <div class="mode-item">
+            <strong class="mono">Watch</strong>
+            <small>Voice + 1 FPS screen — observation only</small>
           </div>
-          <button id="screenBtn" type="button">Grant</button>
+          <div class="mode-item">
+            <strong class="mono">Do</strong>
+            <small>Voice + screen + guarded mouse &amp; keys</small>
+          </div>
         </div>
-      </div>
-      <div class="onboard-foot">
-        <button class="btn-ghost" id="refreshBtn" type="button">Re-check</button>
-        <button class="btn-primary" id="doneBtn" type="button">Continue →</button>
-      </div>
+
+        <div class="keys-strip mono">
+          <span><kbd>⌃ Space</kbd> Toggle standby</span>
+          <span><kbd>⌘K</kbd> Type or correct</span>
+          <span><kbd>Esc</kbd> Instant stop</span>
+        </div>
+
+        <div class="feedback" id="readyFeedback" role="status" hidden></div>
+      </section>
+
+      <footer class="wiz-foot">
+        <button class="btn-ghost" id="backBtn" type="button" hidden>← Back</button>
+        <div class="foot-right">
+          <button class="btn-ghost" id="skipBtn" type="button">Finish later</button>
+          <button class="btn-secondary" id="testLiveBtn" type="button" hidden>Test Live</button>
+          <button class="btn-primary" id="nextBtn" type="button">Continue →</button>
+        </div>
+      </footer>
     </div>
     <script type="module" src="/src/onboarding.ts"></script>
   </body>

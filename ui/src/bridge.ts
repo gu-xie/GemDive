@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  ApiKeyStatus,
   ApprovalChannel,
   Mode,
   OverlayVisualState,
   TaskSnapshot,
+  VerifyKeyResult,
 } from "./types";
 
 const SNAPSHOT_EVENT = "gemdive://snapshot";
@@ -22,6 +24,10 @@ export const bridge = {
   refreshPermissions: () => invoke<void>("refresh_permissions"),
   requestAccessibility: () => invoke<boolean>("request_accessibility"),
   requestScreenRecording: () => invoke<boolean>("request_screen_recording"),
+  requestMicrophone: () => invoke<boolean>("request_microphone"),
+  openPrivacySettings: (pane: "accessibility" | "screen" | "microphone") =>
+    invoke<void>("open_privacy_settings", { pane }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   openOnboarding: () => invoke<void>("open_onboarding"),
   hideOnboarding: () => invoke<void>("hide_onboarding"),
   quitApp: () => invoke<void>("quit_app"),
@@ -36,7 +42,9 @@ export const bridge = {
     ),
   clearMemory: () => invoke<void>("clear_memory"),
   hasApiKey: () => invoke<boolean>("has_api_key"),
-  saveApiKey: (key: string) => invoke<void>("save_api_key", { key }),
+  apiKeyStatus: () => invoke<ApiKeyStatus>("api_key_status"),
+  verifyApiKey: (key?: string) => invoke<VerifyKeyResult>("verify_api_key", { key }),
+  saveApiKey: (key: string) => invoke<ApiKeyStatus>("save_api_key", { key }),
   deleteApiKey: () => invoke<void>("delete_api_key"),
   selectTargetWithDecision2: (goal: string) =>
     invoke<string>("select_target_with_decision2", { goal }),

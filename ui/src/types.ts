@@ -115,3 +115,16 @@ export interface TaskSnapshot {
   acpRunning: boolean;
   acpStatusText: string | null;
 }
+
+export interface ApiKeyStatus {
+  configured: boolean;
+  source: "env" | "keychain" | null;
+  maskedHint: string | null;
+}
+
+export interface VerifyKeyResult {
+  ok: boolean;
+  modelsFound: number;
+  message: string;
+  isNetworkError: boolean;
+}
