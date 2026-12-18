@@ -8,7 +8,14 @@
       name="description"
       content="GemDive is a voice-controlled macOS desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it at any time."
     />
-    <meta name="theme-color" content="#F4F8FF" />
+    <meta name="theme-color" content="#F4F8FF" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#070D1F" media="(prefers-color-scheme: dark)" />
+    <script>
+      try {
+        var t = localStorage.getItem("gemdive-theme");
+        if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+      } catch (e) {}
+    </script>
     <link rel="canonical" href="https://gemdive.app/" />
     <link rel="icon" type="image/svg+xml" href="./assets/app-icon.svg" />
 
@@ -40,7 +47,8 @@
       <div class="scroll-bar" id="scrollBar" aria-hidden="true"></div>
       <nav class="nav container" aria-label="Primary">
         <a class="nav-brand" href="#top" aria-label="GemDive home">
-          <img src="./assets/gemdive-ink.svg" alt="GemDive" height="24" />
+          <img class="theme-light" src="./assets/gemdive-ink.svg" alt="GemDive" height="24" />
+          <img class="theme-dark" src="./assets/gemdive-white.svg" alt="GemDive" height="24" />
         </a>
         <div class="nav-links">
           <span class="nav-glider" aria-hidden="true"></span>
@@ -51,6 +59,21 @@
           <a href="#install">Setup</a>
         </div>
         <div class="nav-actions">
+          <button
+            class="theme-toggle"
+            id="themeToggle"
+            type="button"
+            aria-label="Toggle color theme"
+            title="Switch theme"
+          >
+            <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
           <a
             class="btn btn-text"
             href="https://github.com/gu-xie/GemDive"
@@ -135,7 +158,8 @@
                 </div>
                 <div class="mb-right">
                   <span class="mb-status" id="mbStatus">
-                    <img src="./assets/mark-ink.svg" alt="" width="12" height="12" />
+                    <img class="theme-light" src="./assets/mark-ink.svg" alt="" width="12" height="12" />
+                    <img class="theme-dark" src="./assets/mark-white.svg" alt="" width="12" height="12" />
                     <span id="mbLabel">Do</span>
                   </span>
                   <span>Thu 5:15 PM</span>
@@ -421,7 +445,8 @@ cargo tauri dev</code></pre>
 
     <footer class="footer container">
       <div class="foot-left">
-        <img src="./assets/gemdive-ink.svg" alt="GemDive" height="18" />
+        <img class="theme-light" src="./assets/gemdive-ink.svg" alt="GemDive" height="18" />
+        <img class="theme-dark" src="./assets/gemdive-white.svg" alt="GemDive" height="18" />
         <span class="mono">MIT License · gemdive.app</span>
       </div>
       <div class="foot-links">
