@@ -6,12 +6,24 @@ import { bridge, subscribeSnapshot } from "./bridge";
 import type { TaskSnapshot } from "./types";
 
 const CURSOR_EVENT = "gemdive://cursor";
+const CAPTURE_RECT_EVENT = "gemdive://capture-rect";
 
 interface CursorUpdate {
   x: number;
   y: number;
   gliding: boolean;
   following?: boolean;
+  originX?: number;
+  originY?: number;
+}
+
+interface CaptureRectUpdate {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  originX: number;
+  originY: number;
 }
 
 // Approved cursor hotspot is (2, 2) logical pixels from the top left.
@@ -76,6 +88,7 @@ function render(snap: TaskSnapshot): void {
     (snap.mode === "watch" || snap.mode === "do") && snap.permissions.screenRecording;
   edgeGlow.hidden = !sharing;
   edgeGlow.classList.toggle("paused", snap.phase === "paused");
+  edgeGlow.classList.toggle("mode-do", snap.mode === "do" && snap.phase !== "paused");
   const showWrap = ov.cursorVisible || Boolean(ov.pill);
 
   cursorArrowVisible = ov.cursorVisible;
@@ -127,8 +140,22 @@ function render(snap: TaskSnapshot): void {
   }
 }
 
+void listen<CaptureRectUpdate>(CAPTURE_RECT_EVENT, (event) => {
+  const { x, y, width, height, originX: ox, originY: oy } = event.payload;
+  originX = ox;
+  originY = oy;
+  Object.assign(edgeGlow.style, {
+    left: `${x}px`,
+    top: `${y}px`,
+    width: `${width}px`,
+    height: `${height}px`,
+  });
+});
+
 void listen<CursorUpdate>(CURSOR_EVENT, (event) => {
   liveCursor = event.payload;
+  if (typeof event.payload.originX === "number") originX = event.payload.originX;
+  if (typeof event.payload.originY === "number") originY = event.payload.originY;
   positionCursor(
     event.payload.x,
     event.payload.y,

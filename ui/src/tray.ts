@@ -23,7 +23,6 @@ const permMic = document.getElementById("permMic") as HTMLButtonElement;
 const liveDot = document.getElementById("liveDot")!;
 const liveLabel = document.getElementById("liveLabel")!;
 const liveToggleBtn = document.getElementById("liveToggleBtn") as HTMLButtonElement;
-const advancedBox = document.getElementById("advancedBox") as HTMLDetailsElement;
 const hydrogenForm = document.getElementById("hydrogenForm") as HTMLFormElement;
 const hydrogenGoal = document.getElementById("hydrogenGoal") as HTMLInputElement;
 const hotkeyHint = document.getElementById("hotkeyHint")!;
@@ -66,7 +65,6 @@ function syncTrayHeight(): void {
 }
 
 new ResizeObserver(syncTrayHeight).observe(popoverEl);
-advancedBox.addEventListener("toggle", () => window.requestAnimationFrame(syncTrayHeight));
 
 function render(snap: TaskSnapshot): void {
   isConnected = snap.liveConnected;
@@ -204,6 +202,8 @@ permMic.addEventListener("click", async () => {
 window.addEventListener("focus", () => {
   void refreshUsage();
   void bridge.refreshPermissions();
+  lastTrayHeight = 0;
+  window.requestAnimationFrame(syncTrayHeight);
 });
 
 permAx.addEventListener("click", async () => {

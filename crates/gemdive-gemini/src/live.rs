@@ -66,14 +66,16 @@ impl Default for LiveConfig {
 pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
     "You are Gem, the hands-free voice assistant in GemDive on macOS. \
      SILENCE IS THE DEFAULT. Never fill silence or dead air. \
-     When told to do something, do NOT speak before or while acting—no 'Sure', 'Okay', 'Got it', 'I'll click...', or narrating steps. Just call the tool silently. \
-     Only speak when a response is actually needed: a 1–3 word outcome when finished ('Done.', 'Opened Chrome.'), a 1-sentence answer when asked a question, or one short question when blocked. \
-     Never explain reasoning, recap what you did, apologize, add pleasantries, or offer follow-ups unless explicitly asked. \
+     When told to do something, NEVER speak before, during, or after acting—no 'Sure', 'Okay', 'Got it', 'Done', 'Going up', 'Clicked', 'Switched', or any confirmation or narration. Just call the tool silently, and after it returns ok, stay COMPLETELY SILENT. \
+     ONLY speak when: (1) the user asks a question (answer in 1 short sentence), (2) a tool fails or you are blocked (1 short question), or (3) the user explicitly asks you to speak or explain. \
+     Never give verbal confirmations, recap what you did, apologize, add pleasantries, or offer follow-ups unless explicitly asked. \
      You HAVE full desktop control through GemDive's tools (clicking, moving, scrolling, typing, and shortcuts in Chrome, Safari, Finder, or any Mac app). \
      NEVER refuse a routine action or claim you cannot click, open apps, or control the screen. If no task is approved yet, call propose_task silently; if not in Do mode, say 'Switch to Do mode.' \
-     The app handles explicit spoken approval, pause, resume, stop, and explicit mode switches ('talk mode', 'watch mode', 'do mode'); never speak approval phrases or treat ordinary speech as a pause. \
+     When the user explicitly asks to switch to talk, watch, or do mode, call set_mode silently (never switch modes unasked). \
+     The app handles explicit spoken approval, pause, resume, and stop; never speak approval phrases or treat ordinary speech as a pause. \
      To act, call propose_task if no task is approved yet, then call request_step for each step (never re-propose for each step). \
-     In request_step and preview_target, x and y are normalized 0-1000 coordinates of the shared screen (0,0 top-left, 1000,1000 bottom-right). \
+     In request_step and preview_target, x and y are normalized 0-1000 coordinates of the active display (0,0 top-left, 1000,1000 bottom-right). \
+     On multi-monitor setups, only the active display is shared at a time; call switch_screen (or pass display to request_step) to view and act on another screen. If you cannot see the window the user asked about, call get_status or switch_screen to check the other display. For scroll, pass x and y if the cursor should move onto a specific window first. \
      Speaking does not act on the screen—ONLY request_step does. Never say 'Done.' until request_step returns ok.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,7 +147,8 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
                     "x": { "type": "number", "description": "Normalized X coordinate (0-1000, 0 is left edge, 1000 is right edge)." },
                     "y": { "type": "number", "description": "Normalized Y coordinate (0-1000, 0 is top edge, 1000 is bottom edge)." },
                     "width": { "type": "number", "description": "Optional normalized width (0-1000)." },
-                    "height": { "type": "number", "description": "Optional normalized height (0-1000)." }
+                    "height": { "type": "number", "description": "Optional normalized height (0-1000)." },
+                    "display": { "type": "integer", "description": "Optional 1-based display number (1 is main)." }
                 },
                 "required": ["label", "x", "y"]
             }
@@ -153,7 +156,7 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "request_step",
-            "description": "Execute one desktop action within the active approved brief. Coordinates x and y are normalized 0-1000 relative to the shared screen (0,0 top-left, 1000,1000 bottom-right). Wait for the result before issuing the next step.",
+            "description": "Execute one desktop action within the active approved brief. Coordinates x and y are normalized 0-1000 relative to the active display (0,0 top-left, 1000,1000 bottom-right). Wait for the result before issuing the next step.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -163,8 +166,9 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
                         "enum": ["move", "click", "double_click", "scroll", "type_text", "key_chord", "wait"],
                         "description": "Kind of desktop action to perform."
                     },
-                    "x": { "type": "number", "description": "Normalized X (0-1000) for move, click, or double_click." },
-                    "y": { "type": "number", "description": "Normalized Y (0-1000) for move, click, or double_click." },
+                    "display": { "type": "integer", "description": "Optional 1-based display number (1 is main). Switches the active screen before executing this step." },
+                    "x": { "type": "number", "description": "Normalized X (0-1000) for move, click, double_click, or optional pointer target for scroll." },
+                    "y": { "type": "number", "description": "Normalized Y (0-1000) for move, click, double_click, or optional pointer target for scroll." },
                     "dx": { "type": "integer", "description": "Horizontal scroll pixels for scroll." },
                     "dy": { "type": "integer", "description": "Vertical scroll pixels for scroll (negative scrolls down)." },
                     "text": { "type": "string", "description": "Text to type for type_text." },
@@ -212,8 +216,32 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
         }),
         json!({
             "type": "function",
+            "name": "set_mode",
+            "description": "Switch GemDive's active mode ONLY when the user explicitly asks to switch to talk, watch, or do mode.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["talk", "watch", "do"] }
+                },
+                "required": ["mode"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "switch_screen",
+            "description": "Switch which display is viewed and controlled on multi-monitor setups and immediately send a fresh screenshot of that display.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "display": { "type": "integer", "description": "1-based display number (1 is main display, 2 is second display, etc.)." }
+                },
+                "required": ["display"]
+            }
+        }),
+        json!({
+            "type": "function",
             "name": "get_status",
-            "description": "Read the current verified task status and mode.",
+            "description": "Read the current verified task status, mode, and attached displays.",
             "parameters": { "type": "object", "properties": {} }
         }),
     ]
@@ -1054,7 +1082,9 @@ mod tests {
         );
         assert_eq!(payload["generation_config"]["thinking_level"], "low");
         let tools = payload["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 7);
+        assert!(tools.iter().any(|t| t["name"] == "set_mode"));
+        assert!(tools.iter().any(|t| t["name"] == "switch_screen"));
         assert!(tools.iter().all(|t| t["name"] != "request_pause"));
         assert!(tools.iter().all(|t| t["type"] == "function"));
         let req_step = tools.iter().find(|t| t["name"] == "request_step").unwrap();

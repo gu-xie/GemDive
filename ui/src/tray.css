@@ -231,42 +231,13 @@ button:focus-visible {
 
 .tools-box {
   border-top: 1px solid var(--mac-sep);
-  padding-top: 7px;
+  padding-top: 8px;
 }
 
 .adv-body {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-top: 8px;
-}
-
-.adv-summary {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--mac-muted);
-  cursor: pointer;
-  user-select: none;
-  list-style: none;
-  padding: 2px 4px;
-  border-radius: 5px;
-}
-
-.adv-summary:hover {
-  color: var(--mac-ink);
-  background: var(--mac-fill);
-}
-
-.adv-summary::-webkit-details-marker {
-  display: none;
-}
-
-.adv-summary::before {
-  content: "▸ ";
-}
-
-.tools-box[open] .adv-summary::before {
-  content: "▾ ";
 }
 
 .mini-form {

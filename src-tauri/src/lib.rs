@@ -12,8 +12,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use gemdive_acp::{is_agy_installed, AcpEvent, AcpSession, AcpSessionInfo};
 use gemdive_capture::{
-    capture_main_display, crop_jpeg, patch_matches, recognize_text, render_marked_copy,
-    CaptureWorker, MarkedBox, LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE,
+    capture_display, crop_jpeg, display_bounds, display_containing_point, patch_matches,
+    recognize_text, render_marked_copy, CaptureWorker, MarkedBox, LIVE_JPEG_QUALITY,
+    LIVE_MAX_LONG_EDGE,
 };
 use gemdive_core::guard::{
     validate_batch, DEFAULT_PATCH_MAX_DIFF, POST_APPROVAL_PAUSE_MS, UNCHANGED_FRAME_RETRY_MS,
@@ -55,6 +56,7 @@ use tracing::{info, warn};
 
 const SNAPSHOT_EVENT: &str = "gemdive://snapshot";
 const CURSOR_EVENT: &str = "gemdive://cursor";
+const CAPTURE_RECT_EVENT: &str = "gemdive://capture-rect";
 const SETTINGS_EVENT: &str = "gemdive://settings";
 pub const TELEMETRY_EVENT: &str = "gemdive://telemetry";
 const UPDATE_AVAILABLE_EVENT: &str = "gemdive://update-available";
@@ -354,14 +356,29 @@ struct AppState {
     acp_available: bool,
     last_approved_ms: Arc<AtomicU64>,
     overlay_origin: Arc<Mutex<(f64, f64)>>,
+    overlay_bounds: Arc<Mutex<gemdive_core::Rect>>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CursorUpdate {
     x: f64,
     y: f64,
     gliding: bool,
     following: bool,
+    origin_x: f64,
+    origin_y: f64,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureRectUpdate {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    origin_x: f64,
+    origin_y: f64,
 }
 
 struct ShellHandler {
@@ -388,6 +405,7 @@ impl CommandHandler for ShellHandler {
         let driver = self.driver.clone();
         let app = self.app.clone();
         let frames = self.live.frames();
+        let active_display_id = self.live.active_display_id();
         let last_approved = Arc::clone(&self.last_approved_ms);
         tauri::async_runtime::spawn_blocking(move || {
             let epoch = proposal.epoch;
@@ -425,6 +443,10 @@ impl CommandHandler for ShellHandler {
                 }
             }
 
+            let active_display = match active_display_id.load(Ordering::Acquire) {
+                0 => None,
+                id => Some(id),
+            };
             // Compare against the last observation, but always verify change
             // against a fresh baseline taken after the approval sheet closes.
             let needs_change = needs_screen_change(&proposal.action);
@@ -441,11 +463,14 @@ impl CommandHandler for ShellHandler {
                 let cached = if proposal.effect.requires_consent() {
                     None
                 } else {
-                    frames.lock().ok().and_then(|c| c.get_fresh(ts))
+                    frames
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.get_fresh_for(ts, active_display))
                 };
                 let (fresh, was_cached) = match cached {
                     Some(f) => (f, true),
-                    None => match capture_main_display(format!("pre-{step_id}"), ts) {
+                    None => match capture_display(active_display, format!("pre-{step_id}"), ts) {
                         Ok(f) => (Arc::new(f), false),
                         Err(_) => {
                             if !stale() {
@@ -456,18 +481,23 @@ impl CommandHandler for ShellHandler {
                     },
                 };
                 if let Some(target) = proposal.target {
-                    let prev = frames.lock().ok().and_then(|c| c.latest());
+                    let prev = frames
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.latest_for(Some(fresh.meta.display_id)));
                     let scaled = gemdive_core::Rect {
-                        x: target.x * fresh.meta.scale,
-                        y: target.y * fresh.meta.scale,
+                        x: (target.x - fresh.meta.crop.x) * fresh.meta.scale,
+                        y: (target.y - fresh.meta.crop.y) * fresh.meta.scale,
                         width: target.width * fresh.meta.scale,
                         height: target.height * fresh.meta.scale,
                     };
-                    if !prev.is_some_and(|f| patch_matches(&f, &fresh, scaled, DEFAULT_PATCH_MAX_DIFF)) {
-                        if !stale() {
-                            handle.interrupt_now(InterruptReason::TargetShifted);
+                    if let Some(prev_frame) = prev {
+                        if !patch_matches(&prev_frame, &fresh, scaled, DEFAULT_PATCH_MAX_DIFF) {
+                            if !stale() {
+                                handle.interrupt_now(InterruptReason::TargetShifted);
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
                 before_hash = Some(fresh.content_hash());
@@ -500,6 +530,7 @@ impl CommandHandler for ShellHandler {
             let mut last_cursor = None;
             let exec_res = driver.execute_with_cursor(epoch, &proposal.action, |pt| {
                 last_cursor = Some(pt);
+                let (ox, oy) = ensure_overlay_covers_point(&app, pt);
                 let _ = app.emit_to(
                     "overlay",
                     CURSOR_EVENT,
@@ -508,10 +539,13 @@ impl CommandHandler for ShellHandler {
                         y: pt.y,
                         gliding: true,
                         following: false,
+                        origin_x: ox,
+                        origin_y: oy,
                     },
                 );
             });
             if let Some(pt) = last_cursor {
+                let (ox, oy) = ensure_overlay_covers_point(&app, pt);
                 let _ = app.emit_to(
                     "overlay",
                     CURSOR_EVENT,
@@ -520,6 +554,8 @@ impl CommandHandler for ShellHandler {
                         y: pt.y,
                         gliding: false,
                         following: false,
+                        origin_x: ox,
+                        origin_y: oy,
                     },
                 );
                 handle.send(Event::SyncCursor(pt));
@@ -534,7 +570,8 @@ impl CommandHandler for ShellHandler {
                                 if stale() {
                                     return;
                                 }
-                                if let Ok(after) = capture_main_display(
+                                if let Ok(after) = capture_display(
+                                    active_display,
                                     format!("post-{step_id}-{attempt}"),
                                     now_ms(),
                                 ) {
@@ -666,8 +703,11 @@ impl CommandHandler for ShellHandler {
             && enriched.overlay.cursor_visible
         {
             if let Some(pt) = current_cursor_location() {
+                let (ox, oy) = ensure_overlay_covers_point(&self.app, pt);
                 enriched.overlay.x = pt.x;
                 enriched.overlay.y = pt.y;
+                enriched.overlay.origin_x = ox;
+                enriched.overlay.origin_y = oy;
                 if let Some(state) = self.app.try_state::<AppState>() {
                     state.handle.send(Event::SyncCursor(pt));
                 }
@@ -679,6 +719,8 @@ impl CommandHandler for ShellHandler {
                         y: pt.y,
                         gliding: false,
                         following: false,
+                        origin_x: ox,
+                        origin_y: oy,
                     },
                 );
             }
@@ -985,19 +1027,22 @@ fn set_dock_size(app: AppHandle, width: f64, height: f64) {
     }
 }
 
-/// The main display (the one Watch and Do capture) in overlay-local logical
-/// coordinates, so the overlay can draw the screen-sharing edge glow on it.
+/// The active captured display (the one Watch and Do capture) in overlay-local
+/// logical coordinates, so the overlay can draw the screen-sharing edge glow on it.
 #[tauri::command]
 fn overlay_capture_rect(app: AppHandle, state: State<'_, AppState>) -> Option<(f64, f64, f64, f64)> {
-    let m = app.primary_monitor().ok().flatten()?;
-    let s = m.scale_factor().max(1.0);
+    let bounds = display_bounds(state.live.active_display_option()).or_else(|| {
+        let m = app.primary_monitor().ok().flatten()?;
+        let s = m.scale_factor().max(1.0);
+        Some(gemdive_core::Rect {
+            x: m.position().x as f64 / s,
+            y: m.position().y as f64 / s,
+            width: m.size().width as f64 / s,
+            height: m.size().height as f64 / s,
+        })
+    })?;
     let (ox, oy) = state.overlay_origin.lock().map(|g| *g).unwrap_or((0.0, 0.0));
-    Some((
-        m.position().x as f64 / s - ox,
-        m.position().y as f64 / s - oy,
-        m.size().width as f64 / s,
-        m.size().height as f64 / s,
-    ))
+    Some((bounds.x - ox, bounds.y - oy, bounds.width, bounds.height))
 }
 
 #[tauri::command]
@@ -1663,12 +1708,20 @@ async fn select_target_with_decision2(
     let snap = state.handle.snapshot();
     let ts = now_ms();
     let frame_id = format!("d2-{ts}");
-    let cached = state.live.frames().lock().ok().and_then(|c| c.get_fresh(ts));
+    let active_display = state.live.active_display_option();
+    let cached = state
+        .live
+        .frames()
+        .lock()
+        .ok()
+        .and_then(|c| c.get_fresh_for(ts, active_display));
     let frame = match cached {
         Some(f) => f,
         None => {
             let fid = frame_id.clone();
-            let f = tauri::async_runtime::spawn_blocking(move || capture_main_display(fid, ts))
+            let f = tauri::async_runtime::spawn_blocking(move || {
+                capture_display(active_display, fid, ts)
+            })
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
@@ -1686,8 +1739,8 @@ async fn select_target_with_decision2(
         .map(|(i, c)| MarkedBox {
             id: (i + 1) as u32,
             rect: gemdive_core::Rect {
-                x: c.rect.x * frame.meta.scale,
-                y: c.rect.y * frame.meta.scale,
+                x: (c.rect.x - frame.meta.crop.x) * frame.meta.scale,
+                y: (c.rect.y - frame.meta.crop.y) * frame.meta.scale,
                 width: c.rect.width * frame.meta.scale,
                 height: c.rect.height * frame.meta.scale,
             },
@@ -1813,7 +1866,10 @@ async fn escalate_hydrogen(
     let obs_id = format!("h-obs-{}", now_ms());
     let ts = now_ms();
     let obs_clone = obs_id.clone();
-    let frame = tauri::async_runtime::spawn_blocking(move || capture_main_display(obs_clone, ts))
+    let active_display = state.live.active_display_option();
+    let frame = tauri::async_runtime::spawn_blocking(move || {
+        capture_display(active_display, obs_clone, ts)
+    })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -1888,7 +1944,7 @@ async fn escalate_hydrogen(
             DesktopAction::DoubleClick { x, y } => ActionKind::DoubleClick {
                 at: meta.normalized_to_display(x, y),
             },
-            DesktopAction::Scroll { dx, dy } => ActionKind::Scroll { dx, dy },
+            DesktopAction::Scroll { dx, dy } => ActionKind::Scroll { dx, dy, at: None },
             DesktopAction::TypeText { text } => ActionKind::TypeText { text },
             DesktopAction::KeyCombination { keys } => {
                 if let Some((last, mods)) = keys.split_last() {
@@ -1943,12 +1999,18 @@ async fn ocr_screen_region(
         return Err("Grant Screen Recording permission first".into());
     }
     let ts = now_ms();
-    let cached = state.live.frames().lock().ok().and_then(|c| c.get_fresh(ts));
+    let active_display = state.live.active_display_option();
+    let cached = state
+        .live
+        .frames()
+        .lock()
+        .ok()
+        .and_then(|c| c.get_fresh_for(ts, active_display));
     let frame = match cached {
         Some(f) => f,
         None => {
             let f = tauri::async_runtime::spawn_blocking(move || {
-                capture_main_display(format!("ocr-{ts}"), ts)
+                capture_display(active_display, format!("ocr-{ts}"), ts)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1961,8 +2023,8 @@ async fn ocr_screen_region(
         }
     };
     let scaled = region.map(|r| gemdive_core::Rect {
-        x: r.x * frame.meta.scale,
-        y: r.y * frame.meta.scale,
+        x: (r.x - frame.meta.crop.x) * frame.meta.scale,
+        y: (r.y - frame.meta.crop.y) * frame.meta.scale,
         width: r.width * frame.meta.scale,
         height: r.height * frame.meta.scale,
     });
@@ -2218,38 +2280,107 @@ async fn dev_input_proof_of_life(state: State<'_, AppState>) -> Result<String, S
     }
 }
 
-fn sync_overlay_bounds(app: &AppHandle, overlay_origin: &Arc<Mutex<(f64, f64)>>) {
+/// Positions the transparent overlay window on `display_id` (or the main display)
+/// using exact global Quartz logical points (`CGDisplayBounds` on macOS).
+///
+/// Keeping the overlay sized to a single active display avoids macOS clipping
+/// a multi-display `NSWindow` when "Displays have separate Spaces" is enabled
+/// and avoids mixed-DPI coordinate skew between Retina and 1× monitors.
+fn sync_overlay_bounds(
+    app: &AppHandle,
+    overlay_origin: &Arc<Mutex<(f64, f64)>>,
+    overlay_bounds: &Arc<Mutex<gemdive_core::Rect>>,
+    display_id: Option<u32>,
+) {
     let Some(overlay) = app.get_webview_window("overlay") else {
         return;
     };
-    let monitors = app.available_monitors().unwrap_or_default();
-    if monitors.is_empty() {
-        return;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for m in monitors {
+    let Some(bounds) = display_bounds(display_id).or_else(|| {
+        let m = app.primary_monitor().ok().flatten()?;
         let s = m.scale_factor().max(1.0);
-        let p = m.position();
-        let sz = m.size();
-        let lx = p.x as f64 / s;
-        let ly = p.y as f64 / s;
-        let lw = sz.width as f64 / s;
-        let lh = sz.height as f64 / s;
-        min_x = min_x.min(lx);
-        min_y = min_y.min(ly);
-        max_x = max_x.max(lx + lw);
-        max_y = max_y.max(ly + lh);
-    }
-    let w = (max_x - min_x).max(1.0);
-    let h = (max_y - min_y).max(1.0);
+        Some(gemdive_core::Rect {
+            x: m.position().x as f64 / s,
+            y: m.position().y as f64 / s,
+            width: m.size().width as f64 / s,
+            height: m.size().height as f64 / s,
+        })
+    }) else {
+        return;
+    };
+    let changed = overlay_bounds
+        .lock()
+        .map(|mut prev| {
+            let diff = (prev.x - bounds.x).abs() > 0.5
+                || (prev.y - bounds.y).abs() > 0.5
+                || (prev.width - bounds.width).abs() > 0.5
+                || (prev.height - bounds.height).abs() > 0.5;
+            if diff {
+                *prev = bounds;
+            }
+            diff
+        })
+        .unwrap_or(true);
     if let Ok(mut guard) = overlay_origin.lock() {
-        *guard = (min_x, min_y);
+        *guard = (bounds.x, bounds.y);
     }
-    let _ = overlay.set_position(LogicalPosition::new(min_x, min_y));
-    let _ = overlay.set_size(LogicalSize::new(w, h));
+    if changed {
+        let _ = overlay.set_position(LogicalPosition::new(bounds.x, bounds.y));
+        let _ = overlay.set_size(LogicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)));
+    }
+    let _ = app.emit_to(
+        "overlay",
+        CAPTURE_RECT_EVENT,
+        CaptureRectUpdate {
+            x: 0.0,
+            y: 0.0,
+            width: bounds.width.max(1.0),
+            height: bounds.height.max(1.0),
+            origin_x: bounds.x,
+            origin_y: bounds.y,
+        },
+    );
+}
+
+/// Switches the active captured display, moves the overlay onto it, and refreshes
+/// snapshots so the UI and capture loop update immediately.
+pub(crate) fn select_display(app: &AppHandle, display_id: u32) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.live.set_active_display(display_id);
+        sync_overlay_bounds(
+            app,
+            &state.overlay_origin,
+            &state.overlay_bounds,
+            Some(display_id),
+        );
+        state.handle.send(Event::RefreshSnapshot);
+    }
+}
+
+/// Ensures the overlay window covers global point `pt` (fast path: single rect
+/// check with zero OS calls when `pt` is already on the current overlay display).
+/// Returns the overlay's global logical `(origin_x, origin_y)`.
+fn ensure_overlay_covers_point(app: &AppHandle, pt: gemdive_core::Point) -> (f64, f64) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return (0.0, 0.0);
+    };
+    let current = state
+        .overlay_bounds
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default();
+    if current.width > 0.0 && current.height > 0.0 && current.contains(pt) {
+        return (current.x, current.y);
+    }
+    if let Some(info) = display_containing_point(pt) {
+        sync_overlay_bounds(
+            app,
+            &state.overlay_origin,
+            &state.overlay_bounds,
+            Some(info.id),
+        );
+        return (info.bounds.x, info.bounds.y);
+    }
+    state.overlay_origin.lock().map(|g| *g).unwrap_or((0.0, 0.0))
 }
 
 fn activate_and_focus(app: &AppHandle, label: &str, center: bool) {
@@ -2286,6 +2417,7 @@ fn build_windows(
     app: &AppHandle,
     show_onboarding: bool,
     overlay_origin: Arc<Mutex<(f64, f64)>>,
+    overlay_bounds: Arc<Mutex<gemdive_core::Rect>>,
     tray_opened_at_ms: Arc<AtomicU64>,
     tray_hidden_at_ms: Arc<AtomicU64>,
 ) -> tauri::Result<()> {
@@ -2319,12 +2451,19 @@ fn build_windows(
         .visible(true)
         .build()?;
     let _ = overlay.set_ignore_cursor_events(true);
-    sync_overlay_bounds(app, &overlay_origin);
+    let initial_display = app
+        .try_state::<AppState>()
+        .and_then(|s| s.live.active_display_option());
+    sync_overlay_bounds(app, &overlay_origin, &overlay_bounds, initial_display);
     let app_for_overlay = app.clone();
     let origin_for_overlay = Arc::clone(&overlay_origin);
+    let bounds_for_overlay = Arc::clone(&overlay_bounds);
     overlay.on_window_event(move |ev| {
         if matches!(ev, WindowEvent::ScaleFactorChanged { .. }) {
-            sync_overlay_bounds(&app_for_overlay, &origin_for_overlay);
+            let active = app_for_overlay
+                .try_state::<AppState>()
+                .and_then(|s| s.live.active_display_option());
+            sync_overlay_bounds(&app_for_overlay, &origin_for_overlay, &bounds_for_overlay, active);
             if let Some(st) = app_for_overlay.try_state::<AppState>() {
                 st.handle.send(Event::RefreshSnapshot);
             }
@@ -2375,7 +2514,7 @@ fn build_windows(
     });
 
     // Menu bar popover (hidden until tray click; hides on blur with macOS grace window).
-    let tray_h = 280.0;
+    let tray_h = 390.0;
     let tray_builder = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("tray.html".into()))
         .title("GemDive Menu")
         .inner_size(TRAY_WIDTH, tray_h)
@@ -2450,7 +2589,7 @@ fn build_windows(
         WebviewUrl::App("onboarding.html".into()),
     )
     .title("Welcome to GemDive")
-    .inner_size(600.0, 620.0)
+    .inner_size(600.0, 670.0)
     .center()
     .resizable(false)
     .transparent(true)
@@ -2568,7 +2707,6 @@ fn setup_tray(
                                 (p.x, p.y, s.width as f64 / scale, s.height as f64 / scale)
                             }
                         };
-                        let desired_h: f64 = if DEV_MODE { 652.0 } else { 512.0 };
                         let (mon_x, mon_w, mon_h) = app
                             .available_monitors()
                             .unwrap_or_default()
@@ -2587,12 +2725,17 @@ fn setup_tray(
                                 }
                             })
                             .unwrap_or((0.0, 1440.0, 900.0));
-                        let clamped_h = desired_h.min((mon_h - 24.0).max(320.0));
+                        let max_h = (mon_h - 24.0).max(200.0);
+                        if let Ok(sz) = win.outer_size() {
+                            let cur_h = sz.height as f64 / scale;
+                            if cur_h > max_h {
+                                let _ = win.set_size(LogicalSize::new(TRAY_WIDTH, max_h));
+                            }
+                        }
                         let x = (rx + rw / 2.0 - TRAY_WIDTH / 2.0)
                             .clamp(mon_x + 4.0, (mon_x + mon_w - TRAY_WIDTH - 4.0).max(mon_x + 4.0));
                         let y = ry + rh + 4.0;
                         tray_opened_at_ms.store(now_ms(), Ordering::Release);
-                        let _ = win.set_size(LogicalSize::new(TRAY_WIDTH, clamped_h));
                         let _ = win.set_position(LogicalPosition::new(x, y));
                         activate_and_focus(app, "tray", false);
                     }
@@ -2670,18 +2813,28 @@ pub fn run() {
                 &acp_ui,
             );
             let cap_handle = handle.clone();
-            let capture_worker = CaptureWorker::start(live.frames(), 400, move || {
-                let s = cap_handle.snapshot();
-                !s.standby
-                    && matches!(s.mode, Mode::Watch | Mode::Do)
-                    && s.permissions.screen_recording
-                    && !is_secure_event_input_enabled()
-            });
+            let cap_display = live.active_display_id();
+            let capture_worker = CaptureWorker::start_for_display(
+                live.frames(),
+                400,
+                move || {
+                    let s = cap_handle.snapshot();
+                    !s.standby
+                        && matches!(s.mode, Mode::Watch | Mode::Do)
+                        && s.permissions.screen_recording
+                        && !is_secure_event_input_enabled()
+                },
+                move || match cap_display.load(Ordering::Acquire) {
+                    0 => None,
+                    id => Some(id),
+                },
+            );
 
             let dismissed = memory.get_setting("onboarding_dismissed").as_deref() == Some("1");
             let has_key = keychain::has_api_key();
             let acp_available = is_agy_installed();
             let overlay_origin = Arc::new(Mutex::new((0.0, 0.0)));
+            let overlay_bounds = Arc::new(Mutex::new(gemdive_core::Rect::default()));
             register_configured_shortcut(
                 app.handle(),
                 &initial_settings.hotkey_shortcut,
@@ -2710,6 +2863,7 @@ pub fn run() {
                 acp_available,
                 last_approved_ms,
                 overlay_origin: Arc::clone(&overlay_origin),
+                overlay_bounds: Arc::clone(&overlay_bounds),
             });
 
             let needs_onboarding = !has_key
@@ -2721,6 +2875,7 @@ pub fn run() {
                 app.handle(),
                 needs_onboarding,
                 overlay_origin,
+                overlay_bounds,
                 Arc::clone(&tray_opened_at_ms),
                 Arc::clone(&tray_hidden_at_ms),
             )?;
@@ -2742,6 +2897,7 @@ pub fn run() {
                         break;
                     }
                     let mut last: Option<(f64, f64)> = None;
+                    let mut last_display: Option<u32> = None;
                     loop {
                         let active = {
                             let s = follow_snaps.borrow();
@@ -2756,16 +2912,42 @@ pub fn run() {
                             });
                             if moved {
                                 last = Some((pt.x, pt.y));
-                                let _ = follow_app.emit_to(
-                                    "overlay",
-                                    CURSOR_EVENT,
-                                    CursorUpdate {
-                                        x: pt.x + 14.0,
-                                        y: pt.y + 14.0,
-                                        gliding: false,
-                                        following: true,
-                                    },
-                                );
+                                // When the user enters Watch mode or crosses onto another
+                                // monitor, follow them there (without yanking the overlay
+                                // back if they nudge the mouse after a spoken switch_screen).
+                                let mut on_active_display = true;
+                                if let Some(info) = display_containing_point(pt) {
+                                    if last_display.is_some_and(|prev| prev != info.id) {
+                                        select_display(&follow_app, info.id);
+                                    } else {
+                                        let active_id = follow_app
+                                            .try_state::<AppState>()
+                                            .and_then(|s| s.live.active_display_option());
+                                        on_active_display = match active_id {
+                                            Some(id) => id == info.id,
+                                            None => info.is_main,
+                                        };
+                                    }
+                                    last_display = Some(info.id);
+                                }
+                                if on_active_display {
+                                    let (ox, oy) = follow_app
+                                        .try_state::<AppState>()
+                                        .and_then(|s| s.overlay_origin.lock().ok().map(|g| *g))
+                                        .unwrap_or((0.0, 0.0));
+                                    let _ = follow_app.emit_to(
+                                        "overlay",
+                                        CURSOR_EVENT,
+                                        CursorUpdate {
+                                            x: pt.x + 14.0,
+                                            y: pt.y + 14.0,
+                                            gliding: false,
+                                            following: true,
+                                            origin_x: ox,
+                                            origin_y: oy,
+                                        },
+                                    );
+                                }
                             }
                         }
                         tokio::select! {

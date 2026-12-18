@@ -122,6 +122,13 @@ impl Rect {
             y: self.y + self.height / 2.0,
         }
     }
+
+    pub fn contains(self, pt: Point) -> bool {
+        pt.x >= self.x
+            && pt.x < self.x + self.width
+            && pt.y >= self.y
+            && pt.y < self.y + self.height
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,7 +137,12 @@ pub enum ActionKind {
     Move { to: Point },
     Click { at: Point },
     DoubleClick { at: Point },
-    Scroll { dx: i32, dy: i32 },
+    Scroll {
+        dx: i32,
+        dy: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Point>,
+    },
     TypeText { text: String },
     KeyChord {
         key: String,

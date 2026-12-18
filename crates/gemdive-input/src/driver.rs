@@ -128,7 +128,12 @@ impl InputDriver {
                 std::thread::sleep(Duration::from_millis(45));
                 self.click_with_cursor(epoch, *at, &mut on_cursor)
             }
-            ActionKind::Scroll { dx, dy } => self.scroll(epoch, *dx, *dy),
+            ActionKind::Scroll { dx, dy, at } => {
+                if let Some(pt) = at {
+                    self.move_to_with_cursor(epoch, *pt, &mut on_cursor)?;
+                }
+                self.scroll(epoch, *dx, *dy)
+            }
             ActionKind::TypeText { text } => self.type_text(epoch, text),
             ActionKind::Wait { ms } => {
                 let mut remaining = *ms;
@@ -189,11 +194,26 @@ impl InputDriver {
         #[cfg(target_os = "macos")]
         {
             let start = macos::current_cursor_location().unwrap_or(to);
+            let mut cur_display = macos::display_bounds_at(start);
             let (waypoints, step_delay) = glide_waypoints(start, to);
             let last = waypoints.len().saturating_sub(1);
             for (idx, pt) in waypoints.into_iter().enumerate() {
                 self.ensure_open(epoch)?;
-                macos::post_mouse(core_graphics::event::CGEventType::MouseMoved, pt)?;
+                let crossed = cur_display.is_some_and(|b| !b.contains(pt));
+                if crossed {
+                    let _ = macos::warp_and_notify(pt);
+                    cur_display = macos::display_bounds_at(pt);
+                } else {
+                    macos::post_mouse(core_graphics::event::CGEventType::MouseMoved, pt)?;
+                }
+                if idx == last {
+                    std::thread::sleep(Duration::from_millis(2));
+                    if let Some(actual) = macos::current_cursor_location() {
+                        if (actual.x - pt.x).hypot(actual.y - pt.y) > 8.0 {
+                            let _ = macos::warp_and_notify(pt);
+                        }
+                    }
+                }
                 on_cursor(pt);
                 if idx < last && !step_delay.is_zero() {
                     std::thread::sleep(step_delay);
@@ -341,13 +361,14 @@ impl InputDriver {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use core_graphics::display::CGDisplay;
     use core_graphics::event::{
         CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
         ScrollEventUnit,
     };
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     use core_graphics::geometry::CGPoint;
-    use gemdive_core::Point;
+    use gemdive_core::{Point, Rect};
 
     use super::{InputError, AGENT_EVENT_TAG};
 
@@ -365,6 +386,30 @@ mod macos {
         let ev = CGEvent::new(src).ok()?;
         let p = ev.location();
         Some(Point { x: p.x, y: p.y })
+    }
+
+    pub fn display_bounds_at(pt: Point) -> Option<Rect> {
+        let ids = CGDisplay::active_displays().ok()?;
+        for id in ids {
+            let b = CGDisplay::new(id).bounds();
+            let rect = Rect {
+                x: b.origin.x,
+                y: b.origin.y,
+                width: b.size.width,
+                height: b.size.height,
+            };
+            if rect.contains(pt) {
+                return Some(rect);
+            }
+        }
+        None
+    }
+
+    pub fn warp_and_notify(pt: Point) -> Result<(), InputError> {
+        CGDisplay::warp_mouse_cursor_position(CGPoint::new(pt.x, pt.y))
+            .map_err(|_| InputError::EventCreation("warp"))?;
+        let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(true);
+        post_mouse(CGEventType::MouseMoved, pt)
     }
 
     pub fn post_mouse(kind: CGEventType, pt: Point) -> Result<(), InputError> {

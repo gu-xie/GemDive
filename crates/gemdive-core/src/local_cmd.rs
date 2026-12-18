@@ -37,11 +37,84 @@ fn normalize_command(raw: &str) -> String {
 
     let command = s
         .strip_prefix("hey gem ")
+        .or_else(|| s.strip_prefix("hey jem "))
         .or_else(|| s.strip_prefix("gem "))
+        .or_else(|| s.strip_prefix("jem "))
         .unwrap_or(&s);
     let command = command.strip_prefix("please ").unwrap_or(command);
     let command = command.strip_suffix(" please").unwrap_or(command);
     command.to_owned()
+}
+
+fn parse_mode_word(s: &str) -> Option<Mode> {
+    match s.trim() {
+        "talk" | "talk mode" => Some(Mode::Talk),
+        "watch" | "watch mode" => Some(Mode::Watch),
+        "do" | "do mode" => Some(Mode::Do),
+        _ => None,
+    }
+}
+
+fn parse_mode_switch(command: &str) -> Option<Mode> {
+    for banned in ["dont ", "do not ", "never ", "stop ", "what ", "why ", "how ", "is ", "are "] {
+        if command.starts_with(banned) {
+            return None;
+        }
+    }
+    let mut s = command;
+    for _ in 0..3 {
+        let next = s
+            .strip_prefix("okay ")
+            .or_else(|| s.strip_prefix("ok "))
+            .or_else(|| s.strip_prefix("alright "))
+            .or_else(|| s.strip_prefix("can you "))
+            .or_else(|| s.strip_prefix("could you "))
+            .or_else(|| s.strip_prefix("would you "))
+            .or_else(|| s.strip_prefix("please "));
+        match next {
+            Some(rest) => s = rest,
+            None => break,
+        }
+    }
+    if let Some(mode) = match s {
+        "talk mode" => Some(Mode::Talk),
+        "watch mode" => Some(Mode::Watch),
+        "do mode" => Some(Mode::Do),
+        _ => None,
+    } {
+        return Some(mode);
+    }
+    for prefix in [
+        "switch over to ",
+        "switch back to ",
+        "switch to ",
+        "change over to ",
+        "change to ",
+        "go back to ",
+        "go into ",
+        "go to ",
+        "back to ",
+        "move to ",
+        "enter ",
+        "enable ",
+        "turn on ",
+        "put me in ",
+        "put it in ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return parse_mode_word(rest);
+        }
+    }
+    for prefix in ["switch from ", "go from ", "change from ", "move from "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if let Some((from, to)) = rest.split_once(" to ") {
+                if parse_mode_word(from).is_some() {
+                    return parse_mode_word(to);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Only complete, unambiguous user utterances can grant permission.
@@ -80,42 +153,24 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
         "wait" | "pause" | "pause now" | "pause the task" | "hold on" | "hang on" => {
             Some(LocalCommand::Interrupt(InterruptReason::PauseButton))
         }
-        "talk mode"
-        | "switch to talk mode"
-        | "go to talk mode"
-        | "enter talk mode"
-        | "enable talk mode"
-        | "change to talk mode" => Some(LocalCommand::SetMode(Mode::Talk)),
-        "watch mode"
-        | "switch to watch mode"
-        | "go to watch mode"
-        | "enter watch mode"
-        | "enable watch mode"
-        | "change to watch mode" => Some(LocalCommand::SetMode(Mode::Watch)),
-        "do mode"
-        | "switch to do mode"
-        | "go to do mode"
-        | "enter do mode"
-        | "enable do mode"
-        | "change to do mode" => Some(LocalCommand::SetMode(Mode::Do)),
         "scroll down" | "page down" => Some(LocalCommand::Action {
             label: "Scroll down".into(),
-            action: ActionKind::Scroll { dx: 0, dy: -420 },
+            action: ActionKind::Scroll { dx: 0, dy: -420, at: None },
             effect: EffectKind::Navigate,
         }),
         "scroll up" | "page up" => Some(LocalCommand::Action {
             label: "Scroll up".into(),
-            action: ActionKind::Scroll { dx: 0, dy: 420 },
+            action: ActionKind::Scroll { dx: 0, dy: 420, at: None },
             effect: EffectKind::Navigate,
         }),
         "scroll left" => Some(LocalCommand::Action {
             label: "Scroll left".into(),
-            action: ActionKind::Scroll { dx: 320, dy: 0 },
+            action: ActionKind::Scroll { dx: 320, dy: 0, at: None },
             effect: EffectKind::Navigate,
         }),
         "scroll right" => Some(LocalCommand::Action {
             label: "Scroll right".into(),
-            action: ActionKind::Scroll { dx: -320, dy: 0 },
+            action: ActionKind::Scroll { dx: -320, dy: 0, at: None },
             effect: EffectKind::Navigate,
         }),
         "go back" | "back" => Some(chord("Back (⌘[)", "[", &["cmd"], EffectKind::Navigate)),
@@ -139,6 +194,9 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
         }
         "tab" | "next field" => Some(chord("Tab", "tab", &[], EffectKind::Navigate)),
         _ => {
+            if let Some(mode) = parse_mode_switch(&command) {
+                return Some(LocalCommand::SetMode(mode));
+            }
             if let Some(rest) = command.strip_prefix("open ") {
                 let app = rest.trim();
                 if !app.is_empty() && app.len() <= 40 && app.split_whitespace().count() <= 3 {
@@ -211,15 +269,36 @@ mod tests {
 
     #[test]
     fn only_explicit_phrases_switch_modes() {
-        assert_eq!(parse_local_command("Gem, switch to do mode!"), Some(LocalCommand::SetMode(Mode::Do)));
-        assert_eq!(parse_local_command("go to watch mode please"), Some(LocalCommand::SetMode(Mode::Watch)));
-        assert_eq!(parse_local_command("Talk mode."), Some(LocalCommand::SetMode(Mode::Talk)));
+        for (phrase, expected) in [
+            ("Gem, switch to do mode!", Mode::Do),
+            ("Jem switch to do", Mode::Do),
+            ("Can you switch over to do mode?", Mode::Do),
+            ("switch from watch to do mode", Mode::Do),
+            ("go into do mode", Mode::Do),
+            ("turn on do mode", Mode::Do),
+            ("go to watch mode please", Mode::Watch),
+            ("okay, go to watch", Mode::Watch),
+            ("switch from talk mode to watch mode", Mode::Watch),
+            ("Talk mode.", Mode::Talk),
+            ("back to talk", Mode::Talk),
+        ] {
+            assert_eq!(
+                parse_local_command(phrase),
+                Some(LocalCommand::SetMode(expected)),
+                "expected {expected:?} for {phrase}"
+            );
+        }
         for phrase in [
             "don't go to do mode",
             "what is watch mode",
             "let's talk",
             "do something",
             "watch this video",
+            "can you do something",
+            "go to chrome",
+            "talk",
+            "watch",
+            "do",
         ] {
             assert_eq!(parse_local_command(phrase), None, "unexpected match for {phrase}");
         }
