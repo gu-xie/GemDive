@@ -13,7 +13,8 @@ use gemdive_core::{
     TaskPhase, UsageEntry,
 };
 use gemdive_gemini::decision::{
-    decide_audio_action, decide_goal_step, pcm16le_to_wav, CandidateControl,
+    decide_audio_action, decide_do_route, decide_goal_step, pcm16le_to_wav, CandidateControl,
+    DoRoute,
 };
 use gemdive_gemini::MODEL_DECISION_2;
 use gemdive_input::{collect_visible_controls, is_secure_event_input_enabled, AxControl};
@@ -609,6 +610,127 @@ pub(crate) async fn run_decision_goal_loop(
         "steps_taken": history.len(),
         "history": history,
     })
+}
+
+/// Outcome of routing a Do-mode text instruction through `gemini-decision-2`.
+#[derive(Debug)]
+pub(crate) enum DoRouteOutcome {
+    /// Escalated to Gemini 4 Hydrogen and queued `queued` planned actions.
+    Planned { queued: usize },
+    /// Handled via the fast silent Decision 2 AX goal loop.
+    GoalLoop(Value),
+    /// Left for the active Live session to execute directly (or ignored as non-actionable).
+    PassThrough,
+    /// Ignored on a standalone Decision 2 session (not an actionable instruction).
+    Ignored,
+}
+
+/// Uses `gemini-decision-2` (~150 ms, zero output tokens) to decide whether a
+/// Do-mode instruction should execute directly, run a fast AX goal loop, or be
+/// planned first with Gemini 4 Hydrogen.
+///
+/// When `force_execute` is `true` (standalone Decision 2 engine typed prompt),
+/// `Execute` also runs through the 1-step goal loop; when `false` (Live 1 /
+/// Duplex 1 session), `Execute` and low-confidence results pass back to Live.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route_and_execute_do_prompt(
+    app: &AppHandle,
+    api_key: &str,
+    handle: &TaskHandle,
+    memory: &MemoryStore,
+    telemetry: &Arc<TelemetryLog>,
+    instruction: &str,
+    force_execute: bool,
+    on_claim: impl FnOnce(),
+    cancel: &CancellationToken,
+) -> DoRouteOutcome {
+    if cancel.is_cancelled() || is_secure_event_input_enabled() {
+        return DoRouteOutcome::PassThrough;
+    }
+    let controls = tokio::task::spawn_blocking(|| collect_visible_controls(40))
+        .await
+        .unwrap_or_default();
+    let candidates = to_candidates(&controls);
+    let t0 = Instant::now();
+    let res = match decide_do_route(api_key, instruction, &candidates).await {
+        Ok(r) => r,
+        Err(err) => {
+            let ms = t0.elapsed().as_millis() as u64;
+            warn!(%err, "Decision 2 Do-mode routing failed");
+            telemetry.record("decision2", "Route", Some(ms), false, Some(err.to_string()));
+            let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+            return if force_execute {
+                on_claim();
+                DoRouteOutcome::GoalLoop(
+                    run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 8, cancel).await,
+                )
+            } else {
+                DoRouteOutcome::PassThrough
+            };
+        }
+    };
+    let ms = t0.elapsed().as_millis() as u64;
+    telemetry.record(
+        "decision2",
+        format!("Route → {}", res.route.as_str()),
+        Some(ms),
+        true,
+        Some(format!(
+            "conf={:.2} margin={:.2} plan={:.2}",
+            res.confidence, res.margin, res.needs_planning_prob
+        )),
+    );
+    let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+    let _ = memory.record_usage(&UsageEntry {
+        request_id: format!("d2r-{}", now_ms()),
+        model: MODEL_DECISION_2.into(),
+        duplex_seconds: 0,
+        input_tokens: res.usage.input_tokens,
+        output_tokens: res.usage.output_tokens,
+        recorded_at_ms: now_ms(),
+    });
+
+    if cancel.is_cancelled() {
+        return DoRouteOutcome::PassThrough;
+    }
+
+    let snap = handle.snapshot();
+    let can_dispatch = !snap.standby
+        && snap.mode == Mode::Do
+        && snap.phase == TaskPhase::Running
+        && snap.gate_open
+        && snap.pending_consent.is_none()
+        && snap.permissions.accessibility;
+    if !can_dispatch {
+        return DoRouteOutcome::PassThrough;
+    }
+
+    match res.route {
+        DoRoute::Plan if res.confidence >= 0.55 && res.needs_planning_prob >= 0.55 => {
+            on_claim();
+            match crate::run_hydrogen_plan(app, instruction.to_string(), None).await {
+                Ok(queued) if queued > 0 => DoRouteOutcome::Planned { queued },
+                Ok(_) | Err(_) if force_execute => DoRouteOutcome::GoalLoop(
+                    run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 8, cancel).await,
+                ),
+                Ok(_) | Err(_) => DoRouteOutcome::PassThrough,
+            }
+        }
+        DoRoute::GoalLoop if res.confidence >= 0.60 => {
+            on_claim();
+            DoRouteOutcome::GoalLoop(
+                run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 8, cancel).await,
+            )
+        }
+        DoRoute::Execute if force_execute => {
+            on_claim();
+            DoRouteOutcome::GoalLoop(
+                run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 1, cancel).await,
+            )
+        }
+        DoRoute::Ignore if force_execute => DoRouteOutcome::Ignored,
+        _ => DoRouteOutcome::PassThrough,
+    }
 }
 
 #[cfg(test)]
