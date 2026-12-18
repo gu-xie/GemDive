@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -8,15 +10,16 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
-use crate::{GeminiError, MODEL_DUPLEX_1, MODEL_LIVE_1};
+use crate::{extract_error_message, GeminiError, MODEL_DUPLEX_1, MODEL_LIVE_1};
 
 pub const INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 pub const LIVE_WS_URL: &str = "wss://generativelanguage.googleapis.com/v1beta/interactions/live";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum LiveModel {
+    #[serde(rename = "duplex-1", alias = "duplex1", alias = "gemini-live-duplex-1")]
     Duplex1,
+    #[serde(rename = "live-1", alias = "live1", alias = "gemini-live-1")]
     Live1,
 }
 
@@ -60,7 +63,12 @@ pub enum LiveOutbound {
     AudioChunk(Vec<u8>),
     VideoFrame(Vec<u8>),
     TextTurn(String),
-    ToolResult { call_id: String, output: Value },
+    ToolResult {
+        call_id: String,
+        name: String,
+        output: Value,
+        is_error: bool,
+    },
     Close,
 }
 
@@ -72,6 +80,7 @@ pub enum LiveInbound {
     AudioDelta {
         pcm24k_le: Vec<u8>,
     },
+    Interrupted,
     UserTranscript {
         text: String,
         is_final: bool,
@@ -104,6 +113,7 @@ pub enum LiveInbound {
 pub fn gemdive_tool_declarations() -> Vec<Value> {
     vec![
         json!({
+            "type": "function",
             "name": "preview_target",
             "description": "Highlight a candidate control on screen without moving the user's cursor.",
             "parameters": {
@@ -119,6 +129,7 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
             }
         }),
         json!({
+            "type": "function",
             "name": "request_step",
             "description": "Request one typed desktop action within the active approved brief.",
             "parameters": {
@@ -133,6 +144,7 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
             }
         }),
         json!({
+            "type": "function",
             "name": "propose_task",
             "description": "Propose a structured task brief for explicit user approval before acting.",
             "parameters": {
@@ -147,6 +159,7 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
             }
         }),
         json!({
+            "type": "function",
             "name": "revise_task",
             "description": "Revise the active task brief (revokes the prior grant until re-approved).",
             "parameters": {
@@ -160,11 +173,13 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
             }
         }),
         json!({
+            "type": "function",
             "name": "get_status",
             "description": "Read the current verified task status and mode.",
             "parameters": { "type": "object", "properties": {} }
         }),
         json!({
+            "type": "function",
             "name": "request_pause",
             "description": "Pause further desktop actions while keeping the conversation open.",
             "parameters": {
@@ -175,21 +190,39 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
     ]
 }
 
-/// Builds the `POST /v1beta/interactions` request body (`store: false`).
+/// Builds the `POST /v1beta/interactions` request body (`store: false`)
+/// matching the Live Interactions API schema.
 pub fn build_create_payload(cfg: &LiveConfig) -> Value {
+    let mut gen_cfg = json!({
+        "audio_config": {
+            "input_stream": "audio/pcm;rate=16000",
+        },
+        "speech_config": [{ "voice": "Fola", "language": "en-US" }],
+    });
+    match cfg.model {
+        LiveModel::Live1 => {
+            gen_cfg["thinking_level"] = json!("low");
+            gen_cfg["audio_config"]["vad_mode"] = json!("auto");
+        }
+        LiveModel::Duplex1 => {
+            // Duplex 1 rejects "minimal" and uses continuous full-duplex turn-taking.
+            gen_cfg["thinking_level"] = json!("medium");
+        }
+    }
+
     let mut body = json!({
         "model": cfg.model.as_str(),
         "store": false,
         "system_instruction": cfg.system_instruction,
-        "tools": [{ "function_declarations": gemdive_tool_declarations() }],
-        "response_modalities": ["audio"],
+        "tools": gemdive_tool_declarations(),
+        "generation_config": gen_cfg,
     });
     if let Some(seed) = &cfg.seed_context {
         body["input"] = json!([{
             "role": "user",
-            "input_mode": "silent",
             "content": [{ "type": "text", "text": seed }]
         }]);
+        body["input_mode"] = json!("silent");
     }
     body
 }
@@ -198,34 +231,54 @@ pub fn build_create_payload(cfg: &LiveConfig) -> Value {
 pub fn encode_outbound(ev: &LiveOutbound) -> Option<Value> {
     match ev {
         LiveOutbound::AudioChunk(pcm) => Some(json!({
-            "type": "input.audio.append",
-            "mime_type": "audio/pcm;rate=16000",
+            "event_type": "input.audio.append",
             "data": B64.encode(pcm),
         })),
         LiveOutbound::VideoFrame(jpeg) => Some(json!({
-            "type": "input.image.append",
+            "event_type": "input.video.append",
             "mime_type": "image/jpeg",
             "data": B64.encode(jpeg),
         })),
         LiveOutbound::TextTurn(text) => Some(json!({
-            "type": "input.text",
-            "text": text,
+            "event_type": "input",
+            "content": [{ "type": "text", "text": text }],
         })),
-        LiveOutbound::ToolResult { call_id, output } => Some(json!({
-            "type": "tool.result",
+        LiveOutbound::ToolResult {
+            call_id,
+            name,
+            output,
+            is_error,
+        } => Some(json!({
+            "event_type": "function_result",
             "call_id": call_id,
-            "output": output,
+            "name": name,
+            "is_error": is_error,
+            "result": output,
         })),
         LiveOutbound::Close => None,
     }
 }
 
-/// Parses an inbound JSON frame from the Live Interactions WebSocket.
+/// Parses an inbound JSON frame from the Live Interactions WebSocket without
+/// cross-event transcript tracking (defaults unknown transcript sources to model).
 pub fn parse_inbound(raw: &str) -> Option<LiveInbound> {
+    let mut sources = HashMap::new();
+    parse_inbound_with_sources(raw, &mut sources)
+}
+
+/// Parses an inbound JSON frame, tracking `transcript_id -> source` across
+/// `output.transcript.start` / `.delta` / `.stop` events.
+pub fn parse_inbound_with_sources(
+    raw: &str,
+    transcript_sources: &mut HashMap<String, String>,
+) -> Option<LiveInbound> {
     let v: Value = serde_json::from_str(raw).ok()?;
-    let kind = v.get("type")?.as_str()?;
+    let kind = v
+        .get("event_type")
+        .or_else(|| v.get("type"))?
+        .as_str()?;
     match kind {
-        "interaction.created" | "interaction.ready" | "session.ready" => {
+        "interaction.created" | "interaction.connected" | "interaction.ready" | "session.ready" => {
             let id = v
                 .pointer("/interaction/id")
                 .or_else(|| v.get("interaction_id"))
@@ -235,26 +288,68 @@ pub fn parse_inbound(raw: &str) -> Option<LiveInbound> {
                 .to_string();
             Some(LiveInbound::SessionReady { interaction_id: id })
         }
-        "output.audio.delta" | "response.audio.delta" => {
-            let data = v.get("delta").or_else(|| v.get("data")).and_then(Value::as_str)?;
+        "output.audio.append" | "output.audio.delta" | "response.audio.delta" => {
+            let data = v.get("data").or_else(|| v.get("delta")).and_then(Value::as_str)?;
             let bytes = B64.decode(data).ok()?;
             Some(LiveInbound::AudioDelta { pcm24k_le: bytes })
         }
+        "output.interrupted" => Some(LiveInbound::Interrupted),
+        "output.transcript.start" => {
+            if let Some(tid) = v.get("transcript_id").and_then(Value::as_str) {
+                let src = v
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("model")
+                    .to_string();
+                transcript_sources.insert(tid.to_string(), src);
+            }
+            None
+        }
+        "output.transcript.stop" => {
+            if let Some(tid) = v.get("transcript_id").and_then(Value::as_str) {
+                transcript_sources.remove(tid);
+            }
+            None
+        }
+        "output.transcript.delta" | "output.transcript.done" => {
+            let text = v.get("text").or_else(|| v.get("delta")).and_then(Value::as_str)?;
+            if text.is_empty() {
+                return None;
+            }
+            let is_interim = v
+                .get("transcription_type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "interim");
+            let is_final = kind.ends_with(".done") || !is_interim;
+            let source = v
+                .get("source")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    v.get("transcript_id")
+                        .and_then(Value::as_str)
+                        .and_then(|tid| transcript_sources.get(tid).map(String::as_str))
+                })
+                .unwrap_or("model");
+            if source == "user" {
+                Some(LiveInbound::UserTranscript {
+                    text: text.to_string(),
+                    is_final,
+                })
+            } else {
+                Some(LiveInbound::ModelTranscript {
+                    text: text.to_string(),
+                    is_final,
+                })
+            }
+        }
         "input.transcript.delta" | "input.transcript.done" => {
-            let text = v.get("delta").or_else(|| v.get("text")).and_then(Value::as_str)?;
+            let text = v.get("text").or_else(|| v.get("delta")).and_then(Value::as_str)?;
             Some(LiveInbound::UserTranscript {
                 text: text.to_string(),
                 is_final: kind.ends_with(".done"),
             })
         }
-        "output.transcript.delta" | "output.transcript.done" => {
-            let text = v.get("delta").or_else(|| v.get("text")).and_then(Value::as_str)?;
-            Some(LiveInbound::ModelTranscript {
-                text: text.to_string(),
-                is_final: kind.ends_with(".done"),
-            })
-        }
-        "tool.call" | "function_call" => {
+        "function_call" | "tool.call" => {
             let call_id = v.get("call_id").or_else(|| v.get("id")).and_then(Value::as_str)?;
             let name = v.get("name").and_then(Value::as_str)?;
             let arguments = v
@@ -276,14 +371,22 @@ pub fn parse_inbound(raw: &str) -> Option<LiveInbound> {
                 .map(ToString::to_string);
             Some(LiveInbound::RequiresReconnection { interaction_id: id })
         }
-        "usage.update" | "response.done" | "interaction.updated" => {
+        "usage_update"
+        | "usage.update"
+        | "response.done"
+        | "interaction.updated"
+        | "interaction.status_update"
+        | "interaction.completed"
+        | "interaction.cancelled" => {
             let input_tokens = v
                 .pointer("/usage/input_tokens")
+                .or_else(|| v.pointer("/usage/total_input_tokens"))
                 .or_else(|| v.pointer("/response/usage/input_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             let output_tokens = v
                 .pointer("/usage/output_tokens")
+                .or_else(|| v.pointer("/usage/total_output_tokens"))
                 .or_else(|| v.pointer("/response/usage/output_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
@@ -345,7 +448,12 @@ impl LiveSession {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(GeminiError::Http(format!("{status}: {text}")));
+            let detail = extract_error_message(&text);
+            return Err(GeminiError::Http(if detail.is_empty() {
+                status.to_string()
+            } else {
+                format!("{status}: {detail}")
+            }));
         }
 
         let created: Value = resp
@@ -380,18 +488,14 @@ impl LiveSession {
         auth_token: Option<&str>,
         interaction_id: String,
     ) -> Result<(Self, mpsc::UnboundedReceiver<LiveInbound>), GeminiError> {
-        let url = format!("{LIVE_WS_URL}?interaction_id={interaction_id}");
+        let url = match auth_token {
+            Some(tok) => format!("{LIVE_WS_URL}?auth_token={tok}"),
+            None => LIVE_WS_URL.to_string(),
+        };
         let mut req = url
             .into_client_request()
             .map_err(|e| GeminiError::WebSocket(e.to_string()))?;
-        if let Some(tok) = auth_token {
-            req.headers_mut().insert(
-                "Authorization",
-                format!("Bearer {tok}")
-                    .parse()
-                    .map_err(|_| GeminiError::Protocol("invalid auth token header".into()))?,
-            );
-        } else {
+        if auth_token.is_none() {
             req.headers_mut().insert(
                 "x-goog-api-key",
                 api_key
@@ -405,6 +509,15 @@ impl LiveSession {
             .map_err(|e| GeminiError::WebSocket(e.to_string()))?;
         let (mut sink, mut stream) = ws.split();
 
+        // Attach to the pre-created interaction via `interaction.connect`.
+        let connect_frame = json!({
+            "event_type": "interaction.connect",
+            "id": &interaction_id,
+        });
+        sink.send(Message::Text(connect_frame.to_string().into()))
+            .await
+            .map_err(|e| GeminiError::WebSocket(e.to_string()))?;
+
         let (out_tx, mut out_rx) = mpsc::channel::<LiveOutbound>(128);
         let (in_tx, in_rx) = mpsc::unbounded_channel::<LiveInbound>();
 
@@ -415,6 +528,8 @@ impl LiveSession {
         tokio::spawn(async move {
             while let Some(ev) = out_rx.recv().await {
                 if matches!(ev, LiveOutbound::Close) {
+                    let complete = json!({ "event_type": "interaction.complete" });
+                    let _ = sink.send(Message::Text(complete.to_string().into())).await;
                     let _ = sink.send(Message::Close(None)).await;
                     break;
                 }
@@ -428,10 +543,13 @@ impl LiveSession {
         });
 
         tokio::spawn(async move {
+            let mut transcript_sources = HashMap::new();
             while let Some(msg) = stream.next().await {
                 match msg {
                     Ok(Message::Text(txt)) => {
-                        if let Some(parsed) = parse_inbound(&txt) {
+                        if let Some(parsed) =
+                            parse_inbound_with_sources(&txt, &mut transcript_sources)
+                        {
                             let _ = in_tx.send(parsed);
                         } else {
                             debug!(payload = %txt, "ignored unrecognized live event");
@@ -489,6 +607,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_model_deserializes_hyphenated_and_aliases() {
+        assert_eq!(
+            serde_json::from_str::<LiveModel>("\"duplex-1\"").unwrap(),
+            LiveModel::Duplex1
+        );
+        assert_eq!(
+            serde_json::from_str::<LiveModel>("\"duplex1\"").unwrap(),
+            LiveModel::Duplex1
+        );
+        assert_eq!(
+            serde_json::from_str::<LiveModel>("\"gemini-live-duplex-1\"").unwrap(),
+            LiveModel::Duplex1
+        );
+        assert_eq!(
+            serde_json::from_str::<LiveModel>("\"live-1\"").unwrap(),
+            LiveModel::Live1
+        );
+        assert_eq!(
+            serde_json::to_string(&LiveModel::Duplex1).unwrap(),
+            "\"duplex-1\""
+        );
+    }
+
+    #[test]
     fn create_payload_sets_store_false_and_tools() {
         let cfg = LiveConfig {
             model: LiveModel::Duplex1,
@@ -499,22 +641,47 @@ mod tests {
         let payload = build_create_payload(&cfg);
         assert_eq!(payload["model"], MODEL_DUPLEX_1);
         assert_eq!(payload["store"], false);
-        assert_eq!(payload["input"][0]["input_mode"], "silent");
-        let decls = payload["tools"][0]["function_declarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 6);
+        assert!(payload.get("response_modalities").is_none());
+        assert_eq!(payload["input_mode"], "silent");
+        assert_eq!(payload["input"][0]["role"], "user");
+        assert_eq!(
+            payload["generation_config"]["audio_config"]["input_stream"],
+            "audio/pcm;rate=16000"
+        );
+        assert_eq!(payload["generation_config"]["thinking_level"], "medium");
+        let tools = payload["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        assert!(tools.iter().all(|t| t["type"] == "function"));
     }
 
     #[test]
     fn encodes_and_parses_live_frames() {
         let audio = encode_outbound(&LiveOutbound::AudioChunk(vec![1, 2, 3, 4])).unwrap();
-        assert_eq!(audio["type"], "input.audio.append");
+        assert_eq!(audio["event_type"], "input.audio.append");
         assert_eq!(audio["data"], B64.encode([1, 2, 3, 4]));
 
-        let parsed_audio = parse_inbound(&json!({
-            "type": "output.audio.delta",
-            "delta": B64.encode([9, 8, 7, 6])
+        let video = encode_outbound(&LiveOutbound::VideoFrame(vec![5, 6])).unwrap();
+        assert_eq!(video["event_type"], "input.video.append");
+        assert_eq!(video["mime_type"], "image/jpeg");
+
+        let tool_res = encode_outbound(&LiveOutbound::ToolResult {
+            call_id: "c-1".into(),
+            name: "get_status".into(),
+            output: json!({ "ok": true }),
+            is_error: false,
         })
-        .to_string());
+        .unwrap();
+        assert_eq!(tool_res["event_type"], "function_result");
+        assert_eq!(tool_res["name"], "get_status");
+        assert_eq!(tool_res["is_error"], false);
+
+        let parsed_audio = parse_inbound(
+            &json!({
+                "event_type": "output.audio.append",
+                "data": B64.encode([9, 8, 7, 6])
+            })
+            .to_string(),
+        );
         assert_eq!(
             parsed_audio,
             Some(LiveInbound::AudioDelta {
@@ -522,13 +689,50 @@ mod tests {
             })
         );
 
-        let parsed_tool = parse_inbound(&json!({
-            "type": "tool.call",
-            "call_id": "c-1",
-            "name": "get_status",
-            "arguments": {}
-        })
-        .to_string());
+        let mut sources = HashMap::new();
+        assert_eq!(
+            parse_inbound_with_sources(
+                &json!({
+                    "event_type": "output.transcript.start",
+                    "transcript_id": "t-1",
+                    "source": "user"
+                })
+                .to_string(),
+                &mut sources,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_inbound_with_sources(
+                &json!({
+                    "event_type": "output.transcript.delta",
+                    "transcript_id": "t-1",
+                    "text": "hello",
+                    "transcription_type": "final"
+                })
+                .to_string(),
+                &mut sources,
+            ),
+            Some(LiveInbound::UserTranscript {
+                text: "hello".into(),
+                is_final: true
+            })
+        );
+
+        assert_eq!(
+            parse_inbound(&json!({ "event_type": "output.interrupted" }).to_string()),
+            Some(LiveInbound::Interrupted)
+        );
+
+        let parsed_tool = parse_inbound(
+            &json!({
+                "event_type": "function_call",
+                "call_id": "c-1",
+                "name": "get_status",
+                "arguments": {}
+            })
+            .to_string(),
+        );
         assert_eq!(
             parsed_tool,
             Some(LiveInbound::ToolCall {
@@ -538,11 +742,13 @@ mod tests {
             })
         );
 
-        let parsed_reconn = parse_inbound(&json!({
-            "type": "interaction.requires_reconnection",
-            "interaction_id": "int-42"
-        })
-        .to_string());
+        let parsed_reconn = parse_inbound(
+            &json!({
+                "event_type": "interaction.requires_reconnection",
+                "interaction_id": "int-42"
+            })
+            .to_string(),
+        );
         assert_eq!(
             parsed_reconn,
             Some(LiveInbound::RequiresReconnection {

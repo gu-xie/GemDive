@@ -1,3 +1,4 @@
+mod drag;
 mod keychain;
 mod live_bridge;
 
@@ -323,7 +324,7 @@ fn try_start_monitor(
         }
     }) {
         Ok(mon) => {
-            info!("global CGEventTap takeover monitor started");
+            info!(active = mon.is_active(), "global CGEventTap takeover monitor started");
             Some(mon)
         }
         Err(err) => {
@@ -535,7 +536,9 @@ fn refresh_permissions(state: State<'_, AppState>) {
     state.handle.send(Event::UpdatePermissions(perms));
     if perms.accessibility {
         let mut guard = state.monitor.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
+        let needs_upgrade = guard.as_ref().is_none_or(|m| !m.is_active());
+        if needs_upgrade {
+            *guard = None;
             *guard = try_start_monitor(&state.handle, &state.live, &state.acp, &state.acp_ui);
         }
     }
@@ -588,6 +591,58 @@ fn open_privacy_settings(pane: String) -> Result<(), String> {
         let _ = url;
     }
     Ok(())
+}
+
+#[tauri::command]
+fn show_permission_helper(app: AppHandle, pane: String) -> Result<(), String> {
+    let normalized = match pane.as_str() {
+        "accessibility" | "screen" => pane,
+        _ => return Err("Unsupported permission helper pane".into()),
+    };
+    let Some(win) = app.get_webview_window("perm-helper") else {
+        return Err("Permission helper window unavailable".into());
+    };
+    const HELPER_W: f64 = 328.0;
+    const HELPER_H: f64 = 166.0;
+    let (mon_x, mon_y, mon_h) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let s = m.scale_factor().max(1.0);
+            let wa = m.work_area();
+            (
+                wa.position.x as f64 / s,
+                wa.position.y as f64 / s,
+                wa.size.height as f64 / s,
+            )
+        })
+        .unwrap_or((0.0, 25.0, 860.0));
+    let _ = win.set_size(LogicalSize::new(HELPER_W, HELPER_H));
+    let _ = win.set_position(LogicalPosition::new(
+        mon_x + 28.0,
+        mon_y + ((mon_h - HELPER_H) / 2.0).max(24.0),
+    ));
+    let _ = win.emit("gemdive://perm-helper-pane", normalized);
+    let _ = win.show();
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_permission_helper(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("perm-helper") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn start_app_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    drag::start_app_drag(&window)
+}
+
+#[tauri::command]
+fn reveal_app_in_finder() -> Result<(), String> {
+    drag::reveal_in_finder()
 }
 
 #[tauri::command]
@@ -1423,6 +1478,30 @@ fn build_windows(
         let _ = onboarding.set_focus();
     }
 
+    // Floating drag-app-to-permissions helper shown beside System Settings.
+    let perm_helper = WebviewWindowBuilder::new(
+        app,
+        "perm-helper",
+        WebviewUrl::App("perm-helper.html".into()),
+    )
+    .title("GemDive · Drag to Permissions")
+    .inner_size(328.0, 166.0)
+    .transparent(true)
+    .decorations(false)
+    .shadow(false)
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .build()?;
+    let helper_ref = perm_helper.clone();
+    perm_helper.on_window_event(move |ev| {
+        if let WindowEvent::CloseRequested { api, .. } = ev {
+            api.prevent_close();
+            let _ = helper_ref.hide();
+        }
+    });
+
     Ok(())
 }
 
@@ -1593,6 +1672,10 @@ pub fn run() {
             request_screen_recording,
             request_microphone,
             open_privacy_settings,
+            show_permission_helper,
+            hide_permission_helper,
+            start_app_drag,
+            reveal_app_in_finder,
             open_external_url,
             open_onboarding,
             hide_onboarding,

@@ -1196,15 +1196,18 @@ dependencies = [
 
 [[package]]
 name = "gemdive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
+ "core-foundation",
  "gemdive-acp",
  "gemdive-audio",
  "gemdive-capture",
  "gemdive-core",
  "gemdive-gemini",
  "gemdive-input",
+ "objc2",
+ "objc2-core-foundation",
  "security-framework",
  "serde",
  "serde_json",
@@ -1218,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-acp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1228,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "gemdive-core",
@@ -1239,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "core-foundation",
  "core-graphics",
@@ -1253,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1264,7 +1267,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-gemini"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1279,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-input"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "block2",
  "core-foundation",
@@ -2336,7 +2339,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
  "dispatch2",
+ "libc",
  "objc2",
 ]
 

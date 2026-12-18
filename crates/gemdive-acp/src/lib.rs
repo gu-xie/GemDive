@@ -50,14 +50,51 @@ pub enum AcpEvent {
     Exited(Option<i32>),
 }
 
-/// Checks whether the official `agy` binary is available on `PATH`.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves the official `agy` binary from `PATH` or common macOS install
+/// locations (GUI `.app` bundles launched from Finder have a minimal `PATH`).
+pub fn resolve_agy_binary() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("agy");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut fallbacks: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin/agy"),
+        PathBuf::from("/usr/local/bin/agy"),
+        PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        fallbacks.insert(0, home.join(".local/bin/agy"));
+        fallbacks.push(home.join(".cargo/bin/agy"));
+    }
+    fallbacks.into_iter().find(|p| is_executable_file(p))
+}
+
+/// Checks whether the official `agy` binary is available.
 pub fn is_agy_installed() -> bool {
-    std::process::Command::new("which")
-        .arg("agy")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    resolve_agy_binary().is_some()
 }
 
 /// Validates and canonicalizes the restricted workspace directory for a child
@@ -149,11 +186,11 @@ impl AcpSession {
         revision: u64,
     ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>), AcpError> {
         let workspace = validate_workspace(workspace)?;
-        if !is_agy_installed() {
+        let Some(agy_bin) = resolve_agy_binary() else {
             return Err(AcpError::Unavailable);
-        }
+        };
 
-        let mut child = Command::new("agy")
+        let mut child = Command::new(agy_bin)
             .arg("acp")
             .current_dir(&workspace)
             .stdin(Stdio::piped())
@@ -195,7 +232,7 @@ impl AcpSession {
                     "desktopInput": false,
                     "externalWrites": false,
                 },
-                "clientInfo": { "name": "GemDive", "version": "0.1.0" }
+                "clientInfo": { "name": "GemDive", "version": "0.1.1" }
             }),
         ))
         .await?;

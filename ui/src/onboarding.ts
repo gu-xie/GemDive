@@ -1,5 +1,6 @@
 import "./onboarding.css";
 import brandWhite from "@brand/svg/gemdive-white.svg";
+import appIconPng from "@brand/icons/app-128.png";
 import { bridge, subscribeSnapshot } from "./bridge";
 import type { ApiKeyStatus, TaskSnapshot } from "./types";
 
@@ -46,7 +47,13 @@ const screenOk = document.getElementById("screenOk")!;
 const micGrantBtn = document.getElementById("micGrantBtn") as HTMLButtonElement;
 const micSettingsBtn = document.getElementById("micSettingsBtn") as HTMLButtonElement;
 const micOk = document.getElementById("micOk")!;
+const dragHelperBar = document.getElementById("dragHelperBar")!;
+const dragHelperIcon = document.getElementById("dragHelperIcon") as HTMLImageElement;
+const pinDragHelperBtn = document.getElementById("pinDragHelperBtn") as HTMLButtonElement;
+const revealFinderBtn = document.getElementById("revealFinderBtn") as HTMLButtonElement;
 const permSummary = document.getElementById("permSummary")!;
+
+dragHelperIcon.src = appIconPng;
 
 // Step 3 elements
 const summaryGrid = document.getElementById("summaryGrid")!;
@@ -114,6 +121,11 @@ function renderPermissions(): void {
   micOk.hidden = !microphone;
 
   const count = [accessibility, screenRecording, microphone].filter(Boolean).length;
+  dragHelperBar.hidden = accessibility && screenRecording;
+  if (count === 3) {
+    stopPermPolling();
+    void bridge.hidePermissionHelper();
+  }
   permSummary.textContent =
     count === 3
       ? "✓ All 3 permissions granted."
@@ -348,12 +360,27 @@ axGrantBtn.addEventListener("click", async () => {
 });
 axSettingsBtn.addEventListener("click", () => {
   void bridge.openPrivacySettings("accessibility");
+  void bridge.showPermissionHelper("accessibility");
 });
 screenGrantBtn.addEventListener("click", async () => {
   await bridge.requestScreenRecording();
 });
 screenSettingsBtn.addEventListener("click", () => {
   void bridge.openPrivacySettings("screen");
+  void bridge.showPermissionHelper("screen");
+});
+dragHelperIcon.addEventListener("dragstart", (e) => {
+  e.preventDefault();
+  void bridge.startAppDrag().catch(() => {
+    void bridge.revealAppInFinder();
+  });
+});
+pinDragHelperBtn.addEventListener("click", () => {
+  const pane = latestSnap?.permissions.accessibility ? "screen" : "accessibility";
+  void bridge.showPermissionHelper(pane);
+});
+revealFinderBtn.addEventListener("click", () => {
+  void bridge.revealAppInFinder();
 });
 micGrantBtn.addEventListener("click", async () => {
   await bridge.requestMicrophone();
@@ -383,7 +410,13 @@ testLiveBtn.addEventListener("click", async () => {
   }
 });
 
-window.addEventListener("blur", stopPermPolling);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopPermPolling();
+  } else if (currentStep === 1) {
+    startPermPolling();
+  }
+});
 window.addEventListener("focus", () => {
   void refreshKey();
   void bridge.refreshPermissions();

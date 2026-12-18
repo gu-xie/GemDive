@@ -381,6 +381,9 @@ impl LiveRuntime {
                             LiveInbound::AudioDelta { pcm24k_le } => {
                                 playback.push_pcm24k_le(&pcm24k_le);
                             }
+                            LiveInbound::Interrupted => {
+                                runtime.flush_audio();
+                            }
                             LiveInbound::UserTranscript { text, is_final } => {
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
                                 if is_final {
@@ -396,7 +399,13 @@ impl LiveRuntime {
                             }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let out = handle_tool_call(&handle, &name, &arguments);
-                                session.try_send(LiveOutbound::ToolResult { call_id, output: out });
+                                let is_error = out.get("error").is_some();
+                                session.try_send(LiveOutbound::ToolResult {
+                                    call_id,
+                                    name,
+                                    output: out,
+                                    is_error,
+                                });
                             }
                             LiveInbound::RequiresReconnection { interaction_id } => {
                                 // Freeze work without restoring execution grants;

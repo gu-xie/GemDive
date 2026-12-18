@@ -34,12 +34,34 @@ pub enum GeminiError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum ModelRole {
+    #[serde(rename = "live-duplex-1", alias = "live-duplex1")]
     LiveDuplex1,
+    #[serde(rename = "live-1", alias = "live1")]
     Live1,
+    #[serde(rename = "decision-2", alias = "decision2")]
     Decision2,
+    #[serde(rename = "hydrogen-4", alias = "hydrogen4")]
     Hydrogen4,
+}
+
+/// Extracts a concise, human-readable message from a Gemini REST error body.
+pub fn extract_error_message(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(msg) = v
+            .pointer("/error/message")
+            .or_else(|| v.get("message"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return msg.trim().to_string();
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.len() > 200 {
+        format!("{}…", &trimmed[..200])
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Cumulative usage delta recorded by interaction or request ID.

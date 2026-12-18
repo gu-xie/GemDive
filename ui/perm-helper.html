@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GemDive · Drag to Permissions</title>
+  </head>
+  <body>
+    <div class="card" id="helperCard">
+      <header class="head" data-tauri-drag-region>
+        <div class="head-left" data-tauri-drag-region>
+          <span class="dot" id="statusDot"></span>
+          <span class="mono pane-pill" id="paneLabel" data-tauri-drag-region>Accessibility</span>
+        </div>
+        <button class="close-btn" id="closeBtn" type="button" aria-label="Close helper">×</button>
+      </header>
+
+      <div class="body">
+        <div
+          class="drag-tile"
+          id="dragTile"
+          draggable="true"
+          role="button"
+          tabindex="0"
+          aria-label="Drag GemDive app icon into System Settings"
+          title="Drag into System Settings"
+        >
+          <img id="appIcon" alt="GemDive" width="44" height="44" draggable="false" />
+          <span class="mono drag-cap">Drag me</span>
+        </div>
+
+        <div class="arrow" aria-hidden="true">→</div>
+
+        <div class="copy">
+          <strong id="headline">Drop into System Settings</strong>
+          <small id="subcopy">Drag the icon into the Accessibility list, then toggle it on.</small>
+        </div>
+      </div>
+
+      <footer class="foot">
+        <span class="mono status-text" id="statusText" role="status">Waiting…</span>
+        <button class="finder-btn" id="finderBtn" type="button">Show in Finder</button>
+      </footer>
+    </div>
+    <script type="module" src="/src/perm-helper.ts"></script>
+  </body>
+</html>

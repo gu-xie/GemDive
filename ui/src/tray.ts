@@ -29,9 +29,10 @@ const modeButtons = Array.from(
 let isConnected = false;
 let confirmClearTimer: number | null = null;
 
-function setToolStatus(text: string): void {
+function setToolStatus(text: string, isError = false): void {
   toolStatus.textContent = text;
   toolStatus.title = text;
+  toolStatus.classList.toggle("err", isError);
 }
 
 async function refreshUsage(): Promise<void> {
@@ -91,6 +92,8 @@ function render(snap: TaskSnapshot): void {
   acpCancelBtn.hidden = !snap.acpRunning;
   if (snap.acpStatusText && snap.acpRunning) {
     setToolStatus(`ACP: ${snap.acpStatusText}`);
+  } else if (snap.liveError && !snap.liveConnected && !toolStatus.textContent) {
+    setToolStatus(snap.liveError, true);
   }
 
   devPanel.hidden = !snap.devMode;
@@ -105,14 +108,14 @@ for (const btn of modeButtons) {
 liveToggleBtn.addEventListener("click", async () => {
   if (isConnected) {
     await bridge.disconnectLive();
-    toolStatus.textContent = "Disconnected";
+    setToolStatus("Disconnected");
   } else {
-    toolStatus.textContent = "Connecting to Duplex 1…";
+    setToolStatus("Connecting to Duplex 1…");
     try {
       const id = await bridge.connectLive("duplex-1");
-      toolStatus.textContent = `Connected (${id.slice(0, 12)})`;
+      setToolStatus(`Connected (${id.slice(0, 12)})`);
     } catch (err) {
-      toolStatus.textContent = String(err);
+      setToolStatus(String(err), true);
     }
   }
 });
@@ -121,13 +124,13 @@ hydrogenForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const goal = hydrogenGoal.value.trim();
   if (!goal) return;
-  toolStatus.textContent = "Planning with Hydrogen…";
+  setToolStatus("Planning with Hydrogen…");
   try {
     const count = await bridge.escalateHydrogen(goal);
     hydrogenGoal.value = "";
-    toolStatus.textContent = `Queued ${count} Hydrogen step(s)`;
+    setToolStatus(`Queued ${count} Hydrogen step(s)`);
   } catch (err) {
-    toolStatus.textContent = String(err);
+    setToolStatus(String(err), true);
   }
 });
 
@@ -135,19 +138,19 @@ acpForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const ws = acpWorkspace.value.trim();
   if (!ws) return;
-  toolStatus.textContent = "Starting agy acp…";
+  setToolStatus("Starting agy acp…");
   try {
     await bridge.delegateCodingTask(ws, "Inspect workspace and await instructions.");
     acpWorkspace.value = "";
-    toolStatus.textContent = "ACP session started";
+    setToolStatus("ACP session started");
   } catch (err) {
-    toolStatus.textContent = String(err);
+    setToolStatus(String(err), true);
   }
 });
 
 acpCancelBtn.addEventListener("click", async () => {
   await bridge.cancelCodingTask();
-  toolStatus.textContent = "ACP: Cancellation pending…";
+  setToolStatus("ACP: Cancellation pending…");
 });
 
 clearMemBtn.addEventListener("click", async () => {

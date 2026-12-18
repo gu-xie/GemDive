@@ -29,6 +29,11 @@ export const bridge = {
   requestMicrophone: () => invoke<boolean>("request_microphone"),
   openPrivacySettings: (pane: "accessibility" | "screen" | "microphone") =>
     invoke<void>("open_privacy_settings", { pane }),
+  showPermissionHelper: (pane: "accessibility" | "screen") =>
+    invoke<void>("show_permission_helper", { pane }),
+  hidePermissionHelper: () => invoke<void>("hide_permission_helper"),
+  startAppDrag: () => invoke<void>("start_app_drag"),
+  revealAppInFinder: () => invoke<void>("reveal_app_in_finder"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   openOnboarding: () => invoke<void>("open_onboarding"),
   hideOnboarding: () => invoke<void>("hide_onboarding"),

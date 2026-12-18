@@ -1,0 +1,210 @@
+@import "./tokens.css";
+
+body {
+  padding: 10px;
+  height: 100vh;
+}
+
+.card {
+  height: 100%;
+  background:
+    linear-gradient(135deg, rgba(22, 75, 255, 0.28) 0%, transparent 48%),
+    linear-gradient(315deg, rgba(67, 240, 247, 0.14) 0%, transparent 44%),
+    rgba(10, 18, 48, 0.96);
+  color: var(--gd-dock-ink);
+  border-radius: 14px;
+  border: 1px solid rgba(67, 240, 247, 0.38);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  box-shadow: 0 16px 36px rgba(4, 9, 28, 0.62);
+}
+
+.card.granted {
+  border-color: rgba(46, 229, 157, 0.6);
+  background:
+    linear-gradient(135deg, rgba(46, 229, 157, 0.22) 0%, transparent 55%),
+    rgba(10, 18, 48, 0.96);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: grab;
+}
+
+.head:active {
+  cursor: grabbing;
+}
+
+.head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gd-accent);
+  box-shadow: 0 0 8px rgba(67, 240, 247, 0.7);
+}
+
+.card.granted .dot {
+  background: var(--gd-ok);
+  box-shadow: 0 0 8px rgba(46, 229, 157, 0.75);
+}
+
+.pane-pill {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--gd-accent);
+}
+
+.card.granted .pane-pill {
+  color: var(--gd-ok);
+}
+
+.close-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--gd-dock-muted);
+}
+
+.close-btn:hover {
+  background: rgba(241, 247, 255, 0.12);
+  color: var(--gd-dock-ink);
+}
+
+.body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.drag-tile {
+  width: 68px;
+  height: 68px;
+  flex-shrink: 0;
+  border-radius: 12px;
+  border: 1.5px dashed rgba(67, 240, 247, 0.58);
+  background: rgba(22, 75, 255, 0.18);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: grab;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.drag-tile:hover {
+  transform: translateY(-1px);
+  border-color: var(--gd-accent);
+  background: rgba(22, 75, 255, 0.3);
+}
+
+.drag-tile:active {
+  cursor: grabbing;
+  transform: scale(0.96);
+}
+
+.card.granted .drag-tile {
+  border-style: solid;
+  border-color: rgba(46, 229, 157, 0.55);
+  background: rgba(46, 229, 157, 0.14);
+}
+
+.drag-cap {
+  font-size: 8.5px;
+  color: var(--gd-accent);
+  letter-spacing: 0.03em;
+}
+
+.card.granted .drag-cap {
+  color: var(--gd-ok);
+}
+
+.arrow {
+  font-size: 18px;
+  color: var(--gd-accent);
+  font-weight: 600;
+  flex-shrink: 0;
+  animation: nudge 1.4s ease-in-out infinite;
+}
+
+.card.granted .arrow {
+  animation: none;
+  color: var(--gd-ok);
+}
+
+@keyframes nudge {
+  0%, 100% { transform: translateX(0); opacity: 0.55; }
+  50% { transform: translateX(4px); opacity: 1; }
+}
+
+.copy {
+  min-width: 0;
+}
+
+.copy strong {
+  display: block;
+  font-size: 12px;
+  line-height: 1.25;
+  margin-bottom: 2px;
+}
+
+.copy small {
+  display: block;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--gd-dock-muted);
+}
+
+.foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(241, 247, 255, 0.1);
+}
+
+.status-text {
+  font-size: 9.5px;
+  color: var(--gd-dock-muted);
+}
+
+.card.granted .status-text {
+  color: var(--gd-ok);
+  font-weight: 600;
+}
+
+.finder-btn {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(241, 247, 255, 0.1);
+  color: var(--gd-dock-ink);
+}
+
+.finder-btn:hover {
+  background: rgba(241, 247, 255, 0.18);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arrow { animation: none; }
+}
