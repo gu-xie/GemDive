@@ -2,6 +2,15 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.12]
+
+### Capture and Do-mode latency
+- Added a persistent macOS `ScreenCaptureKit` (`SCStream`) capture bridge that runs event-driven at up to 15 FPS with GPU-side scaling to `1024 px` (encoding to JPEG in ~3.6 ms), `queueDepth = 3`, and `showsCursor = NO`. Switching displays updates the stream filter and configuration in place, and shutdown drains the output queue synchronously before dropping callback state.
+- Added `FrameCache::wait_for_new` so post-click verification and `switch_screen` await the next composited `SCStream` frame (~16–33 ms) instead of spawning `/usr/sbin/screencapture`, with automatic fallback to `capture_display` whenever the stream is unavailable. The 1 FPS Live capture loop reuses the latest `SCStream` frame while active.
+- Added a fast local Do-mode action path (`parse_fast_do_action`) for short, unambiguous directional and navigation commands (`up`, `down`, `left`, `right`, `space`, plus existing local actions) strictly while an approved Do task is actively running with `gate_open == true`.
+- Added an `85 ms` stabilization delay on provisional (non-final) ASR transcript deltas so fast commands dispatch before turn completion while any revised delta (e.g. `"up"` → `"up to you"`) cancels the timer.
+- Added canonical `action_fingerprint` deduplication (single-consume `2.5 s` TTL) so a duplicate `request_step` emitted by Gemini Live for an already-executed local fast-path action returns `{ ok: true, silent: true, deduplicated: true }` without double-firing.
+
 ## [0.1.11]
 
 ### Do-mode latency and responsiveness
