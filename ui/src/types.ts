@@ -174,3 +174,16 @@ export interface TelemetrySnapshot {
   stats: CategoryStats[];
   events: TelemetryEvent[];
 }
+
+export interface UpdateInfo {
+  version: string;
+  currentVersion: string;
+  date: string | null;
+  notes: string;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
+  done: boolean;
+}

@@ -9,8 +9,12 @@
     <div class="popover">
       <header class="pop-head">
         <img id="brandLogo" alt="GemDive" height="18" />
-        <span class="mono version">v0.1.1 · Rust</span>
+        <span class="mono version" id="trayVersion">v0.1.2 · Rust</span>
       </header>
+
+      <button class="update-banner mono" id="updateBanner" type="button" hidden>
+        ↑ Update available · View release notes
+      </button>
 
       <div class="seg" role="group" aria-label="Assistant mode">
         <button data-mode="talk" type="button">Talk</button>

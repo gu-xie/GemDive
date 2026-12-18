@@ -10,7 +10,7 @@
       <header class="top">
         <div class="brand-wrap">
           <img id="settingsLogo" alt="GemDive" height="20" />
-          <span class="mono sub-tag">v0.1.1</span>
+          <span class="mono sub-tag" id="settingsVersion">v0.1.2</span>
         </div>
         <nav class="tabs" role="tablist" aria-label="Settings sections">
           <button class="tab" data-tab="general" role="tab" aria-selected="true" type="button">
@@ -72,6 +72,32 @@
                 <small>Re-open the setup wizard to update your Gemini API key or drag GemDive into System Settings.</small>
               </div>
               <button class="btn-secondary" id="openSetupBtn" type="button">Open Setup…</button>
+            </div>
+          </div>
+
+          <div class="group" id="updatesGroup">
+            <div class="row">
+              <div class="copy">
+                <strong>Software updates</strong>
+                <small class="mono" id="updateStatus">Installed: v0.1.2</small>
+              </div>
+              <button class="btn-secondary" id="checkUpdateBtn" type="button">Check for updates</button>
+            </div>
+            <div class="update-box" id="updateBox" hidden>
+              <div class="update-head">
+                <strong id="updateTitle">GemDive v0.0.0</strong>
+                <span class="mono update-date" id="updateDate"></span>
+              </div>
+              <div class="release-notes" id="releaseNotes"></div>
+              <div class="progress-wrap" id="updateProgressWrap" hidden>
+                <div class="progress-bar" id="updateProgressBar"></div>
+              </div>
+              <div class="update-actions">
+                <button class="btn-primary-sm" id="installUpdateBtn" type="button">
+                  Download &amp; restart
+                </button>
+                <span class="mono update-meta" id="updateMeta"></span>
+              </div>
             </div>
           </div>
         </section>

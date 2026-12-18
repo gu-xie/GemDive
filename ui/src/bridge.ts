@@ -9,6 +9,7 @@ import type {
   OverlayVisualState,
   TaskSnapshot,
   TelemetrySnapshot,
+  UpdateInfo,
   VerifyKeyResult,
 } from "./types";
 
@@ -48,6 +49,10 @@ export const bridge = {
   clearTelemetry: () => invoke<void>("clear_telemetry"),
   setDockPinned: (pinned: boolean) => invoke<void>("set_dock_pinned", { pinned }),
   dismissDock: () => invoke<void>("dismiss_dock"),
+  getAppVersion: () => invoke<string>("get_app_version"),
+  getPendingUpdate: () => invoke<UpdateInfo | null>("get_pending_update"),
+  checkForUpdate: () => invoke<UpdateInfo | null>("check_for_update"),
+  installUpdate: () => invoke<void>("install_update"),
   quitApp: () => invoke<void>("quit_app"),
   connectLive: (model?: LiveModelId) =>
     invoke<string>("connect_live", { model }),

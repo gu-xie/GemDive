@@ -2,7 +2,14 @@ import "./settings.css";
 import { listen } from "@tauri-apps/api/event";
 import brandWhite from "@brand/svg/gemdive-white.svg";
 import { bridge } from "./bridge";
-import type { AppSettings, HotkeyMode, LiveModelId, TelemetrySnapshot } from "./types";
+import type {
+  AppSettings,
+  HotkeyMode,
+  LiveModelId,
+  TelemetrySnapshot,
+  UpdateInfo,
+  UpdateProgress,
+} from "./types";
 
 const VOICES: Array<[string, string]> = [
   ["Fola", "Default · Natural"],
@@ -63,6 +70,18 @@ const saveNote = document.getElementById("saveNote")!;
 const telUsage = document.getElementById("telUsage")!;
 const statsGrid = document.getElementById("statsGrid")!;
 const logBody = document.getElementById("logBody")!;
+
+const settingsVersion = document.getElementById("settingsVersion")!;
+const updateStatus = document.getElementById("updateStatus")!;
+const checkUpdateBtn = document.getElementById("checkUpdateBtn") as HTMLButtonElement;
+const updateBox = document.getElementById("updateBox")!;
+const updateTitle = document.getElementById("updateTitle")!;
+const updateDate = document.getElementById("updateDate")!;
+const releaseNotes = document.getElementById("releaseNotes")!;
+const updateProgressWrap = document.getElementById("updateProgressWrap")!;
+const updateProgressBar = document.getElementById("updateProgressBar")!;
+const installUpdateBtn = document.getElementById("installUpdateBtn") as HTMLButtonElement;
+const updateMeta = document.getElementById("updateMeta")!;
 
 for (const [name, trait] of VOICES) {
   const opt = document.createElement("option");
@@ -317,9 +336,119 @@ document.getElementById("copyTelBtn")?.addEventListener("click", async () => {
   }, 1500);
 });
 
+function renderReleaseNotes(markdown: string): void {
+  const nodes: HTMLElement[] = [];
+  let list: HTMLUListElement | null = null;
+  const flushList = () => {
+    if (list) {
+      nodes.push(list);
+      list = null;
+    }
+  };
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+    if (line.startsWith("### ") || line.startsWith("## ")) {
+      flushList();
+      const h = document.createElement("h4");
+      h.textContent = line.replace(/^#{2,3}\s+/, "");
+      nodes.push(h);
+    } else if (line.startsWith("- ") || line.startsWith("* ")) {
+      if (!list) list = document.createElement("ul");
+      const li = document.createElement("li");
+      li.textContent = line.slice(2).replace(/\*\*/g, "").replace(/`/g, "");
+      list.appendChild(li);
+    } else {
+      flushList();
+      const p = document.createElement("p");
+      p.textContent = line.replace(/\*\*/g, "").replace(/`/g, "");
+      nodes.push(p);
+    }
+  }
+  flushList();
+  releaseNotes.replaceChildren(...nodes);
+}
+
+let installedVersion = "0.1.2";
+
+function renderUpdate(info: UpdateInfo | null): void {
+  if (!info) {
+    updateBox.hidden = true;
+    return;
+  }
+  updateStatus.textContent = `Update available: v${info.version} (installed v${info.currentVersion})`;
+  updateTitle.textContent = `GemDive v${info.version}`;
+  updateDate.textContent = info.date ? info.date.slice(0, 10) : "";
+  renderReleaseNotes(info.notes);
+  updateBox.hidden = false;
+}
+
+checkUpdateBtn.addEventListener("click", async () => {
+  checkUpdateBtn.disabled = true;
+  checkUpdateBtn.textContent = "Checking…";
+  updateStatus.textContent = "Checking GitHub Releases…";
+  try {
+    const info = await bridge.checkForUpdate();
+    if (info) {
+      renderUpdate(info);
+    } else {
+      updateBox.hidden = true;
+      updateStatus.textContent = `Up to date (v${installedVersion})`;
+    }
+  } catch (err) {
+    updateStatus.textContent = `Update check failed: ${String(err)}`;
+  } finally {
+    checkUpdateBtn.disabled = false;
+    checkUpdateBtn.textContent = "Check for updates";
+  }
+});
+
+installUpdateBtn.addEventListener("click", async () => {
+  installUpdateBtn.disabled = true;
+  checkUpdateBtn.disabled = true;
+  installUpdateBtn.textContent = "Downloading…";
+  updateProgressWrap.hidden = false;
+  updateProgressBar.style.width = "8%";
+  updateMeta.textContent = "Starting download…";
+  try {
+    await bridge.installUpdate();
+  } catch (err) {
+    installUpdateBtn.disabled = false;
+    checkUpdateBtn.disabled = false;
+    installUpdateBtn.textContent = "Download & restart";
+    updateMeta.textContent = String(err);
+  }
+});
+
+void listen<UpdateInfo>("gemdive://update-available", (ev) => renderUpdate(ev.payload));
+void listen<UpdateProgress>("gemdive://update-progress", (ev) => {
+  const { downloaded, total, done } = ev.payload;
+  if (done) {
+    updateProgressBar.style.width = "100%";
+    updateMeta.textContent = "Installing and restarting…";
+    return;
+  }
+  if (total && total > 0) {
+    const pct = Math.min(100, Math.round((downloaded / total) * 100));
+    updateProgressBar.style.width = `${pct}%`;
+    updateMeta.textContent = `${pct}% (${(downloaded / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB)`;
+  } else {
+    updateMeta.textContent = `${(downloaded / 1048576).toFixed(1)} MB downloaded…`;
+  }
+});
+
 void listen<string>("gemdive://settings-tab", (ev) => selectTab(ev.payload));
 void listen<AppSettings>("gemdive://settings", (ev) => renderSettings(ev.payload));
 void listen<TelemetrySnapshot>("gemdive://telemetry", (ev) => renderTelemetry(ev.payload));
 
+void bridge.getAppVersion().then((v) => {
+  installedVersion = v;
+  settingsVersion.textContent = `v${v}`;
+  updateStatus.textContent = `Installed: v${v}`;
+}).catch(() => {});
+void bridge.getPendingUpdate().then(renderUpdate).catch(() => {});
 void bridge.getSettings().then(renderSettings);
 void refreshTelemetry();
