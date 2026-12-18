@@ -570,6 +570,41 @@ impl CommandHandler for ShellHandler {
             // can await the very next composited frame (~16-33 ms) instead of
             // spawning `/usr/sbin/screencapture`.
             let pre_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
+            // Guard against accidental macOS "Click wallpaper to reveal desktop"
+            // triggers, and snapshot visible normal windows so we can recover if
+            // Show Desktop activates anyway.
+            let click_display = match &proposal.action {
+                ActionKind::Click { at } | ActionKind::DoubleClick { at } => {
+                    let disp = display_containing_point(*at)
+                        .map(|d| d.bounds)
+                        .or_else(|| resolve_display_rect(&app, active_display));
+                    if gemdive_input::is_wallpaper_click(
+                        *at,
+                        disp,
+                        &proposal.label,
+                        &proposal.expected_result,
+                    ) {
+                        warn!(%step_id, label = %proposal.label, "blocked click on empty desktop wallpaper");
+                        let state = app.state::<AppState>();
+                        record_telemetry(
+                            &app,
+                            &state.telemetry,
+                            "desktop_safety",
+                            "Blocked wallpaper click",
+                            Some(t_disp.elapsed().as_millis() as u64),
+                            false,
+                            Some(proposal.label.clone()),
+                        );
+                        if !stale() {
+                            handle.interrupt_now(InterruptReason::TargetShifted);
+                        }
+                        return;
+                    }
+                    disp.map(gemdive_input::capture_desktop_snapshot)
+                }
+                _ => None,
+            };
+
             // Actuate strictly once — never blind retry.
             let mut last_cursor = None;
             let exec_res = driver.execute_with_cursor(epoch, &proposal.action, |pt| {
@@ -671,6 +706,38 @@ impl CommandHandler for ShellHandler {
                     }
                     if stale() {
                         return;
+                    }
+                    if let Some(before_desktop) = click_display {
+                        let after_desktop =
+                            gemdive_input::capture_desktop_snapshot(before_desktop.display);
+                        if gemdive_input::did_trigger_show_desktop(&before_desktop, &after_desktop)
+                        {
+                            let recovered =
+                                gemdive_input::recover_from_show_desktop(&before_desktop);
+                            warn!(
+                                %step_id,
+                                recovered,
+                                "macOS Show Desktop detected after click; attempted recovery"
+                            );
+                            let state = app.state::<AppState>();
+                            record_telemetry(
+                                &app,
+                                &state.telemetry,
+                                "desktop_safety",
+                                if recovered {
+                                    "Recovered from Show Desktop"
+                                } else {
+                                    "Show Desktop detected"
+                                },
+                                Some(t_disp.elapsed().as_millis() as u64),
+                                recovered,
+                                Some(proposal.label.clone()),
+                            );
+                            if !stale() {
+                                handle.interrupt_now(InterruptReason::TargetShifted);
+                            }
+                            return;
+                        }
                     }
                     if !observed {
                         handle.interrupt_now(InterruptReason::VerificationFailed);
@@ -2328,8 +2395,48 @@ pub(crate) fn launch_app(raw: &str) -> Result<String, String> {
     Ok(resolved)
 }
 
+/// On multi-monitor setups, checks where `app_name` is actually visible (polling
+/// briefly for newly launched apps) and switches GemDive's active display if the
+/// app lives on a different monitor than the currently shared one.
+pub(crate) fn follow_app_display(
+    app: &AppHandle,
+    app_name: &str,
+    attempts: usize,
+    delay_ms: u64,
+) -> Option<gemdive_capture::DisplayInfo> {
+    let displays = gemdive_capture::list_displays();
+    if displays.len() <= 1 {
+        return None;
+    }
+    let rects: Vec<(u32, gemdive_core::Rect)> = displays.iter().map(|d| (d.id, d.bounds)).collect();
+    let current = app
+        .try_state::<AppState>()
+        .and_then(|s| s.live.active_display_option())
+        .or_else(|| displays.iter().find(|d| d.is_main).map(|d| d.id));
+    for i in 0..attempts.max(1) {
+        if let Some(did) = gemdive_input::locate_app_display(app_name, &rects) {
+            if current != Some(did) {
+                if let Some(info) = displays.iter().find(|d| d.id == did).cloned() {
+                    select_display(app, did);
+                    return Some(info);
+                }
+            } else {
+                return None;
+            }
+        }
+        if i + 1 < attempts.max(1) && delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    None
+}
+
 #[tauri::command]
-fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, String> {
+fn run_local_command(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<bool, String> {
     let Some(cmd) = parse_local_command(&text) else {
         return Ok(false);
     };
@@ -2343,7 +2450,11 @@ fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, S
             Ok(true)
         }
         LocalCommand::OpenApp(app_name) => {
-            launch_app(&app_name)?;
+            let opened = launch_app(&app_name)?;
+            let app_bg = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = follow_app_display(&app_bg, &opened, 8, 75);
+            });
             Ok(true)
         }
         LocalCommand::Action {
@@ -2759,10 +2870,33 @@ fn sync_overlay_bounds(
     }
     if changed {
         let app_handle = app.clone();
+        let origin_ref = Arc::clone(overlay_origin);
         let _ = app.run_on_main_thread(move || {
             if let Some(overlay) = app_handle.get_webview_window("overlay") {
                 set_window_frame_quartz(&overlay, bounds);
                 apply_floating_tier(&overlay, FloatingTier::Overlay);
+                // Read back the actual frame origin in case AppKit constrained the
+                // overlay window (e.g. below a notch or menu bar) so the drawn
+                // cursor stays aligned with the real OS click point.
+                if let Some(actual) = window_logical_rect(&overlay) {
+                    if (actual.x - bounds.x).abs() > 0.5 || (actual.y - bounds.y).abs() > 0.5 {
+                        if let Ok(mut guard) = origin_ref.lock() {
+                            *guard = (actual.x, actual.y);
+                        }
+                        let _ = app_handle.emit_to(
+                            "overlay",
+                            CAPTURE_RECT_EVENT,
+                            CaptureRectUpdate {
+                                x: bounds.x - actual.x,
+                                y: bounds.y - actual.y,
+                                width: bounds.width.max(1.0),
+                                height: bounds.height.max(1.0),
+                                origin_x: actual.x,
+                                origin_y: actual.y,
+                            },
+                        );
+                    }
+                }
             }
             if let Some(dock) = app_handle.get_webview_window("dock") {
                 apply_floating_tier(&dock, FloatingTier::Dock);
@@ -3231,8 +3365,34 @@ fn setup_tray(
     Ok(())
 }
 
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(home) = std::env::var("HOME") {
+            let path = std::path::PathBuf::from(home)
+                .join("Library/Application Support/com.guxie.gemdive/crash.log");
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("<unnamed>");
+                let bt = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(file, "\n=== PANIC at ms={} thread={name} ===\n{info}\n{bt}", now_ms());
+            }
+        }
+        prev(info);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

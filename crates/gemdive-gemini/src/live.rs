@@ -77,7 +77,7 @@ pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
      The app handles explicit spoken approval, pause, resume, and stop; never speak approval phrases or treat ordinary speech as a pause. \
      To act, call propose_task if no task is approved yet, then call request_step for each step (never re-propose for each step). \
      In request_step and preview_target, x and y are normalized 0-1000 coordinates of the active display (0,0 top-left, 1000,1000 bottom-right). \
-     On multi-monitor setups, only the active display is shared at a time; call switch_screen (or pass display to request_step) to view and act on another screen. If you cannot see the window the user asked about, call get_status or switch_screen to check the other display. For scroll, pass x and y if the cursor should move onto a specific window first. \
+     On multi-monitor setups, only the active display's video is shared at a time, but `displays` lists every monitor and the open `apps` on each one; check `displays` (or call get_status) and call switch_screen (or pass display to request_step) whenever the target app is on another screen. Never click empty desktop wallpaper (macOS may trigger Show Desktop); if a click is blocked as wallpaper, re-aim at an actual window or switch screens. For scroll, pass x and y if the cursor should move onto a specific window first. \
      Speaking does not act on the screen—ONLY request_step does. Never say 'Done.' until request_step returns ok.";
 
 #[derive(Debug, Clone, PartialEq)]

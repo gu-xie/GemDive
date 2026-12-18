@@ -481,22 +481,36 @@ impl LiveRuntime {
         let displays = list_displays();
         if displays.len() > 1 {
             let active = resolve_display(self.active_display_option());
+            let rects: Vec<(u32, Rect)> = displays.iter().map(|d| (d.id, d.bounds)).collect();
+            let app_map = gemdive_input::apps_for_display_rects(&rects);
             let summary: Vec<String> = displays
                 .iter()
                 .map(|d| {
-                    format!(
-                        "{} ({}, {}x{})",
-                        d.index,
-                        d.position,
-                        d.bounds.width.round() as i64,
-                        d.bounds.height.round() as i64
-                    )
+                    let apps = app_map.get(&d.id).map(Vec::as_slice).unwrap_or(&[]);
+                    if apps.is_empty() {
+                        format!(
+                            "{} ({}, {}x{})",
+                            d.index,
+                            d.position,
+                            d.bounds.width.round() as i64,
+                            d.bounds.height.round() as i64
+                        )
+                    } else {
+                        format!(
+                            "{} ({}, {}x{}, apps: {})",
+                            d.index,
+                            d.position,
+                            d.bounds.width.round() as i64,
+                            d.bounds.height.round() as i64,
+                            apps.join(", ")
+                        )
+                    }
                 })
                 .collect();
             let active_idx = active.map_or(1, |d| d.index);
             system_instruction.push_str(&format!(
                 " Attached displays: {}. Currently viewing display {active_idx}.",
-                summary.join(", ")
+                summary.join("; ")
             ));
         }
         if should_greet {
@@ -1066,24 +1080,62 @@ impl LiveRuntime {
                                             let app_for_open = app_name.clone();
                                             let rt = runtime.clone();
                                             let c = cancel.clone();
+                                            let sess = session.clone();
                                             let t_open = Instant::now();
                                             tokio::spawn(async move {
+                                                let app_handle = rt.app.clone();
                                                 let res = tokio::task::spawn_blocking(move || {
-                                                    crate::launch_app(&app_for_open)
+                                                    let opened = crate::launch_app(&app_for_open)?;
+                                                    let switched = crate::follow_app_display(
+                                                        &app_handle,
+                                                        &opened,
+                                                        8,
+                                                        75,
+                                                    );
+                                                    Ok::<_, String>((opened, switched))
                                                 })
                                                 .await;
                                                 if c.is_cancelled() {
                                                     return;
                                                 }
-                                                if let Ok(Ok(opened)) = res {
+                                                if let Ok(Ok((opened, switched))) = res {
                                                     rt.router_suppress_until_ms
                                                         .store(now_ms() + 2_500, Ordering::Release);
+                                                    let detail = if let Some(info) = switched {
+                                                        if gemdive_input::is_screen_recording_granted()
+                                                            && !gemdive_input::is_secure_event_input_enabled()
+                                                        {
+                                                            let did = info.id;
+                                                            let ts = now_ms();
+                                                            if let Ok(Some(jpeg)) =
+                                                                tokio::task::spawn_blocking(move || {
+                                                                    let f = capture_display(
+                                                                        Some(did),
+                                                                        format!("open-{did}-{ts}"),
+                                                                        ts,
+                                                                    )
+                                                                    .ok()?;
+                                                                    f.encode_live_jpeg().ok()
+                                                                })
+                                                                .await
+                                                            {
+                                                                let _ = sess
+                                                                    .send(LiveOutbound::VideoFrame(
+                                                                        (*jpeg).clone(),
+                                                                    ))
+                                                                    .await;
+                                                            }
+                                                        }
+                                                        format!("display {}", info.index)
+                                                    } else {
+                                                        "instant".into()
+                                                    };
                                                     rt.telemetry.record(
                                                         "local_cmd",
                                                         format!("Open: {opened}"),
                                                         Some(t_open.elapsed().as_millis() as u64),
                                                         true,
-                                                        Some("instant".into()),
+                                                        Some(detail),
                                                     );
                                                     rt.emit_telemetry();
                                                 }
@@ -1343,6 +1395,17 @@ impl LiveRuntime {
                                                         let dur = now_ms().saturating_sub(t_tool);
                                                         if output.get("ok") == Some(&Value::Bool(true)) {
                                                             output["silent"] = Value::Bool(true);
+                                                            let displays = list_displays();
+                                                            if displays.len() > 1 {
+                                                                let active_idx = resolve_display(
+                                                                    runtime.active_display_option(),
+                                                                )
+                                                                .map_or(1, |d| d.index);
+                                                                output["active_display"] =
+                                                                    json!(active_idx);
+                                                                output["displays"] =
+                                                                    json!(displays_json(&displays));
+                                                            }
                                                         }
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
@@ -1911,15 +1974,19 @@ fn display_crop(frames: &Arc<Mutex<FrameCache>>, display_id: Option<u32>) -> Opt
 }
 
 fn displays_json(displays: &[DisplayInfo]) -> Vec<Value> {
+    let rects: Vec<(u32, Rect)> = displays.iter().map(|d| (d.id, d.bounds)).collect();
+    let app_map = gemdive_input::apps_for_display_rects(&rects);
     displays
         .iter()
         .map(|d| {
+            let apps = app_map.get(&d.id).cloned().unwrap_or_default();
             json!({
                 "index": d.index,
                 "is_main": d.is_main,
                 "position": d.position,
                 "width": d.bounds.width.round() as i64,
                 "height": d.bounds.height.round() as i64,
+                "apps": apps,
             })
         })
         .collect()
@@ -2253,6 +2320,25 @@ fn handle_tool_call(
                 None
             };
             if name == "propose_task" {
+                let displays = list_displays();
+                if displays.len() > 1 && !brief.allowed_apps.is_empty() {
+                    let rects: Vec<(u32, Rect)> =
+                        displays.iter().map(|d| (d.id, d.bounds)).collect();
+                    let active_id = resolve_display(current_display).map(|d| d.id);
+                    let any_on_active = brief.allowed_apps.iter().any(|a| {
+                        gemdive_input::locate_app_display(a, &rects) == active_id
+                            && active_id.is_some()
+                    });
+                    if !any_on_active {
+                        if let Some(other_id) = brief
+                            .allowed_apps
+                            .iter()
+                            .find_map(|a| gemdive_input::locate_app_display(a, &rects))
+                        {
+                            crate::select_display(app, other_id);
+                        }
+                    }
+                }
                 if snap.mode != Mode::Do {
                     handle.send(Event::SetMode(Mode::Do));
                 }
@@ -2361,7 +2447,37 @@ fn handle_tool_call(
                     }
                     None => r,
                 });
-            let detail = action_summary(&action);
+            // Snap minor grounding drift (e.g. a few pixels above a button) onto the
+            // exact center of a matching compact macOS Accessibility control before
+            // running the wallpaper guard or dispatching.
+            let mut snap_note = "";
+            if let ActionKind::Click { ref mut at } | ActionKind::DoubleClick { ref mut at } =
+                action
+            {
+                if let Some(snapped) = gemdive_input::snap_point_to_control(*at, &label) {
+                    if (snapped.x - at.x).hypot(snapped.y - at.y) >= 1.0 {
+                        *at = snapped;
+                        snap_note = " · snapped";
+                    }
+                }
+            }
+            // Block clicks landing on bare desktop wallpaper before submitting so
+            // macOS "Click wallpaper to reveal desktop" never scatters windows.
+            if let ActionKind::Click { at } | ActionKind::DoubleClick { at } = &action {
+                if gemdive_input::is_wallpaper_click(*at, crop, &label, &expected_result) {
+                    let displays = list_displays();
+                    return ToolOutcome::Immediate {
+                        output: json!({
+                            "ok": false,
+                            "blocked_reason": "wallpaper",
+                            "error": "Click blocked: target lands on empty desktop wallpaper (which would trigger macOS Show Desktop). Re-check coordinates on a real window, or check displays[].apps and call switch_screen if the app is on another display.",
+                            "displays": displays_json(&displays),
+                        }),
+                        detail: Some("blocked:wallpaper".into()),
+                    };
+                }
+            }
+            let detail = format!("{}{snap_note}", action_summary(&action));
             let timeout_ms = if effect.requires_consent() {
                 65_000
             } else if let ActionKind::Wait { ms } = action {

@@ -26,6 +26,175 @@ pub struct AxControl {
     pub rect: Rect,
 }
 
+/// Extracts a concise expected target name from an action label such as
+/// `Click "New Game"` or `Press the Submit button`.
+pub fn extract_target_label(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for (open, close) in [('“', '”'), ('"', '"'), ('\'', '\'')] {
+        if let Some(start) = trimmed.find(open) {
+            let rest = &trimmed[start + open.len_utf8()..];
+            if let Some(end) = rest.find(close) {
+                let quoted = rest[..end].trim();
+                if quoted.len() >= 2 {
+                    return Some(quoted.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let mut lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "double-click ",
+        "double click ",
+        "click on ",
+        "click ",
+        "press ",
+        "tap ",
+        "select ",
+        "hit ",
+        "open ",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            lower = rest.trim().to_string();
+            break;
+        }
+    }
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = lower.strip_prefix(article) {
+            lower = rest.trim().to_string();
+            break;
+        }
+    }
+    for suffix in [" button", " link", " tab", " icon", " tile", " checkbox", " field"] {
+        if let Some(rest) = lower.strip_suffix(suffix) {
+            lower = rest.trim().to_string();
+            break;
+        }
+    }
+    if lower.len() < 2
+        || matches!(
+            lower.as_str(),
+            "it" | "here" | "there" | "screen" | "target" | "action" | "control"
+        )
+    {
+        return None;
+    }
+    Some(lower)
+}
+
+fn is_compact_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXLink"
+            | "AXTextField"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXPopUpButton"
+            | "AXMenuItem"
+            | "AXTab"
+    )
+}
+
+/// Pure helper selecting a snapped control center from candidate `(direct_hit, role, title, rect)`
+/// entries so small model grounding drift (e.g. clicking a few pixels above a button)
+/// lands squarely in the center of the intended compact control.
+pub fn choose_snap_target(
+    pt: Point,
+    label: &str,
+    candidates: &[(bool, Option<String>, Option<String>, Rect)],
+) -> Option<Point> {
+    const MAX_W: f64 = 420.0;
+    const MAX_H: f64 = 120.0;
+    const MAX_SNAP_DIST: f64 = 48.0;
+    let wanted = extract_target_label(label);
+
+    let mut best: Option<(u8, f64, Point)> = None;
+    for (direct, role, title, rect) in candidates {
+        if rect.width > MAX_W || rect.height > MAX_H || rect.width < 8.0 || rect.height < 8.0 {
+            continue;
+        }
+        let Some(role_str) = role.as_deref() else {
+            continue;
+        };
+        if !is_compact_interactive_role(role_str) {
+            continue;
+        }
+        let center = rect.center();
+        let dist = (center.x - pt.x).hypot(center.y - pt.y);
+        if dist > MAX_SNAP_DIST {
+            continue;
+        }
+        let title_lower = title
+            .as_deref()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
+        let label_match = match (&wanted, &title_lower) {
+            (Some(w), Some(t)) => t == w || t.contains(w.as_str()) || w.contains(t.as_str()),
+            _ => false,
+        };
+        let tier = if *direct && label_match {
+            0
+        } else if !*direct && label_match {
+            1
+        } else if *direct && (wanted.is_none() || title_lower.is_none()) {
+            2
+        } else {
+            continue;
+        };
+        if best.is_none_or(|(bt, bd, _)| (tier, dist) < (bt, bd)) {
+            best = Some((tier, dist, center));
+        }
+    }
+    best.map(|(_, _, c)| c)
+}
+
+/// Refines a click point `pt` using fast macOS Accessibility hit-testing (at `pt`
+/// plus tiny vertical offsets when `label` names a specific control), returning
+/// the exact center of the matching compact interactive control if found.
+pub fn snap_point_to_control(pt: Point, label: &str) -> Option<Point> {
+    if !crate::is_accessibility_trusted() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let label_owned = label.to_string();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new()
+            .name("gemdive-ax-snap".into())
+            .spawn(move || {
+                let mut hits = Vec::new();
+                if let Some((id, rect)) = macos::element_at_with_rect(pt) {
+                    hits.push((true, id.role, id.title, rect));
+                }
+                if extract_target_label(&label_owned).is_some() {
+                    // Check small vertical/horizontal offsets around `pt` (biased slightly
+                    // downward since vision grounding often lands just above a button).
+                    for (dx, dy) in [(0.0, 10.0), (0.0, 20.0), (0.0, 32.0), (0.0, -10.0)] {
+                        let probe = Point {
+                            x: pt.x + dx,
+                            y: pt.y + dy,
+                        };
+                        if let Some((id, rect)) = macos::element_at_with_rect(probe) {
+                            hits.push((false, id.role, id.title, rect));
+                        }
+                    }
+                }
+                let _ = tx.send(choose_snap_target(pt, &label_owned, &hits));
+            });
+        rx.recv_timeout(Duration::from_millis(AX_POINT_PROBE_TIMEOUT_MS))
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pt, label);
+        None
+    }
+}
+
 /// Checks whether a probed AX element's title agrees with the expected action
 /// label (e.g. `Click “Overdue”` matches title `"Overdue"` and rejects `"Due soon"`).
 /// Returns `true` when the element exposes no title (unlabeled custom controls).
@@ -109,8 +278,8 @@ mod macos {
     use std::ffi::c_void;
     use std::ptr;
 
-    use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-    use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType};
+    use core_foundation::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef};
+    use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeID, CFTypeRef, TCFType};
     use core_foundation::string::CFString;
     use core_graphics::geometry::{CGPoint, CGSize};
     use gemdive_core::{Point, Rect};
@@ -125,7 +294,10 @@ mod macos {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
+        fn AXUIElementGetTypeID() -> CFTypeID;
+        fn AXValueGetTypeID() -> CFTypeID;
         fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+        fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
         fn AXUIElementCopyElementAtPosition(
             application: AXUIElementRef,
             x: f32,
@@ -138,6 +310,10 @@ mod macos {
             value: *mut CFTypeRef,
         ) -> AXError;
         fn AXValueGetValue(value: CFTypeRef, value_type: i32, value_ptr: *mut c_void) -> bool;
+    }
+
+    fn is_ax_element(val: CFTypeRef) -> bool {
+        !val.is_null() && unsafe { CFGetTypeID(val) == AXUIElementGetTypeID() }
     }
 
     fn copy_attr(el: AXUIElementRef, name: &str) -> Option<CFTypeRef> {
@@ -163,7 +339,12 @@ mod macos {
     }
 
     fn copy_rect(el: AXUIElementRef) -> Option<Rect> {
+        let ax_val_tid = unsafe { AXValueGetTypeID() };
         let pos_val = copy_attr(el, "AXPosition")?;
+        if unsafe { CFGetTypeID(pos_val) } != ax_val_tid {
+            unsafe { CFRelease(pos_val) };
+            return None;
+        }
         let mut pt = CGPoint::new(0.0, 0.0);
         let ok_pos =
             unsafe { AXValueGetValue(pos_val, K_AX_VALUE_CGPOINT_TYPE, (&mut pt as *mut CGPoint).cast()) };
@@ -172,6 +353,10 @@ mod macos {
             return None;
         }
         let size_val = copy_attr(el, "AXSize")?;
+        if unsafe { CFGetTypeID(size_val) } != ax_val_tid {
+            unsafe { CFRelease(size_val) };
+            return None;
+        }
         let mut sz = CGSize::new(0.0, 0.0);
         let ok_sz = unsafe {
             AXValueGetValue(size_val, K_AX_VALUE_CGSIZE_TYPE, (&mut sz as *mut CGSize).cast())
@@ -194,16 +379,27 @@ mod macos {
         if sys.is_null() {
             return out;
         }
+        unsafe { AXUIElementSetMessagingTimeout(sys, 0.15) };
         let Some(app) = copy_attr(sys, "AXFocusedApplication") else {
             unsafe { CFRelease(sys as CFTypeRef) };
             return out;
         };
         unsafe { CFRelease(sys as CFTypeRef) };
+        if !is_ax_element(app) {
+            unsafe { CFRelease(app) };
+            return out;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(app as AXUIElementRef, 0.15) };
         let Some(win) = copy_attr(app as AXUIElementRef, "AXFocusedWindow") else {
             unsafe { CFRelease(app) };
             return out;
         };
         unsafe { CFRelease(app) };
+        if !is_ax_element(win) {
+            unsafe { CFRelease(win) };
+            return out;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(win as AXUIElementRef, 0.15) };
 
         let mut queue = VecDeque::new();
         queue.push_back(win);
@@ -241,13 +437,15 @@ mod macos {
             }
             if visited < MAX_VISITED {
                 if let Some(children) = copy_attr(el, "AXChildren") {
-                    let arr = children as CFArrayRef;
-                    let count = unsafe { CFArrayGetCount(arr) };
-                    for i in 0..count {
-                        let child = unsafe { CFArrayGetValueAtIndex(arr, i) };
-                        if !child.is_null() {
-                            unsafe { CFRetain(child) };
-                            queue.push_back(child);
+                    if unsafe { CFGetTypeID(children) == CFArrayGetTypeID() } {
+                        let arr = children as CFArrayRef;
+                        let count = unsafe { CFArrayGetCount(arr) };
+                        for i in 0..count {
+                            let child = unsafe { CFArrayGetValueAtIndex(arr, i) };
+                            if is_ax_element(child) {
+                                unsafe { CFRetain(child) };
+                                queue.push_back(child);
+                            }
                         }
                     }
                     unsafe { CFRelease(children) };
@@ -266,18 +464,48 @@ mod macos {
         if sys.is_null() {
             return None;
         }
+        unsafe { AXUIElementSetMessagingTimeout(sys, 0.08) };
         let mut el: AXUIElementRef = ptr::null_mut();
         let err = unsafe { AXUIElementCopyElementAtPosition(sys, pt.x as f32, pt.y as f32, &mut el) };
         unsafe { CFRelease(sys as CFTypeRef) };
-        if err != K_AX_ERROR_SUCCESS || el.is_null() {
+        if err != K_AX_ERROR_SUCCESS || !is_ax_element(el as CFTypeRef) {
+            if !el.is_null() {
+                unsafe { CFRelease(el as CFTypeRef) };
+            }
             return None;
         }
+        unsafe { AXUIElementSetMessagingTimeout(el, 0.08) };
         let identity = AxIdentity {
             role: copy_string_attr(el, "AXRole"),
-            title: copy_string_attr(el, "AXTitle"),
+            title: copy_string_attr(el, "AXTitle").or_else(|| copy_string_attr(el, "AXDescription")),
         };
         unsafe { CFRelease(el as CFTypeRef) };
         Some(identity)
+    }
+
+    pub fn element_at_with_rect(pt: Point) -> Option<(AxIdentity, Rect)> {
+        let sys = unsafe { AXUIElementCreateSystemWide() };
+        if sys.is_null() {
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(sys, 0.06) };
+        let mut el: AXUIElementRef = ptr::null_mut();
+        let err = unsafe { AXUIElementCopyElementAtPosition(sys, pt.x as f32, pt.y as f32, &mut el) };
+        unsafe { CFRelease(sys as CFTypeRef) };
+        if err != K_AX_ERROR_SUCCESS || !is_ax_element(el as CFTypeRef) {
+            if !el.is_null() {
+                unsafe { CFRelease(el as CFTypeRef) };
+            }
+            return None;
+        }
+        unsafe { AXUIElementSetMessagingTimeout(el, 0.06) };
+        let identity = AxIdentity {
+            role: copy_string_attr(el, "AXRole"),
+            title: copy_string_attr(el, "AXTitle").or_else(|| copy_string_attr(el, "AXDescription")),
+        };
+        let rect = copy_rect(el);
+        unsafe { CFRelease(el as CFTypeRef) };
+        rect.map(|r| (identity, r))
     }
 }
 
@@ -300,5 +528,29 @@ mod tests {
         assert!(matches_expected(&overdue, "Click “Overdue”"));
         assert!(!matches_expected(&due_soon, "Click “Overdue”"));
         assert!(matches_expected(&unlabeled, "Click “Overdue”"));
+    }
+
+    #[test]
+    fn snaps_click_above_matching_button_to_center_and_ignores_huge_containers() {
+        let btn = Rect { x: 200.0, y: 120.0, width: 120.0, height: 36.0 };
+        let huge = Rect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+        let above = Point { x: 260.0, y: 108.0 };
+        assert_eq!(extract_target_label("Click the “New Game” button").as_deref(), Some("new game"));
+        let snapped = choose_snap_target(
+            above,
+            "Click New Game",
+            &[
+                (true, Some("AXButton".into()), Some("New Game".into()), huge),
+                (false, Some("AXButton".into()), Some("New Game".into()), btn),
+            ],
+        );
+        assert_eq!(snapped, Some(Point { x: 260.0, y: 138.0 }));
+        // Does not jump across to a mismatched button.
+        let wrong = choose_snap_target(
+            above,
+            "Click New Game",
+            &[(false, Some("AXButton".into()), Some("Cancel".into()), btn)],
+        );
+        assert_eq!(wrong, None);
     }
 }

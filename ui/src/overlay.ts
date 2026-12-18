@@ -26,9 +26,9 @@ interface CaptureRectUpdate {
   originY: number;
 }
 
-// Approved cursor hotspot is (2, 2) logical pixels from the top left.
+// Cursor PNG tip pixel sits at (2, 0.5..1) logical px from top-left.
 const HOTSPOT_X = 2;
-const HOTSPOT_Y = 2;
+const HOTSPOT_Y = 1;
 
 const cursorWrap = document.getElementById("cursorWrap")!;
 const cursorImg = document.getElementById("cursorImg") as HTMLImageElement;
