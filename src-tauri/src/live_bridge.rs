@@ -201,8 +201,13 @@ impl SessionSlot {
     }
 }
 
+enum SessionKind {
+    Live(LiveSession),
+    Decision2,
+}
+
 struct ActiveSession {
-    session: LiveSession,
+    kind: SessionKind,
     started_at_ms: u64,
     audio_stop: Option<std::sync::mpsc::SyncSender<()>>,
 }
@@ -244,7 +249,10 @@ impl LiveRuntime {
             Some(active) => LiveStatus {
                 connected: true,
                 connecting: false,
-                model: Some(active.session.model().as_str().to_string()),
+                model: Some(match &active.kind {
+                    SessionKind::Live(s) => s.model().as_str().to_string(),
+                    SessionKind::Decision2 => gemdive_gemini::MODEL_DECISION_2.to_string(),
+                }),
                 error: None,
             },
             None => LiveStatus {
@@ -294,11 +302,13 @@ impl LiveRuntime {
         let prev = slot.invalidate();
         self.flush_audio();
         if let Some(active) = prev {
-            active.session.close();
+            if let SessionKind::Live(session) = &active.kind {
+                session.close();
+                self.record_elapsed(session, active.started_at_ms);
+            }
             if let Some(tx) = active.audio_stop {
                 let _ = tx.send(());
             }
-            self.record_elapsed(&active.session, active.started_at_ms);
         }
     }
 
@@ -372,6 +382,50 @@ impl LiveRuntime {
         self.connect_inner(model, api_key, handle, None, true, owner)
             .await
             .map(|session| session.interaction_id().to_string())
+    }
+
+    /// Starts a swappable **Gemini Decision 2** direct-audio session (no WebSocket,
+    /// no ASR, zero output tokens, ~215 ms per command).
+    pub fn connect_decision2(
+        &self,
+        api_key: String,
+        handle: TaskHandle,
+        owner: CancellationToken,
+    ) -> Result<String, String> {
+        if api_key.trim().is_empty() {
+            return Err("Save your Gemini API key in Setup or set GEMINI_API_KEY".into());
+        }
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.is_cancelled() {
+            return Err("Connection cancelled".into());
+        }
+        let started_at_ms = now_ms();
+        self.playback.push_chime(true);
+        let audio_stop = crate::decision_bridge::spawn_decision_audio_session(
+            self.app.clone(),
+            api_key,
+            handle.clone(),
+            self.playback.clone(),
+            self.memory.clone(),
+            Arc::clone(&self.telemetry),
+            owner,
+        );
+        slot.active = Some(ActiveSession {
+            kind: SessionKind::Decision2,
+            started_at_ms,
+            audio_stop: Some(audio_stop),
+        });
+        self.connected.store(true, Ordering::Release);
+        self.telemetry.record(
+            "live_connect",
+            format!("Connected ({})", gemdive_gemini::MODEL_DECISION_2),
+            Some(0),
+            true,
+            Some("direct-audio".into()),
+        );
+        self.emit_telemetry();
+        handle.send(Event::RefreshSnapshot);
+        Ok(format!("d2-{started_at_ms}"))
     }
 
     async fn connect_inner(
@@ -478,7 +532,7 @@ impl LiveRuntime {
             let audio_stop = self.spawn_audio_thread(session.clone(), cancel.clone());
             self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
             slot.active = Some(ActiveSession {
-                session: session.clone(),
+                kind: SessionKind::Live(session.clone()),
                 started_at_ms,
                 audio_stop,
             });
@@ -538,7 +592,7 @@ impl LiveRuntime {
             cancel.clone(),
         );
         slot.active = Some(ActiveSession {
-            session,
+            kind: SessionKind::Live(session),
             started_at_ms,
             audio_stop,
         });
@@ -555,18 +609,60 @@ impl LiveRuntime {
         api_key: String,
         handle: TaskHandle,
     ) -> Result<(), String> {
-        let existing = {
+        enum TypedRoute {
+            Live(LiveSession),
+            Decision2(CancellationToken),
+            Connect(CancellationToken, bool),
+        }
+        let route = {
             let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match slot.active.as_ref() {
-                Some(a) if a.session.model() == LiveModel::Live1 => Ok(a.session.clone()),
-                active => {
-                    let handoff = active.is_some();
+                Some(a) if matches!(&a.kind, SessionKind::Decision2) => {
+                    TypedRoute::Decision2(slot.owner.clone().unwrap_or_default())
+                }
+                Some(a) => match &a.kind {
+                    SessionKind::Live(s) if s.model() == LiveModel::Live1 => {
+                        TypedRoute::Live(s.clone())
+                    }
+                    _ => {
+                        self.clear(&mut slot);
+                        let owner = slot.reserve();
+                        handle.send(Event::Wake);
+                        TypedRoute::Connect(owner, true)
+                    }
+                },
+                None => {
                     self.clear(&mut slot);
                     let owner = slot.reserve();
                     handle.send(Event::Wake);
-                    Err((owner, handoff))
+                    TypedRoute::Connect(owner, false)
                 }
             }
+        };
+        if let TypedRoute::Decision2(cancel) = route {
+            handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
+            let res = crate::decision_bridge::run_decision_goal_loop(
+                &self.app,
+                &api_key,
+                &handle,
+                &self.memory,
+                &self.telemetry,
+                &text,
+                8,
+                &cancel,
+            )
+            .await;
+            let status = res.get("status").and_then(Value::as_str).unwrap_or("done");
+            let steps = res.get("steps_taken").and_then(Value::as_u64).unwrap_or(0);
+            handle.send(Event::SetTranscript(Some(format!(
+                "Decision 2: {status} ({steps} steps)"
+            ))));
+            return Ok(());
+        }
+        let existing = match route {
+            TypedRoute::Live(s) => Ok(s),
+            TypedRoute::Connect(owner, handoff) => Err((owner, handoff)),
+            TypedRoute::Decision2(_) => unreachable!(),
         };
         let session = match existing {
             Ok(session) => session,
@@ -1056,6 +1152,53 @@ impl LiveRuntime {
                                             }).await;
                                         });
                                     }
+                                    ToolOutcome::RunGoal { goal, max_steps } => {
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let handle = handle.clone();
+                                        let key = api_key.clone();
+                                        tokio::spawn(async move {
+                                            let output = crate::decision_bridge::run_decision_goal_loop(
+                                                &runtime.app,
+                                                &key,
+                                                &handle,
+                                                &runtime.memory,
+                                                &runtime.telemetry,
+                                                &goal,
+                                                max_steps,
+                                                &cancel,
+                                            )
+                                            .await;
+                                            if cancel.is_cancelled() {
+                                                return;
+                                            }
+                                            let dur = now_ms().saturating_sub(t_tool);
+                                            let status = output
+                                                .get("status")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("done");
+                                            let steps = output
+                                                .get("steps_taken")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0);
+                                            let is_error = output.get("ok") != Some(&Value::Bool(true));
+                                            runtime.telemetry.record(
+                                                "tool_call",
+                                                format!("Tool: {name}"),
+                                                Some(dur),
+                                                !is_error,
+                                                Some(format!("{status} · {steps} steps")),
+                                            );
+                                            runtime.emit_telemetry();
+                                            let _ = session.send(LiveOutbound::ToolResult {
+                                                call_id,
+                                                name,
+                                                output,
+                                                is_error,
+                                            }).await;
+                                        });
+                                    }
                                     ToolOutcome::Immediate { output, detail } => {
                                         let dur = now_ms().saturating_sub(t_tool);
                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
@@ -1317,6 +1460,10 @@ enum ToolOutcome {
         display: DisplayInfo,
         output: Value,
     },
+    RunGoal {
+        goal: String,
+        max_steps: usize,
+    },
 }
 
 fn immediate(output: Value) -> ToolOutcome {
@@ -1326,7 +1473,7 @@ fn immediate(output: Value) -> ToolOutcome {
     }
 }
 
-async fn step_result(
+pub(crate) async fn step_result(
     mut snapshots: tokio::sync::watch::Receiver<gemdive_core::TaskSnapshot>,
     epoch: u64,
     prev_completed: usize,
@@ -1866,6 +2013,29 @@ fn handle_tool_call(
                 prev_completed: snap.completed_steps,
                 timeout_ms,
                 detail,
+            }
+        }
+        "run_goal" => {
+            if snap.pending_consent.is_some() {
+                return immediate(json!({ "ok": false, "error": "wait for the user to decide on the pending confirmation" }));
+            }
+            if snap.mode != Mode::Do || !snap.gate_open || snap.standby || snap.phase != TaskPhase::Running {
+                return immediate(json!({
+                    "ok": false,
+                    "error": format!("no approved, running Do task (mode={:?}, phase={:?}, gate_open={})", snap.mode, snap.phase, snap.gate_open)
+                }));
+            }
+            let Some(goal) = args.get("goal").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return immediate(json!({ "ok": false, "error": "run_goal requires a non-empty goal string" }));
+            };
+            let max_steps = args
+                .get("max_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(8)
+                .clamp(1, 12) as usize;
+            ToolOutcome::RunGoal {
+                goal: goal.to_string(),
+                max_steps,
             }
         }
         _ => immediate(json!({ "ok": false, "error": "unsupported tool" })),

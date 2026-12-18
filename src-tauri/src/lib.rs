@@ -1,3 +1,4 @@
+mod decision_bridge;
 mod drag;
 mod keychain;
 mod live_bridge;
@@ -87,6 +88,16 @@ pub enum HotkeyMode {
     Hold,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SessionEngine {
+    #[serde(rename = "duplex-1", alias = "duplex1", alias = "gemini-live-duplex-1")]
+    Duplex1,
+    #[serde(rename = "live-1", alias = "live1", alias = "gemini-live-1")]
+    Live1,
+    #[serde(rename = "decision-2", alias = "decision2", alias = "gemini-decision-2")]
+    Decision2,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -104,7 +115,7 @@ pub struct AppSettings {
     pub thinking_level: String,
     pub greet_on_connect: bool,
     pub system_prompt_extra: String,
-    pub default_model: LiveModel,
+    pub default_model: SessionEngine,
 }
 
 fn default_hotkey_shortcut() -> String {
@@ -136,7 +147,7 @@ impl Default for AppSettings {
             thinking_level: "minimal".into(),
             greet_on_connect: true,
             system_prompt_extra: String::new(),
-            default_model: LiveModel::Live1,
+            default_model: SessionEngine::Live1,
         }
     }
 }
@@ -198,7 +209,7 @@ impl AppSettings {
             s.system_prompt_extra = v;
         }
         if let Some(v) = memory.get_setting("default_model") {
-            if let Ok(m) = serde_json::from_str::<LiveModel>(&format!("\"{v}\"")) {
+            if let Ok(m) = serde_json::from_str::<SessionEngine>(&format!("\"{v}\"")) {
                 s.default_model = m;
             }
         }
@@ -233,8 +244,9 @@ impl AppSettings {
         let _ = memory.set_setting(
             "default_model",
             match self.default_model {
-                LiveModel::Duplex1 => "duplex-1",
-                LiveModel::Live1 => "live-1",
+                SessionEngine::Duplex1 => "duplex-1",
+                SessionEngine::Live1 => "live-1",
+                SessionEngine::Decision2 => "decision-2",
             },
         );
     }
@@ -732,7 +744,7 @@ impl CommandHandler for ShellHandler {
                 .settings
                 .lock()
                 .map(|s| s.default_model)
-                .unwrap_or(LiveModel::Live1);
+                .unwrap_or(SessionEngine::Live1);
             maybe_autoconnect_live(self.live.clone(), state.handle.clone(), model);
         }
     }
@@ -941,13 +953,17 @@ fn enrich_snapshot(
         if let Some(model) = snap.live_model.as_deref() {
             card.name = if model == "gemini-live-duplex-1" {
                 "Gemini Live Duplex 1".into()
+            } else if model == MODEL_DECISION_2 {
+                "Gemini Decision 2".into()
             } else {
                 "Gemini Live 1".into()
             };
         }
         if ls.connected {
             card.status = EngineStatus::Active;
-            card.detail = if snap.mode == Mode::Talk {
+            card.detail = if snap.live_model.as_deref() == Some(MODEL_DECISION_2) {
+                "Silent · VAD".into()
+            } else if snap.mode == Mode::Talk {
                 "Voice".into()
             } else {
                 "1 FPS".into()
@@ -999,7 +1015,7 @@ fn enrich_snapshot(
 fn maybe_autoconnect_live(
     live: LiveRuntime,
     handle: TaskHandle,
-    model: LiveModel,
+    model: SessionEngine,
 ) {
     let Some(api_key) = keychain::load_api_key() else {
         return;
@@ -1008,8 +1024,13 @@ fn maybe_autoconnect_live(
         return;
     };
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = live.connect(model, api_key, handle.clone(), owner).await {
-            warn!(%err, "auto-connect to Gemini Live failed");
+        let res = match model {
+            SessionEngine::Duplex1 => live.connect(LiveModel::Duplex1, api_key, handle.clone(), owner).await,
+            SessionEngine::Live1 => live.connect(LiveModel::Live1, api_key, handle.clone(), owner).await,
+            SessionEngine::Decision2 => live.connect_decision2(api_key, handle.clone(), owner),
+        };
+        if let Err(err) = res {
+            warn!(%err, "auto-connect to Gemini session failed");
         }
         handle.send(Event::RefreshSnapshot);
     });
@@ -1400,7 +1421,10 @@ async fn test_live_voice(state: State<'_, AppState>) -> Result<(), String> {
         return Err("Enable voice replies and raise the volume in Settings → Voice & AI.".into());
     }
     let cfg = gemdive_gemini::live::LiveConfig {
-        model: settings.default_model,
+        model: match settings.default_model {
+            SessionEngine::Duplex1 => LiveModel::Duplex1,
+            SessionEngine::Live1 | SessionEngine::Decision2 => LiveModel::Live1,
+        },
         api_key: keychain::load_api_key().ok_or("Save your Gemini API key first")?,
         voice: settings.voice_name,
         language: settings.voice_language,
@@ -1657,7 +1681,7 @@ fn quit_app(app: AppHandle) {
 }
 
 #[tauri::command]
-async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> Result<String, String> {
+async fn connect_live(state: State<'_, AppState>, model: Option<SessionEngine>) -> Result<String, String> {
     let api_key = keychain::load_api_key()
         .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
     let chosen = model.unwrap_or_else(|| {
@@ -1665,17 +1689,18 @@ async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> R
             .settings
             .lock()
             .map(|s| s.default_model)
-            .unwrap_or(LiveModel::Live1)
+            .unwrap_or(SessionEngine::Live1)
     });
     let owner = state
         .live
         .reserve_idle()
         .ok_or("Live session already active")?;
     state.handle.send(Event::Wake);
-    let res = state
-        .live
-        .connect(chosen, api_key, state.handle.clone(), owner)
-        .await;
+    let res = match chosen {
+        SessionEngine::Duplex1 => state.live.connect(LiveModel::Duplex1, api_key, state.handle.clone(), owner).await,
+        SessionEngine::Live1 => state.live.connect(LiveModel::Live1, api_key, state.handle.clone(), owner).await,
+        SessionEngine::Decision2 => state.live.connect_decision2(api_key, state.handle.clone(), owner),
+    };
     state.handle.send(Event::RefreshSnapshot);
     res
 }

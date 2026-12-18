@@ -82,7 +82,13 @@ function render(snap: TaskSnapshot): void {
           : ""
   }`;
   liveLabel.textContent = snap.liveConnected
-    ? `Connected · ${snap.liveModel === "gemini-live-1" ? "Live 1" : "Duplex 1"}`
+    ? `Connected · ${
+        snap.liveModel === "gemini-live-1"
+          ? "Live 1"
+          : snap.liveModel === "gemini-decision-2"
+            ? "Decision 2"
+            : "Duplex 1"
+      }`
     : snap.liveConnecting
       ? "Connecting…"
       : !snap.apiKeyConfigured
