@@ -13,10 +13,10 @@ concurrency:
 
 jobs:
   build-macos:
-    runs-on: [self-hosted, macOS, ARM64, gemdive-mac]
+    runs-on: [self-hosted, macOS, ARM64, mac-mini]
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: /Users/gha-gemdive/data/target
+      CARGO_TARGET_DIR: /Volumes/Storage/gha-runner/targets/gu-xie-gemdive
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

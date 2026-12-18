@@ -59,7 +59,7 @@ jobs:
     # Same-repo PRs and manual dispatches run on the isolated Mac mini runner
     # (also enforced in a root-owned runner job-started hook + repo-level
     # all_external_contributors approval policy). Fork PRs stay on hosted macos-15.
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "gemdive-mac"]') || 'macos-15' }}
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "mac-mini"]') || 'macos-15' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
