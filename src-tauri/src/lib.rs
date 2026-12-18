@@ -39,8 +39,8 @@ use live_bridge::LiveRuntime;
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
-    State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -65,6 +65,7 @@ struct AppState {
     acp_ui: Arc<Mutex<AcpUiState>>,
     acp_available: bool,
     last_approved_ms: Arc<AtomicU64>,
+    overlay_origin: Arc<Mutex<(f64, f64)>>,
 }
 
 struct ShellHandler {
@@ -223,7 +224,13 @@ impl CommandHandler for ShellHandler {
     fn on_snapshot(&self, snapshot: &TaskSnapshot) {
         let mut enriched = snapshot.clone();
         if let Some(state) = self.app.try_state::<AppState>() {
-            enrich_snapshot(&mut enriched, state.acp_available, &state.acp_ui, &state.live);
+            enrich_snapshot(
+                &mut enriched,
+                state.acp_available,
+                &state.acp_ui,
+                &state.live,
+                &state.overlay_origin,
+            );
         }
         let _ = self.app.emit(SNAPSHOT_EVENT, &enriched);
     }
@@ -305,7 +312,12 @@ fn enrich_snapshot(
     acp_available: bool,
     acp_ui: &Arc<Mutex<AcpUiState>>,
     live: &LiveRuntime,
+    overlay_origin: &Arc<Mutex<(f64, f64)>>,
 ) {
+    if let Ok((ox, oy)) = overlay_origin.lock().map(|g| *g) {
+        snap.overlay.origin_x = ox;
+        snap.overlay.origin_y = oy;
+    }
     let ls = live.status();
     snap.live_connected = ls.connected;
     snap.live_model = ls.model.clone();
@@ -388,7 +400,13 @@ fn maybe_autoconnect_live(live: LiveRuntime, handle: TaskHandle, entering_standb
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> TaskSnapshot {
     let mut snap = state.handle.snapshot();
-    enrich_snapshot(&mut snap, state.acp_available, &state.acp_ui, &state.live);
+    enrich_snapshot(
+        &mut snap,
+        state.acp_available,
+        &state.acp_ui,
+        &state.live,
+        &state.overlay_origin,
+    );
     snap
 }
 
@@ -421,21 +439,36 @@ fn approve_brief(state: State<'_, AppState>, revision: u64) {
     state.handle.send(Event::ApproveBrief { revision });
 }
 
+const DOCK_WIDTH: f64 = 680.0;
+const DOCK_BASE_HEIGHT: f64 = 86.0;
+const TRAY_WIDTH: f64 = 308.0;
+
 #[tauri::command]
-fn set_dock_expanded(app: AppHandle, expanded: bool) {
+fn set_dock_height(app: AppHandle, height: f64) {
     if let Some(dock) = app.get_webview_window("dock") {
-        let new_h = if expanded { 112.0 } else { 66.0 };
+        let new_h = height.clamp(DOCK_BASE_HEIGHT, 340.0);
         let scale = dock.scale_factor().unwrap_or(2.0);
+        let min_y = dock
+            .current_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.work_area().position.y as f64 / m.scale_factor() + 8.0)
+            .unwrap_or(24.0);
         if let (Ok(pos), Ok(size)) = (dock.outer_position(), dock.outer_size()) {
             let old_h = size.height as f64 / scale;
             let dy = new_h - old_h;
-            let _ = dock.set_size(LogicalSize::new(600.0, new_h));
+            let _ = dock.set_size(LogicalSize::new(DOCK_WIDTH, new_h));
             let _ = dock.set_position(LogicalPosition::new(
                 pos.x as f64 / scale,
-                (pos.y as f64 / scale - dy).max(24.0),
+                (pos.y as f64 / scale - dy).max(min_y),
             ));
         }
     }
+}
+
+#[tauri::command]
+fn set_dock_expanded(app: AppHandle, expanded: bool) {
+    set_dock_height(app, if expanded { 134.0 } else { DOCK_BASE_HEIGHT });
 }
 
 #[tauri::command]
@@ -1167,7 +1200,7 @@ async fn dev_input_proof_of_life(state: State<'_, AppState>) -> Result<String, S
     }
 }
 
-fn sync_overlay_bounds(app: &AppHandle) {
+fn sync_overlay_bounds(app: &AppHandle, overlay_origin: &Arc<Mutex<(f64, f64)>>) {
     let Some(overlay) = app.get_webview_window("overlay") else {
         return;
     };
@@ -1175,25 +1208,37 @@ fn sync_overlay_bounds(app: &AppHandle) {
     if monitors.is_empty() {
         return;
     }
-    let mut min_x = i32::MAX;
-    let mut min_y = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut max_y = i32::MIN;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
     for m in monitors {
+        let s = m.scale_factor().max(1.0);
         let p = m.position();
-        let s = m.size();
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x + s.width as i32);
-        max_y = max_y.max(p.y + s.height as i32);
+        let sz = m.size();
+        let lx = p.x as f64 / s;
+        let ly = p.y as f64 / s;
+        let lw = sz.width as f64 / s;
+        let lh = sz.height as f64 / s;
+        min_x = min_x.min(lx);
+        min_y = min_y.min(ly);
+        max_x = max_x.max(lx + lw);
+        max_y = max_y.max(ly + lh);
     }
-    let w = (max_x - min_x).max(1) as u32;
-    let h = (max_y - min_y).max(1) as u32;
-    let _ = overlay.set_position(PhysicalPosition::new(min_x, min_y));
-    let _ = overlay.set_size(PhysicalSize::new(w, h));
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+    if let Ok(mut guard) = overlay_origin.lock() {
+        *guard = (min_x, min_y);
+    }
+    let _ = overlay.set_position(LogicalPosition::new(min_x, min_y));
+    let _ = overlay.set_size(LogicalSize::new(w, h));
 }
 
-fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
+fn build_windows(
+    app: &AppHandle,
+    show_onboarding: bool,
+    overlay_origin: Arc<Mutex<(f64, f64)>>,
+) -> tauri::Result<()> {
     let (mon_x, mon_y, mon_w, mon_h, scale) = app
         .primary_monitor()?
         .map(|m| {
@@ -1224,17 +1269,21 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
         .visible(true)
         .build()?;
     let _ = overlay.set_ignore_cursor_events(true);
-    sync_overlay_bounds(app);
+    sync_overlay_bounds(app, &overlay_origin);
     let app_for_overlay = app.clone();
+    let origin_for_overlay = Arc::clone(&overlay_origin);
     overlay.on_window_event(move |ev| {
         if matches!(ev, WindowEvent::ScaleFactorChanged { .. }) {
-            sync_overlay_bounds(&app_for_overlay);
+            sync_overlay_bounds(&app_for_overlay, &origin_for_overlay);
+            if let Some(st) = app_for_overlay.try_state::<AppState>() {
+                st.handle.send(Event::RefreshSnapshot);
+            }
         }
     });
 
     // Floating dock anchored bottom-center above the macOS Dock.
-    let dock_w = 600.0;
-    let dock_h = 66.0;
+    let dock_w = DOCK_WIDTH;
+    let dock_h = DOCK_BASE_HEIGHT;
     let log_x = mon_x / scale;
     let log_y = mon_y / scale;
     let log_w = mon_w / scale;
@@ -1256,10 +1305,10 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
     let _ = dock.set_size(LogicalSize::new(dock_w, dock_h));
 
     // Menu bar popover (hidden until tray click; hides on blur).
-    let tray_h = if DEV_MODE { 600.0 } else { 460.0 };
+    let tray_h = if DEV_MODE { 680.0 } else { 540.0 };
     let tray = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("tray.html".into()))
         .title("GemDive Menu")
-        .inner_size(280.0, tray_h)
+        .inner_size(TRAY_WIDTH, tray_h)
         .transparent(true)
         .decorations(false)
         .shadow(false)
@@ -1276,30 +1325,57 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
     });
 
     // Isolated consent/review window (excluded from capture & automation).
-    WebviewWindowBuilder::new(app, "consent", WebviewUrl::App("consent.html".into()))
+    let consent = WebviewWindowBuilder::new(app, "consent", WebviewUrl::App("consent.html".into()))
         .title("GemDive · Review")
-        .inner_size(420.0, 360.0)
+        .inner_size(460.0, 460.0)
         .center()
+        .transparent(true)
         .decorations(false)
+        .shadow(false)
         .resizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .content_protected(true)
         .visible(false)
         .build()?;
+    let consent_ref = consent.clone();
+    let app_for_consent = app.clone();
+    consent.on_window_event(move |ev| {
+        if let WindowEvent::CloseRequested { api, .. } = ev {
+            api.prevent_close();
+            if let Some(st) = app_for_consent.try_state::<AppState>() {
+                if let Some(req) = st.handle.snapshot().pending_consent {
+                    st.handle.send(Event::ConsentDecision {
+                        request_id: req.id,
+                        approved: false,
+                        channel: ApprovalChannel::Click,
+                        now_ms: now_ms(),
+                    });
+                }
+            }
+            let _ = consent_ref.hide();
+        }
+    });
 
-    // First-launch onboarding window.
-    WebviewWindowBuilder::new(
+    // First-launch onboarding window (hide on close so it can always be reopened).
+    let onboarding = WebviewWindowBuilder::new(
         app,
         "onboarding",
         WebviewUrl::App("onboarding.html".into()),
     )
     .title("Welcome to GemDive")
-    .inner_size(540.0, 520.0)
+    .inner_size(560.0, 580.0)
     .center()
     .resizable(false)
     .visible(show_onboarding)
     .build()?;
+    let onboard_ref = onboarding.clone();
+    onboarding.on_window_event(move |ev| {
+        if let WindowEvent::CloseRequested { api, .. } = ev {
+            api.prevent_close();
+            let _ = onboard_ref.hide();
+        }
+    });
 
     Ok(())
 }
@@ -1344,8 +1420,30 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                                 (p.x, p.y, s.width as f64 / scale, s.height as f64 / scale)
                             }
                         };
-                        let x = (rx + rw / 2.0 - 140.0).max(8.0);
-                        let y = ry + rh + 4.0;
+                        let desired_h: f64 = if DEV_MODE { 680.0 } else { 540.0 };
+                        let (mon_x, mon_w, mon_h) = app
+                            .available_monitors()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find_map(|m| {
+                                let s = m.scale_factor().max(1.0);
+                                let p = m.position();
+                                let sz = m.size();
+                                let mx = p.x as f64 / s;
+                                let mw = sz.width as f64 / s;
+                                let wa_h = m.work_area().size.height as f64 / s;
+                                if rx >= mx && rx <= mx + mw {
+                                    Some((mx, mw, wa_h))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or((0.0, 1440.0, 900.0));
+                        let clamped_h = desired_h.min((mon_h - 24.0).max(320.0));
+                        let x = (rx + rw / 2.0 - TRAY_WIDTH / 2.0)
+                            .clamp(mon_x + 4.0, (mon_x + mon_w - TRAY_WIDTH - 4.0).max(mon_x + 4.0));
+                        let y = ry + rh - 6.0;
+                        let _ = win.set_size(LogicalSize::new(TRAY_WIDTH, clamped_h));
                         let _ = win.set_position(LogicalPosition::new(x, y));
                         let _ = win.show();
                         let _ = win.set_focus();
@@ -1409,6 +1507,7 @@ pub fn run() {
             });
 
             let acp_available = is_agy_installed();
+            let overlay_origin = Arc::new(Mutex::new((0.0, 0.0)));
             app.manage(AppState {
                 handle,
                 driver,
@@ -1420,13 +1519,14 @@ pub fn run() {
                 acp_ui,
                 acp_available,
                 last_approved_ms,
+                overlay_origin: Arc::clone(&overlay_origin),
             });
 
             let needs_onboarding = !keychain::has_api_key()
                 || !perms.accessibility
                 || !perms.screen_recording
                 || !perms.microphone;
-            build_windows(app.handle(), needs_onboarding)?;
+            build_windows(app.handle(), needs_onboarding, overlay_origin)?;
             setup_tray(app.handle())?;
             Ok(())
         })
@@ -1436,6 +1536,7 @@ pub fn run() {
             toggle_standby,
             stop_run,
             approve_brief,
+            set_dock_height,
             set_dock_expanded,
             resume_run,
             decide_consent,

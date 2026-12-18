@@ -9,18 +9,38 @@ const actionBtn = document.getElementById("actionBtn") as HTMLButtonElement;
 const typeToggle = document.getElementById("typeToggle") as HTMLButtonElement;
 const typedBar = document.getElementById("typedBar") as HTMLFormElement;
 const typedInput = document.getElementById("typedInput") as HTMLInputElement;
+const briefCard = document.getElementById("briefCard")!;
+const briefTag = document.getElementById("briefTag")!;
+const briefGoal = document.getElementById("briefGoal")!;
+const briefApps = document.getElementById("briefApps")!;
+const briefProhibited = document.getElementById("briefProhibited")!;
+const briefCheck = document.getElementById("briefCheck")!;
+const briefCancelBtn = document.getElementById("briefCancelBtn") as HTMLButtonElement;
+const briefApproveBtn = document.getElementById("briefApproveBtn") as HTMLButtonElement;
 const modeButtons = Array.from(
   document.querySelectorAll<HTMLButtonElement>("[data-mode]"),
 );
 
 let latest: TaskSnapshot | null = null;
 let expanded = false;
+let lastRequestedHeight = 86;
+
+function syncDockHeight(showBrief: boolean): void {
+  let target = 86;
+  if (expanded) target += 48;
+  if (showBrief) target += 156;
+  if (target !== lastRequestedHeight) {
+    lastRequestedHeight = target;
+    void bridge.setDockHeight(target);
+  }
+}
 
 async function setExpanded(next: boolean): Promise<void> {
   expanded = next;
   typedBar.hidden = !next;
   typeToggle.setAttribute("aria-pressed", String(next));
-  await bridge.setDockExpanded(next);
+  const showBrief = Boolean(latest && !latest.standby && latest.phase === "ready" && latest.activeBrief);
+  syncDockHeight(showBrief);
   if (next) {
     typedInput.focus();
   }
@@ -43,10 +63,26 @@ function render(snap: TaskSnapshot): void {
   }
 
   const isPaused = snap.phase === "paused";
-  const isReady = snap.phase === "ready" && Boolean(snap.activeBrief);
+  const isReady = !snap.standby && snap.phase === "ready" && Boolean(snap.activeBrief);
   const isLive = !snap.standby && !isPaused && snap.phase !== "stopped";
   wave.className = `wave ${isPaused ? "paused" : isLive ? "live" : "idle"}`;
   modeTitle.classList.toggle("paused", isPaused);
+
+  if (isReady && snap.activeBrief) {
+    briefCard.hidden = false;
+    briefTag.textContent = `Review plan · rev ${snap.activeBrief.revision}`;
+    briefGoal.textContent = snap.activeBrief.goal;
+    briefApps.textContent = snap.activeBrief.allowedApps.length
+      ? snap.activeBrief.allowedApps.join(", ")
+      : "Any active app";
+    briefProhibited.textContent = snap.activeBrief.prohibited.length
+      ? snap.activeBrief.prohibited.join(", ")
+      : "None specified";
+    briefCheck.textContent = snap.activeBrief.successCheck || "Visible confirmation";
+  } else {
+    briefCard.hidden = true;
+  }
+  syncDockHeight(isReady);
 
   for (const btn of modeButtons) {
     btn.setAttribute("aria-pressed", String(!snap.standby && btn.dataset.mode === snap.mode));
@@ -83,6 +119,16 @@ actionBtn.addEventListener("click", () => {
     void bridge.resumeRun();
   } else {
     void bridge.stopRun();
+  }
+});
+
+briefCancelBtn.addEventListener("click", () => {
+  void bridge.stopRun();
+});
+
+briefApproveBtn.addEventListener("click", () => {
+  if (latest?.activeBrief) {
+    void bridge.approveBrief(latest.activeBrief.revision);
   }
 });
 

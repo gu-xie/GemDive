@@ -15,6 +15,7 @@
   --gd-dock-ink: #F1F7FF;
   --gd-dock-muted: rgba(241, 247, 255, 0.68);
   --gd-stop: #FF4D5E;
+  --gd-stop-solid: #C81E32;
   --gd-warn: #F5B041;
   --gd-ok: #2EE59D;
 
@@ -24,6 +25,11 @@
 
 * {
   box-sizing: border-box;
+}
+
+/* Guarantee HTML [hidden] always wins over author display declarations. */
+[hidden] {
+  display: none !important;
 }
 
 html,
@@ -37,6 +43,12 @@ body {
   user-select: none;
   -webkit-user-select: none;
   overflow: hidden;
+}
+
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 button {

@@ -7,6 +7,31 @@
   </head>
   <body>
     <div class="dock-shell">
+      <section class="brief-card" id="briefCard" aria-label="Review proposed task scope" hidden>
+        <div class="brief-head">
+          <span class="mono brief-tag" id="briefTag">Review plan</span>
+          <div class="brief-actions">
+            <button class="brief-cancel" id="briefCancelBtn" type="button">Cancel</button>
+            <button class="brief-approve" id="briefApproveBtn" type="button">Approve &amp; run</button>
+          </div>
+        </div>
+        <p class="brief-goal" id="briefGoal"></p>
+        <dl class="brief-meta">
+          <div>
+            <dt class="mono">Allowed apps</dt>
+            <dd id="briefApps">—</dd>
+          </div>
+          <div>
+            <dt class="mono">Prohibited</dt>
+            <dd id="briefProhibited">—</dd>
+          </div>
+          <div>
+            <dt class="mono">Success check</dt>
+            <dd id="briefCheck">—</dd>
+          </div>
+        </dl>
+      </section>
+
       <form class="typed-bar" id="typedBar" hidden>
         <input
           id="typedInput"
@@ -17,20 +42,21 @@
         />
         <button class="typed-send" type="submit">Send</button>
       </form>
+
       <div class="dock" data-tauri-drag-region>
         <div class="wave idle" id="wave" aria-hidden="true" data-tauri-drag-region>
           <i></i><i></i><i></i><i></i>
         </div>
-        <div class="dock-copy" data-tauri-drag-region>
+        <div class="dock-copy" role="status" aria-live="polite" data-tauri-drag-region>
           <span class="dock-mode" id="modeTitle" data-tauri-drag-region>Standby · ⌃ Space</span>
-          <span class="dock-sub" id="modeSub" data-tauri-drag-region>Press Ctrl + Space to talk</span>
+          <span class="dock-sub" id="modeSub" data-tauri-drag-region>Press ⌃ Space to talk</span>
         </div>
         <div class="mode-pills" role="group" aria-label="Mode">
           <button data-mode="talk" type="button">Talk</button>
           <button data-mode="watch" type="button">Watch</button>
           <button data-mode="do" type="button">Do</button>
         </div>
-        <button class="dock-type mono" id="typeToggle" type="button" title="Type command (⌘K)">⌘K</button>
+        <button class="dock-type mono" id="typeToggle" type="button" title="Type command (⌘K when dock focused)">⌘K</button>
         <button class="dock-action muted" id="actionBtn" type="button">Ask</button>
       </div>
     </div>

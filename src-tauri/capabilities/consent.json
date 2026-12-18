@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "consent",
+  "description": "Allows the isolated consent sheet to listen to snapshots and be dragged by its header.",
+  "windows": ["consent"],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-start-dragging"
+  ]
+}

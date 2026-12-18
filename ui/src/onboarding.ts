@@ -24,6 +24,7 @@ const nextBtn = document.getElementById("nextBtn") as HTMLButtonElement;
 const configuredBanner = document.getElementById("configuredBanner")!;
 const cfgHint = document.getElementById("cfgHint")!;
 const retestKeyBtn = document.getElementById("retestKeyBtn") as HTMLButtonElement;
+const replaceKeyBtn = document.getElementById("replaceKeyBtn") as HTMLButtonElement;
 const deleteKeyBtn = document.getElementById("deleteKeyBtn") as HTMLButtonElement;
 const keyForm = document.getElementById("keyForm") as HTMLFormElement;
 const apiKeyInput = document.getElementById("apiKeyInput") as HTMLInputElement;
@@ -56,6 +57,7 @@ let currentStep = 0;
 let pollTimer: number | null = null;
 let keyStatus: ApiKeyStatus = { configured: false, source: null, maskedHint: null };
 let keyVerified = false;
+let editingKey = false;
 let latestSnap: TaskSnapshot | null = null;
 let pendingOfflineKey = "";
 
@@ -84,8 +86,12 @@ function renderKeyStatus(): void {
     const src = keyStatus.source === "env" ? "GEMINI_API_KEY" : "macOS Keychain";
     cfgHint.textContent = `${src}${keyStatus.maskedHint ? ` · ${keyStatus.maskedHint}` : ""}`;
     deleteKeyBtn.hidden = keyStatus.source === "env";
+    replaceKeyBtn.textContent = editingKey ? "Hide form" : "Replace";
+    keyForm.hidden = !editingKey;
   } else {
     configuredBanner.hidden = true;
+    editingKey = false;
+    keyForm.hidden = false;
   }
   updateStepper();
   if (currentStep === 2) renderSummary();
@@ -263,6 +269,7 @@ keyForm.addEventListener("submit", async (e) => {
     if (res.ok) {
       keyStatus = await bridge.saveApiKey(raw);
       keyVerified = true;
+      editingKey = false;
       apiKeyInput.value = "";
       renderKeyStatus();
       setFeedback(keyFeedback, "ok", `${res.message} Saved to macOS Keychain.`);
@@ -293,6 +300,12 @@ saveAnywayBtn.addEventListener("click", async () => {
   } catch (err) {
     setFeedback(keyFeedback, "err", String(err));
   }
+});
+
+replaceKeyBtn.addEventListener("click", () => {
+  editingKey = !editingKey;
+  renderKeyStatus();
+  if (editingKey) apiKeyInput.focus();
 });
 
 retestKeyBtn.addEventListener("click", async () => {

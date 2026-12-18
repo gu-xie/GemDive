@@ -25,16 +25,21 @@ function render(snap: TaskSnapshot): void {
   cursorWrap.classList.toggle("no-arrow", !ov.cursorVisible);
   cursorImg.hidden = !ov.cursorVisible;
 
-  const tx = Math.round(ov.x - (ov.cursorVisible ? HOTSPOT_X : 0));
-  const ty = Math.round(ov.y - (ov.cursorVisible ? HOTSPOT_Y : 0));
+  const ox = ov.originX ?? 0;
+  const oy = ov.originY ?? 0;
+  const lx = ov.x - ox;
+  const ly = ov.y - oy;
+
+  const tx = Math.round(lx - (ov.cursorVisible ? HOTSPOT_X : 0));
+  const ty = Math.round(ly - (ov.cursorVisible ? HOTSPOT_Y : 0));
   cursorWrap.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
 
   if (ov.pill) {
     cursorPill.hidden = false;
     cursorPill.textContent = ov.pill;
     cursorPill.className = `cursor-pill${ov.pillTone === "cobalt" ? "" : ` ${ov.pillTone}`}`;
-    const nearRight = ov.x + cursorPill.offsetWidth + 36 > window.innerWidth;
-    const nearBottom = ov.y + 64 > window.innerHeight;
+    const nearRight = lx + cursorPill.offsetWidth + 44 > window.innerWidth;
+    const nearBottom = ly + 112 > window.innerHeight;
     cursorWrap.classList.toggle("flip-left", nearRight);
     cursorWrap.classList.toggle("flip-up", nearBottom);
   } else {
@@ -43,8 +48,8 @@ function render(snap: TaskSnapshot): void {
 
   if (ov.targetRing) {
     targetRing.hidden = false;
-    targetRing.style.left = `${ov.targetRing.x}px`;
-    targetRing.style.top = `${ov.targetRing.y}px`;
+    targetRing.style.left = `${ov.targetRing.x - ox}px`;
+    targetRing.style.top = `${ov.targetRing.y - oy}px`;
     targetRing.style.width = `${ov.targetRing.width}px`;
     targetRing.style.height = `${ov.targetRing.height}px`;
   } else {
@@ -53,8 +58,8 @@ function render(snap: TaskSnapshot): void {
 
   if (ov.typingCaret) {
     typingCaret.hidden = false;
-    typingCaret.style.left = `${ov.typingCaret.x}px`;
-    typingCaret.style.top = `${ov.typingCaret.y - 9}px`;
+    typingCaret.style.left = `${ov.typingCaret.x - ox}px`;
+    typingCaret.style.top = `${ov.typingCaret.y - oy - 9}px`;
   } else {
     typingCaret.hidden = true;
   }

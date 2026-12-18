@@ -77,12 +77,20 @@ body,
 
 .cursor-wrap.flip-left .cursor-pill {
   left: auto;
-  right: 8px;
+  right: 36px;
 }
 
 .cursor-wrap.flip-up .cursor-pill {
   top: auto;
-  bottom: 10px;
+  bottom: 36px;
+}
+
+.cursor-wrap.no-arrow.flip-left .cursor-pill {
+  right: 6px;
+}
+
+.cursor-wrap.no-arrow.flip-up .cursor-pill {
+  bottom: 6px;
 }
 
 .cursor-pill.glacier {
