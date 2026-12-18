@@ -5,9 +5,11 @@ use gemdive_core::{InterruptReason, StopLatch};
 
 use crate::InputError;
 
-/// Physical pointer movement threshold (in display points) that triggers
-/// immediate takeover while the input gate is open.
+/// Kept for backwards compatibility; physical mouse movement no longer pauses.
 pub const PHYSICAL_MOVE_THRESHOLD_PX: f64 = 12.0;
+
+/// Maximum interval between two Escape presses to trigger a global hard stop.
+pub const DOUBLE_ESC_WINDOW_MS: u64 = 450;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorEvent {
@@ -75,6 +77,7 @@ mod macos {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
 
     use core_foundation::base::TCFType;
     use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
@@ -84,7 +87,7 @@ mod macos {
     };
     use gemdive_core::{InterruptReason, StopLatch};
 
-    use super::{MonitorEvent, TakeoverMonitor, PHYSICAL_MOVE_THRESHOLD_PX};
+    use super::{MonitorEvent, TakeoverMonitor, DOUBLE_ESC_WINDOW_MS};
     use crate::{InputError, AGENT_EVENT_TAG};
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -115,11 +118,6 @@ mod macos {
                     CGEventType::KeyDown,
                     CGEventType::KeyUp,
                     CGEventType::FlagsChanged,
-                    CGEventType::MouseMoved,
-                    CGEventType::LeftMouseDown,
-                    CGEventType::RightMouseDown,
-                    CGEventType::LeftMouseDragged,
-                    CGEventType::RightMouseDragged,
                 ];
 
                 let make_tap = |location: CGEventTapLocation,
@@ -129,8 +127,7 @@ mod macos {
                     let latch_cb = latch.clone();
                     let _hold_cb = Arc::clone(&hold_mode);
                     let on_event_cb = Arc::clone(&on_event);
-                    let anchor: Cell<Option<(f64, f64)>> = Cell::new(None);
-                    let was_open = Cell::new(false);
+                    let last_esc: Cell<Option<Instant>> = Cell::new(None);
                     let hotkey_held = Cell::new(false);
 
                     unsafe {
@@ -160,12 +157,6 @@ mod macos {
                                     return CallbackResult::Keep;
                                 }
 
-                                let open = latch_cb.is_open();
-                                if !open {
-                                    was_open.set(false);
-                                    anchor.set(None);
-                                }
-
                                 match kind {
                                     CGEventType::KeyDown => {
                                         let code = event.get_integer_value_field(
@@ -175,20 +166,22 @@ mod macos {
                                             EventField::KEYBOARD_EVENT_AUTOREPEAT,
                                         ) != 0;
 
-                                        if code == KeyCode::ESCAPE {
-                                            if !is_repeat {
+                                        if code == KeyCode::ESCAPE && !is_repeat {
+                                            let now = Instant::now();
+                                            let is_double = last_esc.get().is_some_and(|prev| {
+                                                now.duration_since(prev)
+                                                    <= Duration::from_millis(DOUBLE_ESC_WINDOW_MS)
+                                            });
+                                            if is_double {
+                                                last_esc.set(None);
                                                 let epoch = latch_cb.trip();
                                                 on_event_cb(MonitorEvent::Interrupt {
                                                     reason: InterruptReason::Escape,
                                                     epoch,
                                                 });
+                                            } else {
+                                                last_esc.set(Some(now));
                                             }
-                                        } else if open {
-                                            let epoch = latch_cb.trip();
-                                            on_event_cb(MonitorEvent::Interrupt {
-                                                reason: InterruptReason::PhysicalKey,
-                                                epoch,
-                                            });
                                         }
                                     }
                                     CGEventType::KeyUp if hotkey_held.get() => {
@@ -208,37 +201,6 @@ mod macos {
                                         if !flags.contains(CGEventFlags::CGEventFlagControl) {
                                             hotkey_held.set(false);
                                             on_event_cb(MonitorEvent::DeactivateFromHold);
-                                        }
-                                    }
-                                    CGEventType::LeftMouseDown | CGEventType::RightMouseDown
-                                        if open =>
-                                    {
-                                        let epoch = latch_cb.trip();
-                                        on_event_cb(MonitorEvent::Interrupt {
-                                            reason: InterruptReason::PhysicalMouse,
-                                            epoch,
-                                        });
-                                    }
-                                    CGEventType::MouseMoved
-                                    | CGEventType::LeftMouseDragged
-                                    | CGEventType::RightMouseDragged
-                                        if open =>
-                                    {
-                                        let loc = event.location();
-                                        if !was_open.get() {
-                                            was_open.set(true);
-                                            anchor.set(Some((loc.x, loc.y)));
-                                        } else if let Some((ax, ay)) = anchor.get() {
-                                            if (loc.x - ax).hypot(loc.y - ay)
-                                                > PHYSICAL_MOVE_THRESHOLD_PX
-                                            {
-                                                let epoch = latch_cb.trip();
-                                                anchor.set(None);
-                                                on_event_cb(MonitorEvent::Interrupt {
-                                                    reason: InterruptReason::PhysicalMouse,
-                                                    epoch,
-                                                });
-                                            }
                                         }
                                     }
                                     _ => {}

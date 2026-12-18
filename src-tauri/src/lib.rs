@@ -93,6 +93,8 @@ pub struct AppSettings {
     pub hotkey_shortcut: String,
     pub auto_hide_dock: bool,
     pub auto_hide_delay_ms: u64,
+    #[serde(default)]
+    pub allow_screenshots: bool,
     pub voice_enabled: bool,
     pub voice_volume: f32,
     pub voice_name: String,
@@ -124,6 +126,7 @@ impl Default for AppSettings {
             hotkey_shortcut: default_hotkey_shortcut(),
             auto_hide_dock: true,
             auto_hide_delay_ms: 4_000,
+            allow_screenshots: false,
             voice_enabled: true,
             voice_volume: 1.0,
             voice_name: "Fola".into(),
@@ -159,6 +162,9 @@ impl AppSettings {
             if let Ok(ms) = v.parse::<u64>() {
                 s.auto_hide_delay_ms = ms.clamp(1_000, 60_000);
             }
+        }
+        if let Some(v) = memory.get_setting("allow_screenshots") {
+            s.allow_screenshots = v == "1";
         }
         if let Some(v) = memory.get_setting("voice_enabled") {
             s.voice_enabled = v != "0";
@@ -208,6 +214,10 @@ impl AppSettings {
         let _ = memory.set_setting("hotkey_shortcut", &self.hotkey_shortcut);
         let _ = memory.set_setting("auto_hide_dock", if self.auto_hide_dock { "1" } else { "0" });
         let _ = memory.set_setting("auto_hide_delay_ms", &self.auto_hide_delay_ms.to_string());
+        let _ = memory.set_setting(
+            "allow_screenshots",
+            if self.allow_screenshots { "1" } else { "0" },
+        );
         let _ = memory.set_setting("voice_enabled", if self.voice_enabled { "1" } else { "0" });
         let _ = memory.set_setting("voice_volume", &format!("{:.2}", self.voice_volume));
         let _ = memory.set_setting("voice_name", self.voice_name.trim());
@@ -351,6 +361,7 @@ struct CursorUpdate {
     x: f64,
     y: f64,
     gliding: bool,
+    following: bool,
 }
 
 struct ShellHandler {
@@ -485,27 +496,6 @@ impl CommandHandler for ShellHandler {
                 handle.interrupt_now(InterruptReason::VerificationFailed);
                 return;
             }
-            #[cfg(target_os = "macos")]
-            {
-                let snap = handle.snapshot();
-                if snap.session_approved {
-                    if let Some(brief) = snap.active_brief.filter(|b| !b.allowed_apps.is_empty()) {
-                        let allowed = objc2_app_kit::NSWorkspace::sharedWorkspace()
-                            .frontmostApplication()
-                            .is_some_and(|app| {
-                                app.localizedName()
-                                    .is_some_and(|name| brief.allows_app(&name.to_string()))
-                                    || app
-                                        .bundleIdentifier()
-                                        .is_some_and(|id| brief.allows_app(&id.to_string()))
-                            });
-                        if !allowed {
-                            handle.interrupt_now(InterruptReason::FocusLost);
-                            return;
-                        }
-                    }
-                }
-            }
             // Actuate strictly once — never blind retry.
             let mut last_cursor = None;
             let exec_res = driver.execute_with_cursor(epoch, &proposal.action, |pt| {
@@ -517,6 +507,7 @@ impl CommandHandler for ShellHandler {
                         x: pt.x,
                         y: pt.y,
                         gliding: true,
+                        following: false,
                     },
                 );
             });
@@ -528,6 +519,7 @@ impl CommandHandler for ShellHandler {
                         x: pt.x,
                         y: pt.y,
                         gliding: false,
+                        following: false,
                     },
                 );
                 handle.send(Event::SyncCursor(pt));
@@ -686,6 +678,7 @@ impl CommandHandler for ShellHandler {
                         x: pt.x,
                         y: pt.y,
                         gliding: false,
+                        following: false,
                     },
                 );
             }
@@ -815,6 +808,13 @@ fn enrich_snapshot(
     snap.live_error = ls.error;
     snap.api_key_configured = keychain::has_api_key();
     if let Some(card) = snap.engines.iter_mut().find(|e| e.id == "duplex-1") {
+        if let Some(model) = snap.live_model.as_deref() {
+            card.name = if model == "gemini-live-duplex-1" {
+                "Gemini Live Duplex 1".into()
+            } else {
+                "Gemini Live 1".into()
+            };
+        }
         if ls.connected {
             card.status = EngineStatus::Active;
             card.detail = if snap.mode == Mode::Talk {
@@ -946,6 +946,21 @@ const DOCK_MAX_HEIGHT: f64 = 460.0;
 const DOCK_RADIUS: f64 = 24.0;
 const DOCK_TOP_GAP: f64 = 6.0;
 const TRAY_WIDTH: f64 = 290.0;
+
+#[tauri::command]
+fn set_tray_height(app: AppHandle, height: f64) {
+    if let Some(tray) = app.get_webview_window("tray") {
+        let new_h = height.clamp(160.0, 680.0).ceil();
+        let scale = tray.scale_factor().unwrap_or(2.0);
+        if let Ok(size) = tray.outer_size() {
+            let old_h = size.height as f64 / scale;
+            if (old_h - new_h).abs() < 0.5 {
+                return;
+            }
+        }
+        let _ = tray.set_size(LogicalSize::new(TRAY_WIDTH, new_h));
+    }
+}
 
 #[tauri::command]
 fn set_dock_size(app: AppHandle, width: f64, height: f64) {
@@ -1288,6 +1303,15 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
         .clone()
 }
 
+fn apply_content_protection(app: &AppHandle, allow_screenshots: bool) {
+    let protected = !allow_screenshots;
+    for label in ["dock", "overlay"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.set_content_protected(protected);
+        }
+    }
+}
+
 #[tauri::command]
 fn update_settings(
     app: AppHandle,
@@ -1303,7 +1327,7 @@ fn update_settings(
         settings.voice_language = "en-US".into();
     }
     if !matches!(settings.thinking_level.as_str(), "low" | "medium" | "high") {
-        settings.thinking_level = "medium".into();
+        settings.thinking_level = "low".into();
     }
     if !matches!(
         settings.hotkey_shortcut.as_str(),
@@ -1335,6 +1359,7 @@ fn update_settings(
         .live
         .set_audio_output(settings.voice_enabled, settings.voice_volume);
     state.live.set_voice_prefs(settings.to_voice_prefs());
+    apply_content_protection(&app, settings.allow_screenshots);
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     let snap = state.handle.snapshot();
     sync_dock_and_overlay_visibility(
@@ -1616,6 +1641,7 @@ fn delete_api_key(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 async fn select_target_with_decision2(
+    app: AppHandle,
     state: State<'_, AppState>,
     goal: String,
 ) -> Result<String, String> {
@@ -1688,9 +1714,25 @@ async fn select_target_with_decision2(
             .collect(),
     };
 
-    let result = rank_candidates(&api_key, &set, &jpeg)
-        .await
-        .map_err(|e| e.to_string())?;
+    let t_d2 = now_ms();
+    let candidate_count = set.controls.len();
+    let result = match rank_candidates(&api_key, &set, &jpeg).await {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = e.to_string();
+            record_telemetry(
+                &app,
+                &state.telemetry,
+                "decision2",
+                format!("Decision 2 ({candidate_count} candidates)"),
+                Some(now_ms().saturating_sub(t_d2)),
+                false,
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+    };
+    let d2_dur = now_ms().saturating_sub(t_d2);
     let _ = state.memory.record_usage(&UsageEntry {
         request_id: format!("d2-{ts}"),
         model: MODEL_DECISION_2.into(),
@@ -1703,14 +1745,38 @@ async fn select_target_with_decision2(
     // Reject if the task epoch/revision moved while waiting for Decision 2.
     let current = state.handle.snapshot();
     if current.epoch != result.epoch || current.revision != result.revision {
+        record_telemetry(
+            &app,
+            &state.telemetry,
+            "decision2",
+            format!("Decision 2 ({candidate_count} candidates)"),
+            Some(d2_dur),
+            true,
+            Some("stale · discarded".into()),
+        );
         return Ok("stale".into());
     }
 
-    match result.evaluate(
+    let verdict = result.evaluate(
         DEFAULT_MIN_CONFIDENCE,
         DEFAULT_MIN_MARGIN,
         DEFAULT_BLOCKED_THRESHOLD,
-    ) {
+    );
+    let outcome = match &verdict {
+        Verdict::Selected(id) => format!("selected #{id} · {} in", result.usage.input_tokens),
+        Verdict::Blocked => format!("blocked · {} in", result.usage.input_tokens),
+        Verdict::Uncertain => format!("uncertain · {} in", result.usage.input_tokens),
+    };
+    record_telemetry(
+        &app,
+        &state.telemetry,
+        "decision2",
+        format!("Decision 2 ({candidate_count} candidates)"),
+        Some(d2_dur),
+        true,
+        Some(outcome),
+    );
+    match verdict {
         Verdict::Selected(id) => {
             if let Ok(idx) = id.parse::<usize>() {
                 if let Some(ctrl) = controls.get(idx.saturating_sub(1)) {
@@ -1726,16 +1792,14 @@ async fn select_target_with_decision2(
             }
             Ok("uncertain".into())
         }
-        Verdict::Blocked => {
-            state.handle.interrupt_now(InterruptReason::FocusLost);
-            Ok("blocked".into())
-        }
+        Verdict::Blocked => Ok("blocked".into()),
         Verdict::Uncertain => Ok("uncertain".into()),
     }
 }
 
 #[tauri::command]
 async fn escalate_hydrogen(
+    app: AppHandle,
     state: State<'_, AppState>,
     goal: String,
     context: Option<String>,
@@ -1770,7 +1834,35 @@ async fn escalate_hydrogen(
         epoch: snap.epoch,
         observation_id: obs_id.clone(),
     };
-    let resp = plan_step(&api_key, &req).await.map_err(|e| e.to_string())?;
+    let t_h = now_ms();
+    let resp = match plan_step(&api_key, &req).await {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            record_telemetry(
+                &app,
+                &state.telemetry,
+                "hydrogen",
+                "Hydrogen escalation",
+                Some(now_ms().saturating_sub(t_h)),
+                false,
+                Some(msg.clone()),
+            );
+            return Err(msg);
+        }
+    };
+    record_telemetry(
+        &app,
+        &state.telemetry,
+        "hydrogen",
+        format!("Hydrogen ({} actions)", resp.actions.len()),
+        Some(now_ms().saturating_sub(t_h)),
+        true,
+        Some(format!(
+            "{} in / {} out",
+            resp.usage.input_tokens, resp.usage.output_tokens
+        )),
+    );
     let _ = state.memory.record_usage(&UsageEntry {
         request_id: if resp.interaction_id.is_empty() {
             format!("h-{}", now_ms())
@@ -1955,6 +2047,10 @@ fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, S
     match cmd {
         LocalCommand::Interrupt(reason) => {
             state.handle.interrupt_now(reason);
+            Ok(true)
+        }
+        LocalCommand::SetMode(mode) => {
+            state.handle.send(Event::SetMode(mode));
             Ok(true)
         }
         LocalCommand::OpenApp(app_name) => {
@@ -2279,7 +2375,7 @@ fn build_windows(
     });
 
     // Menu bar popover (hidden until tray click; hides on blur with macOS grace window).
-    let tray_h = if DEV_MODE { 652.0 } else { 512.0 };
+    let tray_h = 280.0;
     let tray_builder = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("tray.html".into()))
         .title("GemDive Menu")
         .inner_size(TRAY_WIDTH, tray_h)
@@ -2628,6 +2724,61 @@ pub fn run() {
                 Arc::clone(&tray_opened_at_ms),
                 Arc::clone(&tray_hidden_at_ms),
             )?;
+            apply_content_protection(app.handle(), initial_settings.allow_screenshots);
+
+            // In Watch mode, gently trail the user's real pointer so Gem's
+            // overlay cursor visibly follows along. Sleeps completely otherwise.
+            let follow_app = app.handle().clone();
+            let mut follow_snaps = handle.subscribe();
+            tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(40));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    if follow_snaps
+                        .wait_for(|s| !s.standby && s.mode == Mode::Watch && s.overlay.cursor_visible)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let mut last: Option<(f64, f64)> = None;
+                    loop {
+                        let active = {
+                            let s = follow_snaps.borrow();
+                            !s.standby && s.mode == Mode::Watch && s.overlay.cursor_visible
+                        };
+                        if !active {
+                            break;
+                        }
+                        if let Some(pt) = current_cursor_location() {
+                            let moved = last.is_none_or(|(lx, ly)| {
+                                (pt.x - lx).hypot(pt.y - ly) > 1.0
+                            });
+                            if moved {
+                                last = Some((pt.x, pt.y));
+                                let _ = follow_app.emit_to(
+                                    "overlay",
+                                    CURSOR_EVENT,
+                                    CursorUpdate {
+                                        x: pt.x + 14.0,
+                                        y: pt.y + 14.0,
+                                        gliding: false,
+                                        following: true,
+                                    },
+                                );
+                            }
+                        }
+                        tokio::select! {
+                            _ = tick.tick() => {}
+                            res = follow_snaps.changed() => {
+                                if res.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
             setup_tray(app.handle(), tray_opened_at_ms, tray_hidden_at_ms)?;
             handle.send(Event::RefreshSnapshot);
 
@@ -2652,6 +2803,7 @@ pub fn run() {
             stop_run,
             approve_brief,
             set_dock_size,
+            set_tray_height,
             overlay_capture_rect,
             resume_run,
             decide_consent,

@@ -2,6 +2,23 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [Unreleased]
+
+### Modes, cursor, and voice
+- Added explicit deterministic voice and typed mode switching (`talk mode`, `watch mode`, `do mode`, plus `switch to` / `go to` / `enter` / `enable` / `change to` prefixes with optional `Hey Gem` / `please`). Ambiguous sentences are ignored.
+- Made the floating island orb clickable to pop open and pin the mode picker, and color-coded it by mode (**Talk** blue, **Watch** cyan, **Do** violet) along with the island edge, mode label, and matching pill dots.
+- In **Watch** mode, Gem's overlay cursor now smoothly trails your real pointer (with a slight offset so it stays beside your cursor) and uses zero CPU when outside Watch mode.
+- Tightened the default system prompt so silence is the default while acting—no dead-air filler or step narration—and Gem no longer refuses routine desktop clicks, typing, or app actions.
+
+### Safety and telemetry
+- Removed automatic pauses on mouse movement/clicks, physical key presses, and focus/frontmost-app changes so Do mode keeps running uninterrupted until stopped.
+- Changed global cancel from single `Esc` to **double `Esc`** (`Esc ×2` within 450 ms) so pressing `Esc` once continues to dismiss menus and dialogs normally.
+- Added **Decision 2** and **Hydrogen** telemetry recording (latency, candidate/action counts, token usage, outcome, and errors) and stat cards in a balanced 4×2 grid under **Settings → Telemetry**.
+
+### Menu bar and settings
+- Cleaned up the macOS menu bar popover: it now auto-fits its height to its content (removing extra bottom space and the double inner border), shows a live status dot, highlights the selected mode, collapses permissions to a single row when all three are granted, tucks engines (showing the active Live model), Hydrogen escalation, and usage under **Advanced**, and uses native full-width menu rows.
+- Added an **Allow screenshots of GemDive** toggle in **Settings → General** (off by default) to include or exclude the floating dock and cursor overlay from macOS screenshots.
+
 ## [0.1.9]
 
 ### Do mode and voice

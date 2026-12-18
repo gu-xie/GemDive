@@ -1,9 +1,10 @@
-use crate::state::{ActionKind, EffectKind, InterruptReason};
+use crate::state::{ActionKind, EffectKind, InterruptReason, Mode};
 
 /// Result of deterministic Tier-1 local command matching (no model call).
 #[derive(Debug, Clone, PartialEq)]
 pub enum LocalCommand {
     Interrupt(InterruptReason),
+    SetMode(Mode),
     Action {
         label: String,
         action: ActionKind,
@@ -79,6 +80,24 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
         "wait" | "pause" | "pause now" | "pause the task" | "hold on" | "hang on" => {
             Some(LocalCommand::Interrupt(InterruptReason::PauseButton))
         }
+        "talk mode"
+        | "switch to talk mode"
+        | "go to talk mode"
+        | "enter talk mode"
+        | "enable talk mode"
+        | "change to talk mode" => Some(LocalCommand::SetMode(Mode::Talk)),
+        "watch mode"
+        | "switch to watch mode"
+        | "go to watch mode"
+        | "enter watch mode"
+        | "enable watch mode"
+        | "change to watch mode" => Some(LocalCommand::SetMode(Mode::Watch)),
+        "do mode"
+        | "switch to do mode"
+        | "go to do mode"
+        | "enter do mode"
+        | "enable do mode"
+        | "change to do mode" => Some(LocalCommand::SetMode(Mode::Do)),
         "scroll down" | "page down" => Some(LocalCommand::Action {
             label: "Scroll down".into(),
             action: ActionKind::Scroll { dx: 0, dy: -420 },
@@ -188,5 +207,21 @@ mod tests {
             parse_local_command("find the overdue invoices and draft a note"),
             None
         );
+    }
+
+    #[test]
+    fn only_explicit_phrases_switch_modes() {
+        assert_eq!(parse_local_command("Gem, switch to do mode!"), Some(LocalCommand::SetMode(Mode::Do)));
+        assert_eq!(parse_local_command("go to watch mode please"), Some(LocalCommand::SetMode(Mode::Watch)));
+        assert_eq!(parse_local_command("Talk mode."), Some(LocalCommand::SetMode(Mode::Talk)));
+        for phrase in [
+            "don't go to do mode",
+            "what is watch mode",
+            "let's talk",
+            "do something",
+            "watch this video",
+        ] {
+            assert_eq!(parse_local_command(phrase), None, "unexpected match for {phrase}");
+        }
     }
 }

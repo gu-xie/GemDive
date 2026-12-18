@@ -3,6 +3,7 @@ import { createVoiceTipTracker } from "./voiceTips";
 import { bridge, subscribeSnapshot } from "./bridge";
 import type { Mode, TaskSnapshot } from "./types";
 
+const orbBtn = document.getElementById("orbBtn") as HTMLButtonElement;
 const wave = document.getElementById("wave")!;
 const modeTitle = document.getElementById("modeTitle")!;
 const captions = document.getElementById("captions")!;
@@ -50,6 +51,7 @@ const modeButtons = Array.from(
 let latest: TaskSnapshot | null = null;
 let expanded = false;
 let hovering = false;
+let modeMenuOpen = false;
 
 const COMPACT_WIDTH = 420;
 const WIDE_WIDTH = 600;
@@ -73,8 +75,9 @@ function syncLayout(): void {
   const standby = latest?.standby ?? true;
   const focusInside = document.activeElement !== document.body &&
     island.contains(document.activeElement);
-  const needsControls = expanded || hovering || focusInside;
+  const needsControls = expanded || hovering || focusInside || modeMenuOpen;
   island.classList.toggle("show-controls", needsControls);
+  orbBtn.setAttribute("aria-expanded", String(needsControls));
   const busyCap = !shareChip.hidden || !pauseBtn.hidden;
   const wide = needsControls || busyCap || !captions.hidden || !briefCard.hidden || !taskRow.hidden ||
     !voiceTip.hidden || expanded;
@@ -205,7 +208,7 @@ function render(snap: TaskSnapshot): void {
   taskRow.hidden = !working;
   if (working && isRunning && !snap.sessionApproved) {
     // The task row already shows the goal, so use the status line for how to pause.
-    modeSub.textContent = "Move the mouse or press a key to pause";
+    modeSub.textContent = "Say “Pause” or press Esc ×2 to stop";
     modeSub.title = modeSub.textContent;
   }
   if (working && snap.activeBrief) {
@@ -219,6 +222,9 @@ function render(snap: TaskSnapshot): void {
     (snap.mode === "watch" || snap.mode === "do") && snap.permissions.screenRecording;
   shareChip.hidden = !sharing;
   const lastLine = turn;
+  island.classList.toggle("mode-talk", snap.mode === "talk");
+  island.classList.toggle("mode-watch", snap.mode === "watch");
+  island.classList.toggle("mode-do", snap.mode === "do");
   island.classList.toggle("live", isLiveWave || isPaused || isReady || Boolean(snap.liveConnecting));
   island.classList.toggle("speaking", isLiveWave && lastLine.startsWith("Gem:"));
   island.classList.toggle("paused", isPaused);
@@ -254,15 +260,23 @@ function render(snap: TaskSnapshot): void {
     actionBtn.textContent = "Resume";
     actionBtn.className = "dock-action resume";
   } else {
-    actionBtn.textContent = "■ Stop · Esc";
+    actionBtn.textContent = "■ Stop · Esc×2";
     actionBtn.className = "dock-action";
   }
   syncLayout();
 }
 
+orbBtn.addEventListener("click", () => {
+  modeMenuOpen = !modeMenuOpen;
+  void bridge.setDockPinned(modeMenuOpen || expanded || hovering);
+  syncLayout();
+});
+
 for (const btn of modeButtons) {
   btn.addEventListener("click", () => {
+    modeMenuOpen = false;
     void bridge.setMode(btn.dataset.mode as Mode);
+    syncLayout();
   });
 }
 
@@ -339,6 +353,10 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (expanded) {
       void setExpanded(false);
+    } else if (modeMenuOpen) {
+      modeMenuOpen = false;
+      void bridge.setDockPinned(hovering);
+      syncLayout();
     } else if (latest?.standby) {
       void bridge.dismissDock();
     } else {
@@ -367,7 +385,7 @@ document.body.addEventListener("mouseleave", () => {
     hovering = false;
     syncLayout();
   }, 250);
-  if (!expanded) {
+  if (!expanded && !modeMenuOpen) {
     void bridge.setDockPinned(false);
   }
 });

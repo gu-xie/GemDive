@@ -11,6 +11,7 @@ interface CursorUpdate {
   x: number;
   y: number;
   gliding: boolean;
+  following?: boolean;
 }
 
 // Approved cursor hotspot is (2, 2) logical pixels from the top left.
@@ -47,12 +48,19 @@ let originX = 0;
 let originY = 0;
 let cursorArrowVisible = false;
 
-function positionCursor(gx: number, gy: number, hasPill: boolean, gliding: boolean): void {
+function positionCursor(
+  gx: number,
+  gy: number,
+  hasPill: boolean,
+  gliding: boolean,
+  following = false,
+): void {
   const lx = gx - originX;
   const ly = gy - originY;
   const tx = Math.round(lx - (cursorArrowVisible ? HOTSPOT_X : 0));
   const ty = Math.round(ly - (cursorArrowVisible ? HOTSPOT_Y : 0));
   cursorWrap.classList.toggle("gliding", gliding);
+  cursorWrap.classList.toggle("following", !gliding && following);
   cursorWrap.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
   if (hasPill) {
     const nearRight = lx + cursorPill.offsetWidth + 44 > window.innerWidth;
@@ -74,7 +82,7 @@ function render(snap: TaskSnapshot): void {
   originX = ov.originX ?? 0;
   originY = ov.originY ?? 0;
 
-  if (!ov.cursorVisible || !snap.gateOpen) {
+  if (!ov.cursorVisible || (!snap.gateOpen && snap.mode !== "watch")) {
     liveCursor = null;
   }
 
@@ -92,7 +100,13 @@ function render(snap: TaskSnapshot): void {
 
   const gx = liveCursor ? liveCursor.x : ov.x;
   const gy = liveCursor ? liveCursor.y : ov.y;
-  positionCursor(gx, gy, Boolean(ov.pill), liveCursor?.gliding ?? false);
+  positionCursor(
+    gx,
+    gy,
+    Boolean(ov.pill),
+    liveCursor?.gliding ?? false,
+    liveCursor?.following ?? false,
+  );
 
   if (ov.targetRing) {
     targetRing.hidden = false;
@@ -115,7 +129,13 @@ function render(snap: TaskSnapshot): void {
 
 void listen<CursorUpdate>(CURSOR_EVENT, (event) => {
   liveCursor = event.payload;
-  positionCursor(event.payload.x, event.payload.y, !cursorPill.hidden, event.payload.gliding);
+  positionCursor(
+    event.payload.x,
+    event.payload.y,
+    !cursorPill.hidden,
+    event.payload.gliding,
+    Boolean(event.payload.following),
+  );
 });
 
 void subscribeSnapshot(render);

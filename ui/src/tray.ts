@@ -13,12 +13,17 @@ const syncBrandLogo = () => {
 syncBrandLogo();
 darkScheme.addEventListener("change", syncBrandLogo);
 
+const popoverEl = document.getElementById("popover")!;
 const enginesEl = document.getElementById("engines")!;
+const permsSummary = document.getElementById("permsSummary")!;
+const permsList = document.getElementById("permsList")!;
 const permAx = document.getElementById("permAx") as HTMLButtonElement;
 const permScreen = document.getElementById("permScreen") as HTMLButtonElement;
 const permMic = document.getElementById("permMic") as HTMLButtonElement;
+const liveDot = document.getElementById("liveDot")!;
 const liveLabel = document.getElementById("liveLabel")!;
 const liveToggleBtn = document.getElementById("liveToggleBtn") as HTMLButtonElement;
+const advancedBox = document.getElementById("advancedBox") as HTMLDetailsElement;
 const hydrogenForm = document.getElementById("hydrogenForm") as HTMLFormElement;
 const hydrogenGoal = document.getElementById("hydrogenGoal") as HTMLInputElement;
 const hotkeyHint = document.getElementById("hotkeyHint")!;
@@ -51,21 +56,43 @@ async function refreshUsage(): Promise<void> {
   }
 }
 
+let lastTrayHeight = 0;
+function syncTrayHeight(): void {
+  const h = Math.ceil(popoverEl.getBoundingClientRect().height);
+  if (h > 0 && h !== lastTrayHeight) {
+    lastTrayHeight = h;
+    void bridge.setTrayHeight(h);
+  }
+}
+
+new ResizeObserver(syncTrayHeight).observe(popoverEl);
+advancedBox.addEventListener("toggle", () => window.requestAnimationFrame(syncTrayHeight));
+
 function render(snap: TaskSnapshot): void {
   isConnected = snap.liveConnected;
   for (const btn of modeButtons) {
-    btn.setAttribute("aria-pressed", String(!snap.standby && btn.dataset.mode === snap.mode));
+    btn.setAttribute("aria-pressed", String(btn.dataset.mode === snap.mode));
   }
 
-  liveLabel.textContent = snap.liveConnected
-    ? `Live · ${snap.liveModel === "gemini-live-1" ? "Live 1" : "Duplex 1"}`
-    : snap.liveConnecting
-      ? "Live · Connecting…"
-      : !snap.apiKeyConfigured
-        ? "Live · No API key"
+  liveDot.className = `status-dot${
+    snap.liveConnected
+      ? " connected"
+      : snap.liveConnecting
+        ? " connecting"
         : snap.liveError
-          ? "Live · Error"
-          : "Live · Offline";
+          ? " error"
+          : ""
+  }`;
+  liveLabel.textContent = snap.liveConnected
+    ? `Connected · ${snap.liveModel === "gemini-live-1" ? "Live 1" : "Duplex 1"}`
+    : snap.liveConnecting
+      ? "Connecting…"
+      : !snap.apiKeyConfigured
+        ? "No API key"
+        : snap.liveError
+          ? "Connection error"
+          : "Offline";
+  liveLabel.classList.toggle("muted", !snap.liveConnected);
   liveToggleBtn.disabled = snap.liveConnecting;
   liveToggleBtn.textContent = snap.liveConnected
     ? "Disconnect"
@@ -90,6 +117,12 @@ function render(snap: TaskSnapshot): void {
     }),
   );
 
+  const allGranted =
+    snap.permissions.accessibility &&
+    snap.permissions.screenRecording &&
+    snap.permissions.microphone;
+  permsSummary.hidden = !allGranted;
+  permsList.hidden = allGranted;
   permAx.textContent = snap.permissions.accessibility ? "Granted" : "Grant";
   permAx.classList.toggle("ok", snap.permissions.accessibility);
   permScreen.textContent = snap.permissions.screenRecording ? "Granted" : "Grant";
@@ -101,6 +134,7 @@ function render(snap: TaskSnapshot): void {
   }
 
   devPanel.hidden = !snap.devMode;
+  window.requestAnimationFrame(syncTrayHeight);
 }
 
 for (const btn of modeButtons) {
@@ -235,7 +269,7 @@ function formatShortcut(sc?: string): string {
 
 function applyHotkeyHint(s: AppSettings): void {
   const key = formatShortcut(s.hotkeyShortcut);
-  hotkeyHint.textContent = s.hotkeyMode === "hold" ? `Hold: ${key}` : `Toggle: ${key}`;
+  hotkeyHint.textContent = s.hotkeyMode === "hold" ? `${key} hold` : `${key} toggle`;
 }
 
 function showUpdateBanner(info: UpdateInfo | null): void {
@@ -252,7 +286,7 @@ updateBanner.addEventListener("click", () => {
 });
 
 void bridge.getAppVersion().then((v) => {
-  trayVersion.textContent = `v${v} · Rust`;
+  trayVersion.textContent = `v${v}`;
 }).catch(() => {});
 void bridge.getPendingUpdate().then(showUpdateBanner).catch(() => {});
 void listen<UpdateInfo>("gemdive://update-available", (ev) => showUpdateBanner(ev.payload));

@@ -71,6 +71,10 @@ body,
   transition: opacity 0.14s ease;
 }
 
+.cursor-wrap.following {
+  transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+}
+
 .cursor-wrap.hidden {
   opacity: 0;
 }
