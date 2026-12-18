@@ -36,8 +36,12 @@ fn normalize_command(raw: &str) -> String {
     let s = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
 
     let command = s
-        .strip_prefix("hey gem ")
+        .strip_prefix("hey gemdive ")
+        .or_else(|| s.strip_prefix("hey gem dive "))
+        .or_else(|| s.strip_prefix("hey gem "))
         .or_else(|| s.strip_prefix("hey jem "))
+        .or_else(|| s.strip_prefix("gemdive "))
+        .or_else(|| s.strip_prefix("gem dive "))
         .or_else(|| s.strip_prefix("gem "))
         .or_else(|| s.strip_prefix("jem "))
         .unwrap_or(&s);
@@ -127,29 +131,219 @@ pub enum VoiceControl {
 }
 
 pub fn voice_control(raw: &str) -> Option<VoiceControl> {
-    match normalize_command(raw).as_str() {
-        "i approve" | "approve" | "approve once" | "approve the plan" | "i approve the plan" => {
-            Some(VoiceControl::ApproveOnce)
-        }
+    let norm = normalize_command(raw);
+    let stripped = norm
+        .strip_prefix("okay ")
+        .or_else(|| norm.strip_prefix("ok "))
+        .or_else(|| norm.strip_prefix("yes "))
+        .or_else(|| norm.strip_prefix("yeah "))
+        .unwrap_or(&norm);
+    match stripped {
+        "i approve"
+        | "approve"
+        | "approved"
+        | "approve it"
+        | "approve that"
+        | "approve once"
+        | "approve the plan"
+        | "i approve the plan" => Some(VoiceControl::ApproveOnce),
         "approve for session"
         | "approve for the session"
         | "approve for this session"
         | "i approve for this session"
-        | "i approve for the session" => Some(VoiceControl::ApproveSession),
+        | "i approve for the session"
+        | "approve session"
+        | "approve all" => Some(VoiceControl::ApproveSession),
         "approve send" | "approve sending" => Some(VoiceControl::ApproveSend),
         "resume" | "resume the task" | "continue" | "keep going" => Some(VoiceControl::Resume),
         _ => None,
     }
 }
 
+fn strip_filler_prefixes(mut s: &str) -> &str {
+    for _ in 0..3 {
+        let next = s
+            .strip_prefix("okay ")
+            .or_else(|| s.strip_prefix("ok "))
+            .or_else(|| s.strip_prefix("alright "))
+            .or_else(|| s.strip_prefix("all right "))
+            .or_else(|| s.strip_prefix("just "))
+            .or_else(|| s.strip_prefix("now "))
+            .or_else(|| s.strip_prefix("can you "))
+            .or_else(|| s.strip_prefix("could you "))
+            .or_else(|| s.strip_prefix("would you "))
+            .or_else(|| s.strip_prefix("go ahead and "))
+            .or_else(|| s.strip_prefix("please "));
+        match next {
+            Some(rest) => s = rest,
+            None => break,
+        }
+    }
+    s
+}
+
+/// Returns `true` when `raw` is an unambiguous spoken phrase requesting to
+/// stop/end the active session immediately (even safe to match on non-final
+/// transcripts when `multi_word_only` is `true`).
+pub fn is_hard_stop_phrase(raw: &str, multi_word_only: bool) -> bool {
+    let norm = normalize_command(raw);
+    let s = strip_filler_prefixes(&norm);
+    let multi = matches!(
+        s,
+        "stop now"
+            | "stop it"
+            | "stop everything"
+            | "stop doing that"
+            | "stop the task"
+            | "stop this task"
+            | "stop task"
+            | "stop listening"
+            | "stop the session"
+            | "stop this session"
+            | "stop session"
+            | "end the session"
+            | "end this session"
+            | "end session"
+            | "end it"
+            | "cancel the session"
+            | "cancel this session"
+            | "cancel session"
+            | "cancel the task"
+            | "cancel this task"
+            | "cancel task"
+            | "cancel everything"
+            | "quit the session"
+            | "quit this session"
+            | "quit session"
+            | "exit session"
+            | "close session"
+            | "shut down"
+            | "turn off"
+            | "go to sleep"
+            | "thats enough"
+            | "im done"
+            | "were done"
+            | "all done"
+            | "abort"
+            | "halt"
+            | "disconnect"
+    );
+    if multi {
+        return true;
+    }
+    if multi_word_only {
+        return false;
+    }
+    matches!(s, "stop" | "cancel" | "goodbye" | "bye")
+}
+
+/// Returns `true` when a spoken/typed prompt outside Do mode clearly instructs
+/// Gem to perform a desktop action (used to auto-switch from Talk/Watch to Do
+/// mode without bypassing the task approval gate).
+pub fn has_explicit_action_intent(raw: &str) -> bool {
+    if matches!(
+        parse_local_command(raw),
+        Some(LocalCommand::Action { .. } | LocalCommand::OpenApp(_))
+    ) {
+        return true;
+    }
+    let norm = normalize_command(raw);
+    if norm.is_empty() || is_hard_stop_phrase(&norm, false) || parse_mode_switch(&norm).is_some() {
+        return false;
+    }
+    for banned in [
+        "dont ",
+        "do not ",
+        "never ",
+        "what ",
+        "why ",
+        "how ",
+        "where ",
+        "when ",
+        "who ",
+        "is ",
+        "are ",
+        "did ",
+        "does ",
+        "should i ",
+        "explain ",
+        "describe ",
+        "tell me ",
+        "show me what ",
+        "show me ",
+        "read ",
+        "summarize ",
+        "look at ",
+        "check if ",
+        "check whether ",
+    ] {
+        if norm.starts_with(banned) {
+            return false;
+        }
+    }
+    let s = strip_filler_prefixes(&norm);
+    if s.starts_with("switch to ") || s.starts_with("switch screen") || s.starts_with("go to talk")
+        || s.starts_with("go to watch")
+        || s.starts_with("go to do")
+        || s.starts_with("go to sleep")
+    {
+        return false;
+    }
+    const VERBS: &[&str] = &[
+        "click ",
+        "double click ",
+        "right click ",
+        "tap ",
+        "press ",
+        "hit ",
+        "type ",
+        "enter ",
+        "scroll ",
+        "open ",
+        "launch ",
+        "close ",
+        "quit ",
+        "minimize ",
+        "maximize ",
+        "navigate to ",
+        "go to ",
+        "select ",
+        "uncheck ",
+        "toggle ",
+        "drag ",
+        "fill ",
+        "search for ",
+        "search ",
+        "play ",
+        "move ",
+        "start a new ",
+        "create a new ",
+        "make a new ",
+        "create ",
+        "delete ",
+        "remove ",
+        "send ",
+        "reply ",
+        "submit ",
+        "save ",
+        "copy ",
+        "paste ",
+        "cut ",
+        "zoom ",
+        "focus ",
+    ];
+    VERBS.iter().any(|v| s.starts_with(v))
+        || matches!(s, "undo" | "redo" | "refresh" | "reload" | "copy" | "paste" | "save")
+}
+
 /// Parses short deterministic spoken/typed commands without invoking any LLM.
 /// Returns `None` for open-ended or ambiguous utterances.
 pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
     let command = normalize_command(raw);
+    if is_hard_stop_phrase(&command, false) {
+        return Some(LocalCommand::Interrupt(InterruptReason::StopPhrase));
+    }
     match command.as_str() {
-        "stop" | "stop now" | "cancel" | "abort" | "halt" => {
-            Some(LocalCommand::Interrupt(InterruptReason::StopPhrase))
-        }
         "wait" | "pause" | "pause now" | "pause the task" | "hold on" | "hang on" => {
             Some(LocalCommand::Interrupt(InterruptReason::PauseButton))
         }
@@ -198,7 +392,12 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
                 return Some(LocalCommand::SetMode(mode));
             }
             if let Some(rest) = command.strip_prefix("open ") {
-                let app = rest.trim();
+                let mut app = rest.trim();
+                for article in ["up ", "a ", "an ", "the "] {
+                    if let Some(stripped) = app.strip_prefix(article) {
+                        app = stripped.trim();
+                    }
+                }
                 if !app.is_empty() && app.len() <= 40 && app.split_whitespace().count() <= 3 {
                     return Some(LocalCommand::OpenApp(app.to_string()));
                 }
@@ -300,6 +499,29 @@ mod tests {
             Some(LocalCommand::Interrupt(InterruptReason::StopPhrase))
         );
         for phrase in [
+            "end the session",
+            "stop this session",
+            "Gem, stop listening",
+            "okay cancel the task",
+            "disconnect",
+            "go to sleep",
+            "I'm done",
+        ] {
+            assert_eq!(
+                parse_local_command(phrase),
+                Some(LocalCommand::Interrupt(InterruptReason::StopPhrase)),
+                "expected hard stop for {phrase:?}"
+            );
+        }
+        assert_eq!(
+            parse_local_command("open a browser"),
+            Some(LocalCommand::OpenApp("browser".into()))
+        );
+        assert_eq!(
+            parse_local_command("open up Discord"),
+            Some(LocalCommand::OpenApp("discord".into()))
+        );
+        for phrase in [
             "keep going",
             "Gem, continue",
             "don't pause",
@@ -307,6 +529,34 @@ mod tests {
             "wait for the file",
         ] {
             assert_eq!(parse_local_command(phrase), None);
+        }
+    }
+
+    #[test]
+    fn detects_explicit_action_intent_without_false_positives() {
+        for phrase in [
+            "click the login button",
+            "can you open Chrome",
+            "please scroll down",
+            "type hello world",
+            "go to play2048.co",
+            "search for weather",
+            "play 2048",
+        ] {
+            assert!(has_explicit_action_intent(phrase), "expected action intent: {phrase:?}");
+        }
+        for phrase in [
+            "what is on my screen",
+            "how do I open settings",
+            "explain this error",
+            "don't click that",
+            "switch to watch mode",
+            "go to sleep",
+            "end the session",
+            "tell me about 2048",
+            "show me the chart",
+        ] {
+            assert!(!has_explicit_action_intent(phrase), "unexpected action intent: {phrase:?}");
         }
     }
 

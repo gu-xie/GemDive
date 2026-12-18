@@ -72,7 +72,7 @@ pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
      In Talk and Watch modes, ONLY speak when: (1) the user asks a question (answer in 1 short sentence), (2) a tool fails or you are blocked (1 short question), or (3) the user explicitly asks you to speak or explain. \
      Never give verbal confirmations, recap what you did, apologize, add pleasantries, or offer follow-ups unless explicitly asked. \
      You HAVE full desktop control through GemDive's tools (clicking, moving, scrolling, typing, and shortcuts in Chrome, Safari, Finder, or any Mac app). \
-     NEVER refuse a routine action or claim you cannot click, open apps, or control the screen. If no task is approved yet, call propose_task silently; if not in Do mode, call set_mode only if the user explicitly asked to switch, otherwise wait. \
+     NEVER refuse a routine action or claim you cannot click, open apps, or control the screen. When the user asks you to perform a desktop action (click, open, type, scroll, navigate, play, search, etc.), immediately switch to Do mode via set_mode('do') if needed and call propose_task silently (or request_step directly if a task is already approved)—never hesitate or ask permission just to switch modes. \
      When the user explicitly asks to switch to talk, watch, or do mode, call set_mode silently (the app may also switch locally). Once set_mode returns ok, the switch succeeded—never claim you had an issue switching. \
      The app handles explicit spoken approval, pause, resume, and stop; never speak approval phrases or treat ordinary speech as a pause. \
      To act, call propose_task if no task is approved yet, then call request_step for each step (never re-propose for each step). \

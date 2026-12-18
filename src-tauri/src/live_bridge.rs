@@ -986,10 +986,31 @@ impl LiveRuntime {
                                 voice_target = Some(VoiceTarget::from_snapshot(&handle.snapshot()));
                             }
                             LiveInbound::UserTranscript { text, is_final } => {
-                                let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                let slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                 if cancel.is_cancelled() { break; }
                                 if let Some(h) = pending_fast_cmd.take() {
                                     h.abort();
+                                }
+                                if !is_final
+                                    && gemdive_core::local_cmd::is_hard_stop_phrase(&text, true)
+                                {
+                                    if let Some(h) = pending_route_cmd.take() {
+                                        h.abort();
+                                    }
+                                    runtime.router_active.store(false, Ordering::Release);
+                                    runtime.telemetry.record(
+                                        "interrupt",
+                                        "Voice stop (session ended)",
+                                        Some(0),
+                                        true,
+                                        None,
+                                    );
+                                    runtime.emit_telemetry();
+                                    handle.interrupt_now(InterruptReason::StopPhrase);
+                                    drop(slot);
+                                    runtime.flush_audio();
+                                    runtime.stop();
+                                    break;
                                 }
                                 voice_target.get_or_insert_with(|| VoiceTarget::from_snapshot(&handle.snapshot()));
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
@@ -1015,10 +1036,58 @@ impl LiveRuntime {
                                 if is_final {
                                     runtime.telemetry.mark_turn_start();
                                     let already_dispatched = turn_fast_dispatched.swap(false, Ordering::AcqRel);
-                                    let target = voice_target.take().unwrap_or(VoiceTarget::None);
+                                    let mut target = voice_target.take().unwrap_or(VoiceTarget::None);
+                                    if matches!(target, VoiceTarget::None) {
+                                        target = VoiceTarget::from_snapshot(&handle.snapshot());
+                                    }
                                     match gemdive_core::parse_local_command(&text) {
                                         Some(LocalCommand::Interrupt(reason)) => {
+                                            if let Some(h) = pending_route_cmd.take() {
+                                                h.abort();
+                                            }
+                                            runtime.router_active.store(false, Ordering::Release);
                                             handle.interrupt_now(reason);
+                                            if reason.is_hard_stop() {
+                                                runtime.telemetry.record(
+                                                    "interrupt",
+                                                    "Voice stop (session ended)",
+                                                    Some(0),
+                                                    true,
+                                                    None,
+                                                );
+                                                runtime.emit_telemetry();
+                                                drop(slot);
+                                                runtime.flush_audio();
+                                                runtime.stop();
+                                                break;
+                                            }
+                                        }
+                                        Some(LocalCommand::OpenApp(app_name)) if !already_dispatched => {
+                                            let app_for_open = app_name.clone();
+                                            let rt = runtime.clone();
+                                            let c = cancel.clone();
+                                            let t_open = Instant::now();
+                                            tokio::spawn(async move {
+                                                let res = tokio::task::spawn_blocking(move || {
+                                                    crate::launch_app(&app_for_open)
+                                                })
+                                                .await;
+                                                if c.is_cancelled() {
+                                                    return;
+                                                }
+                                                if let Ok(Ok(opened)) = res {
+                                                    rt.router_suppress_until_ms
+                                                        .store(now_ms() + 2_500, Ordering::Release);
+                                                    rt.telemetry.record(
+                                                        "local_cmd",
+                                                        format!("Open: {opened}"),
+                                                        Some(t_open.elapsed().as_millis() as u64),
+                                                        true,
+                                                        Some("instant".into()),
+                                                    );
+                                                    rt.emit_telemetry();
+                                                }
+                                            });
                                         }
                                         Some(LocalCommand::SetMode(mode)) => {
                                             if mode == Mode::Do {
@@ -1044,15 +1113,36 @@ impl LiveRuntime {
                                             };
                                             if !fired {
                                                 if let Some(event) = target.command(&text, now_ms()) {
+                                                    if matches!(
+                                                        event,
+                                                        Event::ApproveBrief { .. } | Event::ApproveSession { .. }
+                                                    ) {
+                                                        runtime.set_do_mode_silent(true);
+                                                    }
                                                     if let Event::ConsentDecision { now_ms, .. } = &event {
                                                         runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
                                                     }
                                                     handle.send(event);
-                                                } else if !already_dispatched
-                                                    && should_route_with_decision2(&text)
-                                                {
+                                                } else {
                                                     let snap = handle.snapshot();
-                                                    if !snap.standby
+                                                    if !already_dispatched
+                                                        && !snap.standby
+                                                        && matches!(snap.mode, Mode::Talk | Mode::Watch)
+                                                        && gemdive_core::local_cmd::has_explicit_action_intent(&text)
+                                                    {
+                                                        runtime.set_do_mode_silent(true);
+                                                        handle.send(Event::SetMode(Mode::Do));
+                                                        runtime.telemetry.record(
+                                                            "local_cmd",
+                                                            "Auto-mode → do",
+                                                            Some(0),
+                                                            true,
+                                                            None,
+                                                        );
+                                                        runtime.emit_telemetry();
+                                                    } else if !already_dispatched
+                                                        && should_route_with_decision2(&text)
+                                                        && !snap.standby
                                                         && snap.mode == Mode::Do
                                                         && snap.phase == TaskPhase::Running
                                                         && snap.gate_open
@@ -1162,20 +1252,98 @@ impl LiveRuntime {
                                     )
                                 };
                                 match outcome {
-                                    ToolOutcome::WaitApproval { revision } => {
+                                    ToolOutcome::WaitApproval { revision, auto_gate } => {
                                         // Complete the tool call after approval, without blocking audio,
                                         // transcripts or spoken stop commands while the user reviews.
+                                        // For non-sensitive proposals, also run a ~150 ms Decision 2
+                                        // risk gate in parallel to auto-approve strictly safe tasks.
                                         let session = session.clone();
                                         let cancel = cancel.clone();
                                         let runtime = runtime.clone();
+                                        let handle = handle.clone();
+                                        let key = api_key.clone();
                                         let snapshots = handle.subscribe();
+                                        if let Some((goal, allowed_apps)) = auto_gate {
+                                            let gate_rt = runtime.clone();
+                                            let gate_handle = handle.clone();
+                                            let gate_cancel = cancel.clone();
+                                            tokio::spawn(async move {
+                                                let t_gate = Instant::now();
+                                                let res = tokio::select! {
+                                                    biased;
+                                                    _ = gate_cancel.cancelled() => return,
+                                                    r = gemdive_gemini::decision::decide_task_risk(&key, &goal, &allowed_apps) => r,
+                                                };
+                                                if gate_cancel.is_cancelled() {
+                                                    return;
+                                                }
+                                                let ms = t_gate.elapsed().as_millis() as u64;
+                                                match res {
+                                                    Ok(r) => {
+                                                        let _ = gate_rt.memory.record_usage(&UsageEntry {
+                                                            request_id: format!("d2g-{}", now_ms()),
+                                                            model: gemdive_gemini::MODEL_DECISION_2.into(),
+                                                            duplex_seconds: 0,
+                                                            input_tokens: r.usage.input_tokens,
+                                                            output_tokens: r.usage.output_tokens,
+                                                            recorded_at_ms: now_ms(),
+                                                        });
+                                                        let safe = r.risk == gemdive_gemini::decision::TaskRisk::Safe
+                                                            && r.confidence >= 0.70
+                                                            && r.margin >= 0.35
+                                                            && r.needs_approval_prob <= 0.25;
+                                                        let label = if safe {
+                                                            "Gate → auto-approved"
+                                                        } else {
+                                                            "Gate → ask user"
+                                                        };
+                                                        gate_rt.telemetry.record(
+                                                            "decision2",
+                                                            label,
+                                                            Some(ms),
+                                                            true,
+                                                            Some(format!(
+                                                                "conf={:.2} margin={:.2} risk={:.2}",
+                                                                r.confidence, r.margin, r.needs_approval_prob
+                                                            )),
+                                                        );
+                                                        gate_rt.emit_telemetry();
+                                                        if safe {
+                                                            let cur = gate_handle.snapshot();
+                                                            if !cur.standby
+                                                                && cur.phase == TaskPhase::Ready
+                                                                && cur.revision == revision
+                                                                && cur.permissions.accessibility
+                                                            {
+                                                                gate_rt.set_do_mode_silent(true);
+                                                                gate_handle.send(Event::ApproveBrief { revision });
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        warn!(%err, "Decision 2 approval gate failed; waiting for user");
+                                                        gate_rt.telemetry.record(
+                                                            "decision2",
+                                                            "Gate → ask user (err)",
+                                                            Some(ms),
+                                                            false,
+                                                            Some(err.to_string()),
+                                                        );
+                                                        gate_rt.emit_telemetry();
+                                                    }
+                                                }
+                                            });
+                                        }
                                         tokio::spawn(async move {
                                             tokio::select! {
                                                 biased;
                                                 _ = cancel.cancelled() => (),
-                                                output = approval_result(snapshots, revision) => {
+                                                mut output = approval_result(snapshots, revision) => {
                                                     if !cancel.is_cancelled() {
                                                         let dur = now_ms().saturating_sub(t_tool);
+                                                        if output.get("ok") == Some(&Value::Bool(true)) {
+                                                            output["silent"] = Value::Bool(true);
+                                                        }
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
                                                         runtime.telemetry.record(
@@ -1588,9 +1756,7 @@ impl VoiceTarget {
             };
         }
         match snap.phase {
-            TaskPhase::Ready if snap.mode == Mode::Do && snap.active_brief.is_some() => {
-                Self::Plan(snap.revision)
-            }
+            TaskPhase::Ready if snap.active_brief.is_some() => Self::Plan(snap.revision),
             TaskPhase::Paused => Self::Paused(snap.epoch),
             _ => Self::None,
         }
@@ -1659,6 +1825,7 @@ enum ToolOutcome {
     },
     WaitApproval {
         revision: u64,
+        auto_gate: Option<(String, Vec<String>)>,
     },
     WaitStep {
         epoch: u64,
@@ -2076,12 +2243,24 @@ fn handle_tool_call(
                 prohibited,
                 success_check,
             };
+            let auto_gate = if name == "propose_task"
+                && snap.permissions.accessibility
+                && !brief.goal.trim().is_empty()
+                && !gemdive_gemini::decision::has_sensitive_goal_keyword(&brief.goal)
+            {
+                Some((brief.goal.clone(), brief.allowed_apps.clone()))
+            } else {
+                None
+            };
             if name == "propose_task" {
+                if snap.mode != Mode::Do {
+                    handle.send(Event::SetMode(Mode::Do));
+                }
                 handle.send(Event::StartTask { brief });
             } else {
                 handle.send(Event::ReviseTask { brief });
             }
-            ToolOutcome::WaitApproval { revision }
+            ToolOutcome::WaitApproval { revision, auto_gate }
         }
         "request_step" => {
             if snap.pending_consent.is_some() {
@@ -2280,6 +2459,10 @@ mod tests {
             Some(Event::ApproveBrief { revision: 4 })
         );
         assert_eq!(
+            VoiceTarget::Plan(4).command("okay, approve it", 0),
+            Some(Event::ApproveBrief { revision: 4 })
+        );
+        assert_eq!(
             VoiceTarget::Plan(4).command("Approve for this session", 0),
             Some(Event::ApproveSession { revision: 4 })
         );
@@ -2377,7 +2560,11 @@ mod tests {
             let pcm = fetch_greeting(cfg, &CancellationToken::new())
                 .await
                 .unwrap();
-            eprintln!("{model:?} received {} ms of greeting audio", pcm.len() / 48);
+            let (peak, rms) = gemdive_audio::pcm16le_levels(&pcm);
+            eprintln!(
+                "{model:?} received {} ms of greeting audio (peak={peak:.4}, rms={rms:.4})",
+                pcm.len() / 48
+            );
             assert!(pcm.len() > 4800);
         }
     }

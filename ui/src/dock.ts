@@ -190,7 +190,7 @@ function render(snap: TaskSnapshot): void {
 
   if (isReady && snap.activeBrief) {
     briefCard.hidden = false;
-    sessionApproveBtn.hidden = snap.mode !== "do" || !snap.liveConnected;
+    sessionApproveBtn.hidden = !snap.liveConnected;
     sessionNote.hidden = sessionApproveBtn.hidden;
     briefTag.textContent = `Review plan · rev ${snap.activeBrief.revision}`;
     briefGoal.textContent = snap.activeBrief.goal;
@@ -312,7 +312,7 @@ briefCancelBtn.addEventListener("click", () => {
 });
 
 sessionApproveBtn.addEventListener("click", () => {
-  if (latest?.phase === "ready" && latest.activeBrief && latest.mode === "do" && latest.liveConnected) {
+  if (latest?.phase === "ready" && latest.activeBrief && latest.liveConnected) {
     void bridge.approveBrief(latest.activeBrief.revision, true);
   }
 });

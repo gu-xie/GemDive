@@ -472,9 +472,6 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
 
         Event::ApproveBrief { revision } | Event::ApproveSession { revision } => {
             let session = matches!(event, Event::ApproveSession { .. });
-            if session && engine.mode != Mode::Do {
-                return cmds;
-            }
             if engine.standby
                 || engine.phase != TaskPhase::Ready
                 || revision != engine.revision
@@ -482,7 +479,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             {
                 return cmds;
             }
-            if engine.mode == Mode::Do && !engine.permissions.accessibility {
+            if !engine.permissions.accessibility {
                 engine.status_override = Some((
                     "Accessibility required".into(),
                     "Grant Accessibility in macOS Settings to run Do mode".into(),
@@ -490,15 +487,16 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 cmds.push(Command::PublishSnapshot);
                 return cmds;
             }
+            // Approving a proposed task brief explicitly consents to running it
+            // in Do mode even if the proposal arrived while in Talk or Watch mode.
+            engine.mode = Mode::Do;
             engine.session_scope = if session { engine.brief.clone() } else { None };
             let epoch = engine.bump_epoch(None);
             engine.phase = TaskPhase::Running;
             engine.last_interrupt = None;
-            if engine.mode == Mode::Do {
-                engine.gate_open = true;
-                engine.overlay = do_active_overlay(&engine.overlay);
-                cmds.push(Command::OpenInputGate { epoch });
-            }
+            engine.gate_open = true;
+            engine.overlay = do_active_overlay(&engine.overlay);
+            cmds.push(Command::OpenInputGate { epoch });
             cmds.push(Command::PublishSnapshot);
         }
 
@@ -1584,5 +1582,29 @@ mod tests {
         assert!(!e.gate_open);
         assert!(e.last_interrupt.is_none());
         assert_eq!(e.overlay.visual, OverlayVisualState::Idle);
+    }
+
+    #[test]
+    fn approving_brief_from_watch_mode_promotes_to_do_and_opens_gate() {
+        let mut e = TaskEngine::default();
+        reduce(
+            &mut e,
+            Event::UpdatePermissions(PermissionsState {
+                accessibility: true,
+                screen_recording: true,
+                microphone: true,
+            }),
+        );
+        reduce(&mut e, Event::SetMode(Mode::Watch));
+        let rev = e.revision + 1;
+        reduce(&mut e, Event::StartTask { brief: sample_brief(rev) });
+        assert_eq!(e.mode, Mode::Watch);
+        assert_eq!(e.phase, TaskPhase::Ready);
+        assert!(!e.gate_open);
+        reduce(&mut e, Event::ApproveSession { revision: rev });
+        assert_eq!(e.mode, Mode::Do);
+        assert_eq!(e.phase, TaskPhase::Running);
+        assert!(e.gate_open);
+        assert!(e.snapshot().session_approved);
     }
 }

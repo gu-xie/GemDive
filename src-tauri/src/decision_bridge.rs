@@ -706,7 +706,9 @@ pub(crate) async fn route_and_execute_do_prompt(
     }
 
     match res.route {
-        DoRoute::Plan if res.confidence >= 0.55 && res.needs_planning_prob >= 0.55 => {
+        DoRoute::Plan
+            if (res.confidence >= 0.55 && res.margin >= 0.25)
+                || res.needs_planning_prob >= 0.55 => {
             on_claim();
             match crate::run_hydrogen_plan(app, instruction.to_string(), None).await {
                 Ok(queued) if queued > 0 => DoRouteOutcome::Planned { queued },

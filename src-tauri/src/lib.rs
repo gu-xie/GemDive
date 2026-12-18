@@ -2291,6 +2291,43 @@ async fn cancel_coding_task(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves friendly app names (e.g. `"browser"` → Chrome/Safari, `"chrome"` →
+/// `"Google Chrome"`) and launches the macOS application directly without a shell.
+pub(crate) fn launch_app(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 40
+        || !trimmed.chars().all(|c| c.is_alphanumeric() || c == ' ')
+    {
+        return Err("Invalid application name".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let resolved: String = match lower.as_str() {
+        "browser" | "web browser" => {
+            if std::path::Path::new("/Applications/Google Chrome.app").exists() {
+                "Google Chrome".into()
+            } else {
+                "Safari".into()
+            }
+        }
+        "chrome" | "google chrome" => "Google Chrome".into(),
+        "vscode" | "vs code" | "visual studio code" => "Visual Studio Code".into(),
+        "settings" | "system settings" => "System Settings".into(),
+        _ => trimmed.to_string(),
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .args(["-a", &resolved])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("Could not open {resolved}"));
+        }
+    }
+    Ok(resolved)
+}
+
 #[tauri::command]
 fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, String> {
     let Some(cmd) = parse_local_command(&text) else {
@@ -2306,24 +2343,7 @@ fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, S
             Ok(true)
         }
         LocalCommand::OpenApp(app_name) => {
-            let snap = state.handle.snapshot();
-            if snap.mode != Mode::Do || !snap.gate_open {
-                return Err("Switch to Do mode and approve a task before opening apps".into());
-            }
-            if snap.session_approved && !snap.active_brief.is_some_and(|b| b.allows_app(&app_name))
-            {
-                return Err("This app is outside the approved session scope".into());
-            }
-            if !app_name.chars().all(|c| c.is_alphanumeric() || c == ' ') {
-                return Err("Invalid application name".into());
-            }
-            #[cfg(target_os = "macos")]
-            {
-                std::process::Command::new("open")
-                    .args(["-a", &app_name])
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-            }
+            launch_app(&app_name)?;
             Ok(true)
         }
         LocalCommand::Action {
