@@ -2,6 +2,14 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [Unreleased]
+
+### The island
+- Gem now appears in a translucent island centred under the menu bar instead of a pill above the macOS Dock. It uses native macOS frosted glass and grows downward only as far as its content needs.
+- Status, captions, plan review and task progress share one surface. Mode, typing and Settings controls appear when you hover over the island.
+- When Watch or Do is sending your screen, the island shows **Screen shared** and a glow frames the captured display.
+- Do tasks show the goal and current step in the island. Stop, Pause and Approve are solid buttons that stay readable over any window.
+
 ## [0.1.7]
 
 ### Voice and desktop control

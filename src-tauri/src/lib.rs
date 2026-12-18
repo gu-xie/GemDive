@@ -257,8 +257,14 @@ fn sync_dock_and_overlay_visibility(
     dock_pinned: &Arc<AtomicBool>,
 ) {
     if let Some(overlay) = app.get_webview_window("overlay") {
+        // Mirrors the capture condition in live_bridge: frames go to Gemini only then.
+        let sharing_screen = !snap.standby
+            && snap.live_connected
+            && matches!(snap.mode, Mode::Watch | Mode::Do)
+            && snap.permissions.screen_recording;
         let show_overlay = !snap.standby
-            && (snap.overlay.cursor_visible
+            && (sharing_screen
+                || snap.overlay.cursor_visible
                 || snap.overlay.pill.is_some()
                 || snap.overlay.target_ring.is_some()
                 || snap.overlay.typing_caret.is_some());
@@ -856,36 +862,53 @@ fn approve_brief(state: State<'_, AppState>, revision: u64, session: Option<bool
     }
 }
 
-const DOCK_WIDTH: f64 = 680.0;
-const DOCK_BASE_HEIGHT: f64 = 86.0;
+// The dock is a "top island": a native frosted-glass window sized exactly to the
+// island, centred under the menu bar. It grows downward and stays centred.
+const DOCK_MAX_WIDTH: f64 = 640.0;
+const DOCK_MIN_WIDTH: f64 = 300.0;
+const DOCK_INITIAL_WIDTH: f64 = 420.0;
+const DOCK_BASE_HEIGHT: f64 = 48.0;
+const DOCK_MAX_HEIGHT: f64 = 460.0;
+const DOCK_RADIUS: f64 = 24.0;
+const DOCK_TOP_GAP: f64 = 6.0;
 const TRAY_WIDTH: f64 = 290.0;
 
 #[tauri::command]
-fn set_dock_height(app: AppHandle, height: f64) {
+fn set_dock_size(app: AppHandle, width: f64, height: f64) {
     if let Some(dock) = app.get_webview_window("dock") {
-        let new_h = height.clamp(DOCK_BASE_HEIGHT, 340.0);
+        let new_w = width.clamp(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH).round();
+        let new_h = height.clamp(DOCK_BASE_HEIGHT, DOCK_MAX_HEIGHT).round();
         let scale = dock.scale_factor().unwrap_or(2.0);
-        let min_y = dock
-            .current_monitor()
-            .ok()
-            .flatten()
-            .map(|m| m.work_area().position.y as f64 / m.scale_factor() + 8.0)
-            .unwrap_or(24.0);
         if let (Ok(pos), Ok(size)) = (dock.outer_position(), dock.outer_size()) {
+            let old_w = size.width as f64 / scale;
             let old_h = size.height as f64 / scale;
-            let dy = new_h - old_h;
-            let _ = dock.set_size(LogicalSize::new(DOCK_WIDTH, new_h));
+            if (old_w - new_w).abs() < 0.5 && (old_h - new_h).abs() < 0.5 {
+                return;
+            }
+            // Keep the top edge fixed and the horizontal centre where it was.
+            let centre_x = pos.x as f64 / scale + old_w / 2.0;
+            let _ = dock.set_size(LogicalSize::new(new_w, new_h));
             let _ = dock.set_position(LogicalPosition::new(
-                pos.x as f64 / scale,
-                (pos.y as f64 / scale - dy).max(min_y),
+                centre_x - new_w / 2.0,
+                pos.y as f64 / scale,
             ));
         }
     }
 }
 
+/// The main display (the one Watch and Do capture) in overlay-local logical
+/// coordinates, so the overlay can draw the screen-sharing edge glow on it.
 #[tauri::command]
-fn set_dock_expanded(app: AppHandle, expanded: bool) {
-    set_dock_height(app, if expanded { 134.0 } else { DOCK_BASE_HEIGHT });
+fn overlay_capture_rect(app: AppHandle, state: State<'_, AppState>) -> Option<(f64, f64, f64, f64)> {
+    let m = app.primary_monitor().ok().flatten()?;
+    let s = m.scale_factor().max(1.0);
+    let (ox, oy) = state.overlay_origin.lock().map(|g| *g).unwrap_or((0.0, 0.0));
+    Some((
+        m.position().x as f64 / s - ox,
+        m.position().y as f64 / s - oy,
+        m.size().width as f64 / s,
+        m.size().height as f64 / s,
+    ))
 }
 
 #[tauri::command]
@@ -2096,7 +2119,7 @@ fn build_windows(
     tray_opened_at_ms: Arc<AtomicU64>,
     tray_hidden_at_ms: Arc<AtomicU64>,
 ) -> tauri::Result<()> {
-    let (mon_x, mon_y, mon_w, mon_h, scale) = app
+    let (mon_x, mon_y, mon_w, _mon_h, scale) = app
         .primary_monitor()?
         .map(|m| {
             let pos = m.position();
@@ -2138,17 +2161,21 @@ fn build_windows(
         }
     });
 
-    // Floating dock anchored bottom-center above the macOS Dock.
-    let dock_w = DOCK_WIDTH;
+    // Top island, centred just below the menu bar of the primary display.
+    let dock_w = DOCK_INITIAL_WIDTH;
     let dock_h = DOCK_BASE_HEIGHT;
     let log_x = mon_x / scale;
-    let log_y = mon_y / scale;
     let log_w = mon_w / scale;
-    let log_h = mon_h / scale;
-    let dock = WebviewWindowBuilder::new(app, "dock", WebviewUrl::App("dock.html".into()))
+    let work_top = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.work_area().position.y as f64 / m.scale_factor())
+        .unwrap_or(mon_y / scale + 25.0);
+    let dock_builder = WebviewWindowBuilder::new(app, "dock", WebviewUrl::App("dock.html".into()))
         .title("GemDive")
         .inner_size(dock_w, dock_h)
-        .position(log_x + (log_w - dock_w) / 2.0, log_y + log_h - dock_h - 84.0)
+        .position(log_x + (log_w - dock_w) / 2.0, work_top + DOCK_TOP_GAP)
         .transparent(true)
         .decorations(false)
         .shadow(false)
@@ -2157,8 +2184,18 @@ fn build_windows(
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
         .content_protected(true)
-        .visible(true)
-        .build()?;
+        .visible(true);
+    // Native frosted glass: WebKit's backdrop-filter cannot blur what is behind
+    // a transparent window, so the translucency comes from AppKit instead.
+    #[cfg(target_os = "macos")]
+    let dock_builder = dock_builder.effects(
+        EffectsBuilder::new()
+            .effect(Effect::HudWindow)
+            .state(EffectState::Active)
+            .radius(DOCK_RADIUS)
+            .build(),
+    );
+    let dock = dock_builder.build()?;
     let _ = dock.set_size(LogicalSize::new(dock_w, dock_h));
     dock.on_window_event(|event| {
         if let WindowEvent::Focused(focused) = event {
@@ -2527,8 +2564,8 @@ pub fn run() {
             pause_run,
             stop_run,
             approve_brief,
-            set_dock_height,
-            set_dock_expanded,
+            set_dock_size,
+            overlay_capture_rect,
             resume_run,
             decide_consent,
             refresh_permissions,

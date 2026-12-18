@@ -16,7 +16,7 @@ You’ll need an Apple silicon Mac running macOS 14 or later and a [Gemini API k
 2. Paste your API key into **Setup**. GemDive saves it in macOS Keychain.
 3. Grant **Microphone** for voice, **Screen Recording** for screen sharing, and **Accessibility** for mouse and keyboard control.
 4. Select **Test Live** to hear a sample greeting. This test uses neither your microphone nor your screen.
-5. Choose **Start using GemDive**. Open the floating dock from the menu bar or press **Control + Space** to start a conversation.
+5. Choose **Start using GemDive**. Press **Control + Space** to start a conversation. Gem appears in a small glass island just below the menu bar.
 
 ## Choose a mode
 
@@ -28,9 +28,26 @@ You’ll need an Apple silicon Mac running macOS 14 or later and a [Gemini API k
 
 Live sessions send audio to Gemini. Watch and Do also send screen images. Switch to Talk before opening anything you don’t want to share.
 
+## The island
+
+Gem lives in a translucent island centred under the menu bar, out of the way of your apps and the macOS Dock. It follows four rules:
+
+- **One surface.** Status, captions, plans and progress share one frosted-glass card that grows only as tall as it needs to.
+- **Privacy you can see.** When Watch or Do is sending your screen, the island shows **Screen shared** and a glow frames the display.
+- **Controls when you need them.** Mode, typing (**⌘K**) and Settings appear when you hover over the island. The outline turns cyan while live, blue after Gem speaks, amber when paused and green while a plan waits for approval.
+- **Safety stays solid.** Stop, Pause and Approve are solid buttons that stay readable over any window.
+
+<p align="center">
+  <img src="site/assets/island-speaking.png" width="80%" alt="The island under the menu bar showing a conversation with Gem in Talk mode" />
+</p>
+<p align="center">
+  <img src="site/assets/island-review.png" width="49%" alt="The island showing a Do plan to approve, with Screen shared visible" />
+  <img src="site/assets/island-working.png" width="49%" alt="The island during a Do task, with step progress, Pause and Stop, and the screen-sharing glow" />
+</p>
+
 ## Stay in control
 
-Press **Esc** to stop immediately. Moving the mouse or pressing a key during desktop actions pauses Gem so you can take over. To type a correction, focus the dock and press **⌘K**.
+Press **Esc** to stop immediately. Moving the mouse or pressing a key during desktop actions pauses Gem so you can take over. To type a correction, hover over the island and select **⌘K**, or press **⌘K** while the island is focused.
 
 ### Voice commands in Do mode
 

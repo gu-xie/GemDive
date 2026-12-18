@@ -10,6 +10,11 @@ const voiceTip = document.getElementById("voiceTip")!;
 const voiceExamples = document.getElementById("voiceExamples")!;
 const planTip = document.getElementById("planTip")!;
 const modeSub = document.getElementById("modeSub")!;
+const island = document.getElementById("island")!;
+const shareChip = document.getElementById("shareChip")!;
+const taskRow = document.getElementById("taskRow")!;
+const taskGoal = document.getElementById("taskGoal")!;
+const taskStep = document.getElementById("taskStep")!;
 const pauseBtn = document.getElementById("pauseBtn") as HTMLButtonElement;
 const actionBtn = document.getElementById("actionBtn") as HTMLButtonElement;
 const typeToggle = document.getElementById("typeToggle") as HTMLButtonElement;
@@ -33,18 +38,41 @@ const modeButtons = Array.from(
 
 let latest: TaskSnapshot | null = null;
 let expanded = false;
-let lastRequestedHeight = 86;
+let hovering = false;
 
-function syncDockHeight(showBrief: boolean): void {
-  let target = 86;
-  if (!captions.hidden) target += 92;
-  if (!voiceTip.hidden) target += 38;
-  if (expanded) target += 48;
-  if (showBrief) target += 198;
-  if (target !== lastRequestedHeight) {
-    lastRequestedHeight = target;
-    void bridge.setDockHeight(target);
+const COMPACT_WIDTH = 420;
+const WIDE_WIDTH = 600;
+let lastSize = "";
+
+// The window is exactly the island's size (it carries the native blur), so
+// pick a width from what is showing and send the measured height to Rust.
+function pushSize(): void {
+  const width = island.classList.contains("wide") ? WIDE_WIDTH : COMPACT_WIDTH;
+  const height = Math.ceil(island.getBoundingClientRect().height);
+  const key = `${width}x${height}`;
+  if (key !== lastSize) {
+    lastSize = key;
+    void bridge.setDockSize(width, height);
   }
+}
+
+new ResizeObserver(pushSize).observe(island);
+
+function syncLayout(): void {
+  const standby = latest?.standby ?? true;
+  const focusInside = document.activeElement !== document.body &&
+    island.contains(document.activeElement);
+  const needsControls = expanded || hovering || focusInside;
+  island.classList.toggle("show-controls", needsControls);
+  const busyCap = !shareChip.hidden || !pauseBtn.hidden;
+  const wide = needsControls || busyCap || !captions.hidden || !briefCard.hidden || !taskRow.hidden ||
+    !voiceTip.hidden || expanded;
+  island.classList.toggle("wide", wide);
+  island.classList.toggle("expanded", wide && (needsControls || !captions.hidden || !taskRow.hidden ||
+    !briefCard.hidden || !voiceTip.hidden || expanded));
+  island.style.setProperty("--island-w", `${wide ? WIDE_WIDTH : COMPACT_WIDTH}px`);
+  island.classList.toggle("standby", standby);
+  pushSize();
 }
 
 async function setExpanded(next: boolean): Promise<void> {
@@ -52,8 +80,7 @@ async function setExpanded(next: boolean): Promise<void> {
   typedBar.hidden = !next;
   typeToggle.setAttribute("aria-pressed", String(next));
   void bridge.setDockPinned(next);
-  const showBrief = Boolean(latest && !latest.standby && latest.phase === "ready" && latest.activeBrief);
-  syncDockHeight(showBrief);
+  syncLayout();
   if (next) {
     typedInput.focus();
   }
@@ -92,7 +119,7 @@ function render(snap: TaskSnapshot): void {
     modeTitle.textContent =
       snap.liveConnected && !snap.standby ? `${snap.statusTitle} · Live` : snap.statusTitle;
     if (isReady && snap.activeBrief) {
-      modeSub.textContent = `Review scope above — ${snap.activeBrief.goal}`;
+      modeSub.textContent = "Review the plan below to begin";
     } else if (snap.liveError && !snap.liveConnected) {
       modeSub.textContent = snap.liveError;
     } else {
@@ -153,7 +180,28 @@ function render(snap: TaskSnapshot): void {
   } else {
     briefCard.hidden = true;
   }
-  syncDockHeight(isReady);
+  const working = (isRunning || isPaused) && Boolean(snap.activeBrief);
+  taskRow.hidden = !working;
+  if (working && isRunning && !snap.sessionApproved) {
+    // The task row already shows the goal, so use the status line for how to pause.
+    modeSub.textContent = "Move the mouse or press a key to pause";
+    modeSub.title = modeSub.textContent;
+  }
+  if (working && snap.activeBrief) {
+    taskGoal.textContent = snap.activeBrief.goal;
+    taskGoal.title = snap.activeBrief.goal;
+    taskStep.textContent = isPaused
+      ? `Paused · step ${snap.completedSteps + 1}`
+      : `Step ${snap.completedSteps + 1}`;
+  }
+  const sharing = !snap.standby && snap.liveConnected &&
+    (snap.mode === "watch" || snap.mode === "do") && snap.permissions.screenRecording;
+  shareChip.hidden = !sharing;
+  const lastLine = caption?.split("\n").filter(Boolean).pop() ?? "";
+  island.classList.toggle("live", isLiveWave || isPaused || isReady || Boolean(snap.liveConnecting));
+  island.classList.toggle("speaking", isLiveWave && lastLine.startsWith("Gem:"));
+  island.classList.toggle("paused", isPaused);
+  island.classList.toggle("review", isReady);
 
   for (const btn of modeButtons) {
     btn.setAttribute("aria-pressed", String(!snap.standby && btn.dataset.mode === snap.mode));
@@ -169,6 +217,7 @@ function render(snap: TaskSnapshot): void {
     pauseBtn.hidden = true;
   }
 
+  actionBtn.hidden = false;
   if (missingKey) {
     actionBtn.textContent = "Open Setup";
     actionBtn.className = "dock-action muted";
@@ -178,6 +227,8 @@ function render(snap: TaskSnapshot): void {
   } else if (isReady) {
     actionBtn.textContent = "Approve once";
     actionBtn.className = "dock-action approve";
+    // The plan card below carries Cancel and Approve, so don't repeat them here.
+    actionBtn.hidden = true;
   } else if (isPaused) {
     actionBtn.textContent = "Resume";
     actionBtn.className = "dock-action resume";
@@ -185,6 +236,7 @@ function render(snap: TaskSnapshot): void {
     actionBtn.textContent = "■ Stop · Esc";
     actionBtn.className = "dock-action";
   }
+  syncLayout();
 }
 
 for (const btn of modeButtons) {
@@ -280,13 +332,26 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+let leaveTimer: number | undefined;
 document.body.addEventListener("mouseenter", () => {
+  window.clearTimeout(leaveTimer);
+  hovering = true;
+  syncLayout();
   void bridge.setDockPinned(true);
 });
 document.body.addEventListener("mouseleave", () => {
+  // A short grace period stops the controls flickering at the island's edge.
+  window.clearTimeout(leaveTimer);
+  leaveTimer = window.setTimeout(() => {
+    hovering = false;
+    syncLayout();
+  }, 250);
   if (!expanded) {
     void bridge.setDockPinned(false);
   }
 });
+
+island.addEventListener("focusin", syncLayout);
+island.addEventListener("focusout", () => window.setTimeout(syncLayout, 0));
 
 void subscribeSnapshot(render);
