@@ -2,84 +2,82 @@
   <img src="assets/brand/png/github-preview.png" alt="GemDive — Your computer, in conversation." width="720" />
 </p>
 
-<h1 align="center">GemDive</h1>
+# GemDive
 
-<p align="center">
-  <strong>GemDive is a voice-controlled desktop assistant built in Rust and powered by Gemini.</strong><br />
-  Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it at any time.
-</p>
+GemDive is a voice-controlled assistant for macOS powered by Gemini. Ask Gem a question, share your screen for guidance, or approve a plan and watch Gem use your mouse and keyboard. No browser extension is required.
 
-<p align="center">
-  <a href="https://gemdive.app"><img alt="Website: gemdive.app" src="https://img.shields.io/badge/web-gemdive.app-43F0F7?labelColor=0A1230" /></a>
-  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-164BFF" /></a>
-  <img alt="Rust + Tauri 2" src="https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202-0A1230" />
-  <img alt="Gemini Live Duplex 1" src="https://img.shields.io/badge/AI-Gemini%20Live%20Duplex%201-43F0F7?labelColor=0A1230" />
-  <img alt="Status: v0.1" src="https://img.shields.io/badge/status-v0.1%20macOS-0A1230" />
-</p>
+**[Download for Mac](https://github.com/gu-xie/GemDive/releases/latest)** · [Website](https://gemdive.app) · [Release notes](CHANGELOG.md) · [MIT license](LICENSE)
 
----
+## Get started
 
-## Voice controls
+You’ll need an Apple silicon Mac running macOS 14 or later and a [Gemini API key](https://aistudio.google.com/apikey).
 
-Start a Do session and tell Gem what to do. Say a command on its own, optionally starting with “Gem”.
+1. Open the `.dmg` from the latest release, drag **GemDive** to **Applications**, and launch it.
+2. Paste your API key into **Setup**. GemDive saves it in macOS Keychain.
+3. Grant **Microphone** for voice, **Screen Recording** for screen sharing, and **Accessibility** for mouse and keyboard control.
+4. Select **Test Live** to hear a sample greeting. This test uses neither your microphone nor your screen.
+5. Choose **Start using GemDive**. Open the floating dock from the menu bar or press **Control + Space** to start a conversation.
 
-| Say | Effect |
-| --- | --- |
-| “I approve” | Approve the plan on screen once. |
-| “Approve for this session” | Allow routine follow-up plans within the approved app scope and restrictions. Stop the session to revoke access. |
-| “Pause” or “Resume” | Pause or continue the current task. Ordinary conversation leaves it running. |
-| “Approve send” | Confirm the specific send request on screen. |
-| “Stop” | End the session. |
+## Choose a mode
 
-Voice controls depend on a completed Live transcript and do not authenticate the speaker. Press Esc to stop immediately. Payments and deletions always require a click or key.
-
-## Architecture at a glance
-
-GemDive separates continuous conversation, fast verification, deep reasoning, and physical desktop control so you can interrupt or redirect any task immediately:
-
-| Layer | Technology | Role |
+| Mode | What Gem can do | Try saying |
 | --- | --- | --- |
-| **Primary intelligence** | Gemini Live Duplex 1 | Continuous voice + up to 1 FPS screen video, back-and-forth clarification, async tool calls |
-| **Fast judgment** | Gemini Decision 2 | Optional multimodal verification, classification, and candidate selection |
-| **Deep reasoning** | Gemini 4 Hydrogen | Complex planning, unfamiliar workflows, and difficult visual grounding |
-| **Execution & UX** | Rust + Tauri 2 | Pure mouse & keyboard control, distinct cursor UX, local capture, SQLite memory, `<100 ms` local interruption |
-| **Delegated coding** | Antigravity ACP | Optional engineering/coding tasks routed to the official Antigravity runtime |
+| **Talk** | Listen and reply by voice. Your screen stays private. | “Help me plan my afternoon.” |
+| **Watch** | See your screen up to once per second and explain what’s there. You control the mouse and keyboard. | “Where do I change the date range?” |
+| **Do** | See your screen and use the mouse and keyboard after you approve a plan. | “Find the overdue invoices and show me the list.” |
 
-## Design & Brand Artifacts
+Live sessions send audio to Gemini. Watch and Do also send screen images. Switch to Talk before opening anything you don’t want to share.
 
-- **Interactive architecture & cursor UX prototype:** [`docs/architecture.html`](docs/architecture.html)
-- **Visual branding & identity mockups:** [`docs/brand-mockups.html`](docs/brand-mockups.html)
-- **Reference teardown (Opensky):** [`docs/opensky-reference.html`](docs/opensky-reference.html)
-- **Brand kit & usage guide:** [`assets/brand/README.md`](assets/brand/README.md) (SVGs, PNGs, `GemDive.icns`, outlined cursors, and `png/github-preview.png`)
+## Stay in control
 
-## Workspace layout
+Press **Esc** to stop immediately. Moving the mouse or pressing a key during desktop actions pauses Gem so you can take over. To type a correction, focus the dock and press **⌘K**.
 
-- `crates/gemdive-core` — lock-free `StopLatch`, pure task reducer, Tier-1 local command parser, 6-step batch guard validator, and SQLite checkpoint/usage store.
-- `crates/gemdive-input` — tagged CoreGraphics `CGEvent` driver (including `KeyChord`), dedicated-thread `CGEventTap` takeover monitor (`Esc`, `⌃ Space`, physical mouse/key), and off-thread Accessibility probe.
-- `crates/gemdive-capture` — display capture, 30-frame ring buffer, 180 ms reuse cache, 1 FPS deduplicated JPEG gate, and `patch_matches` luminance verifier.
-- `crates/gemdive-audio` — 16 kHz in / 24 kHz out PCM resampling, local energy-based VAD, 20 ms silence chunks, bounded playback queue, and `cpal` CoreAudio streams.
-- `crates/gemdive-gemini` — `v1beta` Live Interactions WebSocket (`gemini-live-duplex-1` / `gemini-live-1`), Decisions API (`gemini-decision-2`), and Computer Use escalation (`gemini-4-hydrogen`).
-- `crates/gemdive-acp` — stdio JSON-RPC adapter for `agy acp` with workspace isolation, zero desktop input grants, and `session/cancel` quarantine.
-- `src-tauri` & `ui/` — Tauri 2 macOS shell and multi-page Vite + vanilla TypeScript UI using the Sapphire Facet tokens.
+### Voice commands in Do mode
 
-## Quickstart (macOS 14+)
+The following controls are available in the development build. The dock shows each tip the first three times it applies. Say a command on its own, optionally starting with “Gem”.
 
-```bash
-npm --prefix ui install
+| Say | What happens |
+| --- | --- |
+| “I approve” | Approve the plan currently on screen. |
+| “Approve for this session” | Allow routine follow-up plans within the same apps and restrictions. |
+| “Pause” / “Resume” | Pause or continue the task. Ordinary conversation leaves it running. |
+| “Approve send” | Confirm the specific send request on screen. |
+| “Stop” | End the session and revoke session approval. |
+
+**Payments and deletions always require a click or key.** Voice commands rely on a completed transcript and don’t verify who spoke.
+
+## Build from source
+
+Install Xcode Command Line Tools, stable Rust, and Node.js 22 with npm. Run these commands from the repository root.
+
+```sh
+cargo install tauri-cli --version "^2" --locked
+npm --prefix ui ci
 cargo tauri dev
 ```
 
-Store your Gemini API key in the first-launch Setup window (saved to macOS Keychain under `com.guxie.gemdive`) or export `GEMINI_API_KEY`. Grant **Accessibility** and **Screen Recording** permissions in System Settings when prompted.
+For local development, you can set `GEMINI_API_KEY` instead of saving a key in Setup.
 
-### Checks & build
+### Run checks
 
-```bash
+```sh
 npm --prefix ui run build
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo tauri build
 ```
 
-## License
+To build an unsigned debug app without updater artifacts, run
 
-[MIT](LICENSE)
+```sh
+cargo tauri build --debug --bundles app --no-sign --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+### Explore the project
+
+The [Rust workspace](crates) handles task state, audio, screen capture, desktop input, and Gemini sessions. The [Tauri shell](src-tauri) connects those services to the [TypeScript interface](ui).
+
+- [Architecture and cursor prototype](docs/architecture.html)
+- [Interface mockups](docs/brand-mockups.html) and [brand assets](assets/brand/README.md)
+- [Opensky latency analysis](docs/opensky-reference.html)
+
+Open the HTML files locally to try the interactive examples.
