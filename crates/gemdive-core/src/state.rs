@@ -207,6 +207,12 @@ pub struct OverlayState {
     pub cursor_visible: bool,
     pub x: f64,
     pub y: f64,
+    /// Logical origin of the overlay window (subtracted by `overlay.ts` so
+    /// global display coordinates map correctly across left/top monitors).
+    #[serde(default)]
+    pub origin_x: f64,
+    #[serde(default)]
+    pub origin_y: f64,
     pub pill: Option<String>,
     pub pill_tone: PillTone,
     pub target_ring: Option<Rect>,
@@ -220,6 +226,8 @@ impl Default for OverlayState {
             cursor_visible: false,
             x: 0.0,
             y: 0.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
             pill: None,
             pill_tone: PillTone::Cobalt,
             target_ring: None,

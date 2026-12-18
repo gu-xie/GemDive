@@ -41,6 +41,8 @@ export interface OverlayState {
   cursorVisible: boolean;
   x: number;
   y: number;
+  originX?: number;
+  originY?: number;
   pill: string | null;
   pillTone: PillTone;
   targetRing: Rect | null;

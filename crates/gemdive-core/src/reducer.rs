@@ -299,8 +299,10 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 Mode::Watch => OverlayState {
                     visual: OverlayVisualState::Watching,
                     cursor_visible: true,
-                    x: engine.overlay.x.max(240.0),
-                    y: engine.overlay.y.max(180.0),
+                    x: fallback_coord(engine.overlay.x, engine.overlay.y).0,
+                    y: fallback_coord(engine.overlay.x, engine.overlay.y).1,
+                    origin_x: engine.overlay.origin_x,
+                    origin_y: engine.overlay.origin_y,
                     pill: Some("Watching · 1 FPS".into()),
                     pill_tone: PillTone::Glacier,
                     target_ring: None,
@@ -334,8 +336,10 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     Mode::Watch => OverlayState {
                         visual: OverlayVisualState::Watching,
                         cursor_visible: true,
-                        x: engine.overlay.x.max(240.0),
-                        y: engine.overlay.y.max(180.0),
+                        x: fallback_coord(engine.overlay.x, engine.overlay.y).0,
+                        y: fallback_coord(engine.overlay.x, engine.overlay.y).1,
+                        origin_x: engine.overlay.origin_x,
+                        origin_y: engine.overlay.origin_y,
                         pill: Some("Watching · 1 FPS".into()),
                         pill_tone: PillTone::Glacier,
                         target_ring: None,
@@ -438,6 +442,8 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 cursor_visible: true,
                 x: at.x,
                 y: at.y,
+                origin_x: engine.overlay.origin_x,
+                origin_y: engine.overlay.origin_y,
                 pill: Some(label),
                 pill_tone: PillTone::Cobalt,
                 target_ring: Some(rect),
@@ -479,6 +485,10 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     crop_data_url: None,
                 };
                 engine.pending_consent = Some(req.clone());
+                // Suspend the input gate (without bumping epoch) so moving the
+                // mouse or pressing Tab/Enter to approve the consent sheet does
+                // not trigger `TakeoverMonitor` and dismiss it.
+                engine.close_gate(true, &mut cmds);
                 cmds.push(Command::ShowConsent(req));
                 cmds.push(Command::PublishSnapshot);
                 return cmds;
@@ -519,7 +529,6 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             let expired = now_ms > req.expires_at_ms;
             let stale = req.proposal.epoch != engine.epoch
                 || req.proposal.revision != engine.revision
-                || !engine.gate_open
                 || engine.phase != TaskPhase::Running
                 || !engine.permissions.accessibility;
 
@@ -545,6 +554,11 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 return cmds;
             }
 
+            // Reopen the gate strictly for the approved epoch before dispatching.
+            engine.gate_open = true;
+            cmds.push(Command::OpenInputGate {
+                epoch: req.proposal.epoch,
+            });
             apply_action_overlay(engine, &req.proposal);
             cmds.push(Command::DispatchAction(req.proposal));
             cmds.push(Command::PublishSnapshot);
@@ -656,6 +670,8 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 pill_tone: PillTone::Glacier,
                 x: engine.overlay.x,
                 y: engine.overlay.y,
+                origin_x: engine.overlay.origin_x,
+                origin_y: engine.overlay.origin_y,
                 target_ring: None,
                 typing_caret: None,
             };
@@ -716,6 +732,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                         pill_tone: PillTone::Glacier,
                         target_ring: None,
                         typing_caret: None,
+                        ..OverlayState::default()
                     }
                 }
                 OverlayVisualState::Preview => {
@@ -734,6 +751,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                             height: 32.0,
                         }),
                         typing_caret: None,
+                        ..OverlayState::default()
                     }
                 }
                 OverlayVisualState::Typing => {
@@ -747,6 +765,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                         pill_tone: PillTone::Cobalt,
                         target_ring: None,
                         typing_caret: Some(Point { x: 420.0, y: 340.0 }),
+                        ..OverlayState::default()
                     }
                 }
                 OverlayVisualState::Paused => paused_overlay(
@@ -780,6 +799,8 @@ fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
                 cursor_visible: false,
                 x: pt.x,
                 y: pt.y,
+                origin_x: engine.overlay.origin_x,
+                origin_y: engine.overlay.origin_y,
                 pill: Some(proposal.label.clone()),
                 pill_tone: PillTone::Cobalt,
                 target_ring: proposal.target,
@@ -794,6 +815,8 @@ fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
                 cursor_visible: true,
                 x: to.x,
                 y: to.y,
+                origin_x: engine.overlay.origin_x,
+                origin_y: engine.overlay.origin_y,
                 pill: Some(proposal.label.clone()),
                 pill_tone: PillTone::Cobalt,
                 target_ring: proposal.target,
@@ -807,15 +830,26 @@ fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
     }
 }
 
+fn fallback_coord(x: f64, y: f64) -> (f64, f64) {
+    if x == 0.0 && y == 0.0 {
+        (240.0, 180.0)
+    } else {
+        (x, y)
+    }
+}
+
 fn paused_overlay(prev: &OverlayState, label: &str) -> OverlayState {
     // Per docs/architecture.html, hide the assistant cursor arrow during takeover
     // so it never competes with the user's real pointer, while keeping the
     // non-blocking `Paused · Your mouse` pill from docs/brand-mockups.html.
+    let (x, y) = fallback_coord(prev.x, prev.y);
     OverlayState {
         visual: OverlayVisualState::Paused,
         cursor_visible: false,
-        x: prev.x.max(240.0),
-        y: prev.y.max(180.0),
+        x,
+        y,
+        origin_x: prev.origin_x,
+        origin_y: prev.origin_y,
         pill: Some(label.into()),
         pill_tone: PillTone::Paused,
         target_ring: None,
@@ -1077,7 +1111,7 @@ mod tests {
     fn send_allows_voice_approval_while_fresh() {
         let mut e = armed_engine();
         let send = sample_proposal(e.revision, e.epoch, "send-1", EffectKind::Send);
-        reduce(
+        let cmds = reduce(
             &mut e,
             Event::SubmitProposal {
                 proposal: send,
@@ -1085,6 +1119,10 @@ mod tests {
                 target_context: "Mail.app".into(),
             },
         );
+        // Gate must suspend while awaiting consent so moving the mouse doesn't dismiss it.
+        assert!(!e.gate_open);
+        assert!(cmds.iter().any(|c| matches!(c, Command::CloseInputGate { .. })));
+
         let req_id = e.pending_consent.as_ref().unwrap().id.clone();
         let cmds = reduce(
             &mut e,
@@ -1095,8 +1133,22 @@ mod tests {
                 now_ms: 1500,
             },
         );
+        assert!(e.gate_open);
+        assert!(cmds.iter().any(|c| matches!(c, Command::OpenInputGate { .. })));
         assert!(has_dispatch(&cmds));
         assert!(e.pending_consent.is_none());
+    }
+
+    #[test]
+    fn negative_monitor_coordinates_are_not_clamped() {
+        let prev = OverlayState {
+            x: -640.0,
+            y: -220.0,
+            ..OverlayState::default()
+        };
+        let paused = paused_overlay(&prev, "Paused · Your mouse");
+        assert_eq!(paused.x, -640.0);
+        assert_eq!(paused.y, -220.0);
     }
 
     #[test]
