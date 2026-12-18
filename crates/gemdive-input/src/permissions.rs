@@ -1,5 +1,30 @@
 use gemdive_core::PermissionsState;
 
+/// Fast single-permission check for Accessibility (avoids querying Screen
+/// Recording and Microphone TCC IPC on every mouse/key dispatch).
+pub fn is_accessibility_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::is_accessibility_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Fast single-permission check for Screen Recording without querying mic TCC.
+pub fn is_screen_recording_granted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        core_graphics::access::ScreenCaptureAccess.preflight()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Checks macOS Accessibility, Screen Recording, and Microphone permissions
 /// without displaying a prompt.
 pub fn check_permissions() -> PermissionsState {

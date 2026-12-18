@@ -91,7 +91,7 @@ let current: AppSettings = {
   voiceVolume: 1,
   voiceName: "Fola",
   voiceLanguage: "en-US",
-  thinkingLevel: "low",
+  thinkingLevel: "minimal",
   greetOnConnect: true,
   systemPromptExtra: "",
   defaultModel: "live-1",
@@ -175,9 +175,9 @@ function renderTelemetry(snap: TelemetrySnapshot): void {
     "first_audio",
     "first_transcript",
     "tool_call",
+    "dispatch",
     "decision2",
     "hydrogen",
-    "hotkey",
     "interrupt",
   ];
   const byCat = new Map(snap.stats.map((s) => [s.category, s]));
@@ -338,7 +338,7 @@ modelButtons.forEach((btn) =>
 thinkingButtons.forEach((btn) =>
   btn.addEventListener("click", () =>
     void persist({
-      thinkingLevel: btn.dataset.thinking as "low" | "medium" | "high",
+      thinkingLevel: btn.dataset.thinking as "minimal" | "low" | "medium" | "high",
     }),
   ),
 );

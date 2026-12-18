@@ -4,9 +4,12 @@ use std::time::Duration;
 use gemdive_core::{Point, Rect};
 use serde::{Deserialize, Serialize};
 
-/// Opensky-derived macOS Accessibility probe timeout so slow/hung apps never
-/// stall the actuation or stop paths.
+/// macOS Accessibility tree-walk timeout so slow/hung apps never stall callers.
 pub const AX_PROBE_TIMEOUT_MS: u64 = 310;
+
+/// Tighter single-point Accessibility probe timeout (matching Doppio's 60 ms
+/// hit-test budget) so routine clicks stay snappy.
+pub const AX_POINT_PROBE_TIMEOUT_MS: u64 = 80;
 
 /// Lightweight Accessibility identity returned by `probe_element_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -55,7 +58,7 @@ pub fn matches_expected(actual: &AxIdentity, expected_label: &str) -> bool {
 /// thread (capped by `AX_PROBE_TIMEOUT_MS`) and returns up to `max_controls`
 /// labeled interactive controls with valid display-point bounding rects.
 pub fn collect_visible_controls(max_controls: usize) -> Vec<AxControl> {
-    if max_controls == 0 || !crate::check_permissions().accessibility {
+    if max_controls == 0 || !crate::is_accessibility_trusted() {
         return Vec::new();
     }
     #[cfg(target_os = "macos")]
@@ -78,7 +81,7 @@ pub fn collect_visible_controls(max_controls: usize) -> Vec<AxControl> {
 /// Queries the macOS Accessibility element at global display point `pt` on a
 /// detached worker thread, returning `None` on timeout or unavailable element.
 pub fn probe_element_at(pt: Point) -> Option<AxIdentity> {
-    if !crate::check_permissions().accessibility {
+    if !crate::is_accessibility_trusted() {
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -89,7 +92,7 @@ pub fn probe_element_at(pt: Point) -> Option<AxIdentity> {
             .spawn(move || {
                 let _ = tx.send(macos::element_at(pt));
             });
-        rx.recv_timeout(Duration::from_millis(AX_PROBE_TIMEOUT_MS))
+        rx.recv_timeout(Duration::from_millis(AX_POINT_PROBE_TIMEOUT_MS))
             .ok()
             .flatten()
     }

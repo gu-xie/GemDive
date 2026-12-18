@@ -9,9 +9,9 @@ use thiserror::Error;
 /// user mouse/keyboard input.
 pub const AGENT_EVENT_TAG: i64 = 0x4745_4D44_4956_4501;
 
-/// Maximum UTF-8 characters sent per `TypeText` chunk so long typing can be
-/// interrupted within a few milliseconds.
-const TYPE_CHUNK_CHARS: usize = 6;
+/// Maximum UTF-8 characters sent per `TypeText` chunk so long typing stays
+/// fast while still checking `StopLatch` frequently.
+const TYPE_CHUNK_CHARS: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum InputError {
@@ -54,7 +54,7 @@ pub(crate) fn glide_waypoints(start: Point, to: Point) -> (Vec<Point>, Duration)
     if !dist.is_finite() || dist < 4.0 {
         return (vec![to], Duration::ZERO);
     }
-    let total_ms = (dist * 0.25).clamp(110.0, 260.0);
+    let total_ms = (dist * 0.14).clamp(60.0, 140.0);
     let steps = ((total_ms / 16.0).round() as usize).max(2);
     let mut pts = Vec::with_capacity(steps);
     for i in 1..=steps {
@@ -117,22 +117,22 @@ impl InputDriver {
         F: FnMut(Point),
     {
         self.ensure_open(epoch)?;
-        if !crate::check_permissions().accessibility {
+        if !crate::is_accessibility_trusted() {
             return Err(InputError::PermissionDenied);
         }
         match action {
             ActionKind::Move { to } => self.move_to_with_cursor(epoch, *to, &mut on_cursor),
-            ActionKind::Click { at } => self.click_with_cursor(epoch, *at, &mut on_cursor),
+            ActionKind::Click { at } => self.click_with_cursor(epoch, *at, 1, &mut on_cursor),
             ActionKind::DoubleClick { at } => {
-                self.click_with_cursor(epoch, *at, &mut on_cursor)?;
-                std::thread::sleep(Duration::from_millis(45));
-                self.click_with_cursor(epoch, *at, &mut on_cursor)
+                self.click_with_cursor(epoch, *at, 1, &mut on_cursor)?;
+                std::thread::sleep(Duration::from_millis(25));
+                self.click_at_without_move(epoch, *at, 2)
             }
             ActionKind::Scroll { dx, dy, at } => {
                 if let Some(pt) = at {
                     self.move_to_with_cursor(epoch, *pt, &mut on_cursor)?;
                 }
-                self.scroll(epoch, *dx, *dy)
+                self.scroll_at(epoch, *dx, *dy, *at)
             }
             ActionKind::TypeText { text } => self.type_text(epoch, text),
             ActionKind::Wait { ms } => {
@@ -229,21 +229,31 @@ impl InputDriver {
     }
 
     pub fn click(&self, epoch: u64, at: Point) -> Result<(), InputError> {
-        self.click_with_cursor(epoch, at, |_| {})
+        self.click_with_cursor(epoch, at, 1, |_| {})
     }
 
     fn click_with_cursor<F>(
         &self,
         epoch: u64,
         at: Point,
+        click_count: i64,
         on_cursor: F,
     ) -> Result<(), InputError>
     where
         F: FnMut(Point),
     {
         self.move_to_with_cursor(epoch, at, on_cursor)?;
-        // Brief hover settle (15 ms, matching Opensky pointer borrow) then re-check latch.
-        std::thread::sleep(Duration::from_millis(15));
+        // Brief hover settle (4 ms) then re-check latch.
+        std::thread::sleep(Duration::from_millis(4));
+        self.click_at_without_move(epoch, at, click_count)
+    }
+
+    fn click_at_without_move(
+        &self,
+        epoch: u64,
+        at: Point,
+        click_count: i64,
+    ) -> Result<(), InputError> {
         self.ensure_open(epoch)?;
 
         #[cfg(target_os = "macos")]
@@ -252,14 +262,22 @@ impl InputDriver {
                 let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
                 held.left_button = true;
             }
-            let down = macos::post_mouse(core_graphics::event::CGEventType::LeftMouseDown, at);
+            let down = macos::post_mouse_click(
+                core_graphics::event::CGEventType::LeftMouseDown,
+                at,
+                click_count,
+            );
             if down.is_err() {
                 let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
                 held.left_button = false;
                 return down;
             }
-            std::thread::sleep(Duration::from_millis(20));
-            let up = macos::post_mouse(core_graphics::event::CGEventType::LeftMouseUp, at);
+            std::thread::sleep(Duration::from_millis(8));
+            let up = macos::post_mouse_click(
+                core_graphics::event::CGEventType::LeftMouseUp,
+                at,
+                click_count,
+            );
             {
                 let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
                 held.left_button = false;
@@ -268,19 +286,30 @@ impl InputDriver {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = (at, click_count);
             Err(InputError::Unsupported("macOS only in Milestone 1"))
         }
     }
 
     pub fn scroll(&self, epoch: u64, dx: i32, dy: i32) -> Result<(), InputError> {
+        self.scroll_at(epoch, dx, dy, None)
+    }
+
+    fn scroll_at(
+        &self,
+        epoch: u64,
+        dx: i32,
+        dy: i32,
+        at: Option<Point>,
+    ) -> Result<(), InputError> {
         self.ensure_open(epoch)?;
         #[cfg(target_os = "macos")]
         {
-            macos::post_scroll(dx, dy)
+            macos::post_scroll(dx, dy, at)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (dx, dy);
+            let _ = (dx, dy, at);
             Err(InputError::Unsupported("macOS only in Milestone 1"))
         }
     }
@@ -300,7 +329,7 @@ impl InputDriver {
                 let _ = slice;
                 return Err(InputError::Unsupported("macOS only in Milestone 1"));
             }
-            std::thread::sleep(Duration::from_millis(12));
+            std::thread::sleep(Duration::from_millis(4));
         }
         Ok(())
     }
@@ -413,18 +442,32 @@ mod macos {
     }
 
     pub fn post_mouse(kind: CGEventType, pt: Point) -> Result<(), InputError> {
+        post_mouse_click(kind, pt, 1)
+    }
+
+    pub fn post_mouse_click(
+        kind: CGEventType,
+        pt: Point,
+        click_count: i64,
+    ) -> Result<(), InputError> {
         let src = source()?;
         let ev = CGEvent::new_mouse_event(src, kind, CGPoint::new(pt.x, pt.y), CGMouseButton::Left)
             .map_err(|_| InputError::EventCreation("mouse"))?;
+        if click_count > 1 {
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_count);
+        }
         tag(&ev);
         ev.post(CGEventTapLocation::HID);
         Ok(())
     }
 
-    pub fn post_scroll(dx: i32, dy: i32) -> Result<(), InputError> {
+    pub fn post_scroll(dx: i32, dy: i32, at: Option<Point>) -> Result<(), InputError> {
         let src = source()?;
         let ev = CGEvent::new_scroll_event(src, ScrollEventUnit::PIXEL, 2, dy, dx, 0)
             .map_err(|_| InputError::EventCreation("scroll"))?;
+        if let Some(pt) = at {
+            ev.set_location(CGPoint::new(pt.x, pt.y));
+        }
         tag(&ev);
         ev.post(CGEventTapLocation::HID);
         Ok(())
@@ -454,8 +497,13 @@ mod macos {
             "y" => 16, "t" => 17, "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22,
             "5" => 23, "=" => 24, "9" => 25, "7" => 26, "-" => 27, "8" => 28, "0" => 29,
             "]" => 30, "o" => 31, "u" => 32, "[" => 33, "i" => 34, "p" => 35,
-            "return" | "enter" => 36, "l" => 37, "j" => 38, "k" => 40, "n" => 45, "m" => 46,
+            "return" | "enter" => 36, "l" => 37, "j" => 38, "k" => 40,
+            "backslash" | "\\" => 42, "comma" | "," => 43, "slash" | "/" => 44,
+            "n" => 45, "m" => 46, "period" | "." => 47,
             "tab" => 48, "space" => 49, "delete" | "backspace" => 51, "escape" | "esc" => 53,
+            "home" => 115, "pageup" | "page_up" => 116,
+            "forwarddelete" | "forward_delete" => 117, "end" => 119,
+            "pagedown" | "page_down" => 121,
             "left" => 123, "right" => 124, "down" => 125, "up" => 126,
             _ => return None,
         })
@@ -526,7 +574,7 @@ mod tests {
 
         let far = Point { x: 700.0, y: 400.0 };
         let (pts, delay) = glide_waypoints(start, far);
-        assert!(pts.len() >= 6);
+        assert!(pts.len() >= 4);
         assert!(delay >= Duration::from_millis(8));
         assert_eq!(*pts.last().unwrap(), far);
         assert!(pts[0].x > start.x && pts[0].x < far.x);
