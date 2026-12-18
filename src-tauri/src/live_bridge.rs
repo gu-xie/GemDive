@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gemdive_audio::{silence_chunk_100ms, start_streams, PlaybackQueue};
 use gemdive_capture::{
-    capture_main_display, main_display_bounds, FrameCache, LiveFrameGate, LIVE_JPEG_QUALITY,
-    LIVE_MAX_LONG_EDGE, LIVE_STREAM_INTERVAL_MS,
+    capture_display, display_bounds, list_displays, resolve_display, DisplayInfo, FrameCache,
+    LiveFrameGate, LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE, LIVE_STREAM_INTERVAL_MS,
 };
 use gemdive_core::{
     ActionKind, EffectKind, Event, InterruptReason, LocalCommand, MemoryStore, Mode, Point,
@@ -65,6 +65,8 @@ pub struct LiveRuntime {
     app: AppHandle,
     playback: PlaybackQueue,
     frames: Arc<Mutex<FrameCache>>,
+    /// Active captured display ID (`0` = primary/main display).
+    active_display_id: Arc<AtomicU32>,
     memory: MemoryStore,
     telemetry: Arc<TelemetryLog>,
     voice_prefs: Arc<Mutex<VoicePrefs>>,
@@ -107,6 +109,7 @@ impl LiveRuntime {
             app,
             playback: PlaybackQueue::new(),
             frames: Arc::new(Mutex::new(FrameCache::new())),
+            active_display_id: Arc::new(AtomicU32::new(0)),
             memory,
             telemetry,
             voice_prefs: Arc::new(Mutex::new(VoicePrefs::default())),
@@ -154,6 +157,21 @@ impl LiveRuntime {
 
     pub fn frames(&self) -> Arc<Mutex<FrameCache>> {
         Arc::clone(&self.frames)
+    }
+
+    pub fn active_display_id(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.active_display_id)
+    }
+
+    pub fn active_display_option(&self) -> Option<u32> {
+        match self.active_display_id.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(id),
+        }
+    }
+
+    pub fn set_active_display(&self, display_id: u32) {
+        self.active_display_id.store(display_id, Ordering::Release);
     }
 
     pub fn stop(&self) {
@@ -263,6 +281,27 @@ impl LiveRuntime {
             .clone();
         let should_greet = prefs.greet_on_connect && allow_greeting;
         let mut system_instruction = DEFAULT_SYSTEM_INSTRUCTION.to_string();
+        let displays = list_displays();
+        if displays.len() > 1 {
+            let active = resolve_display(self.active_display_option());
+            let summary: Vec<String> = displays
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{} ({}, {}x{})",
+                        d.index,
+                        d.position,
+                        d.bounds.width.round() as i64,
+                        d.bounds.height.round() as i64
+                    )
+                })
+                .collect();
+            let active_idx = active.map_or(1, |d| d.index);
+            system_instruction.push_str(&format!(
+                " Attached displays: {}. Currently viewing display {active_idx}.",
+                summary.join(", ")
+            ));
+        }
         if should_greet {
             system_instruction.push_str(" Immediately say only ‘Hi, I’m Gem.’ Then listen.");
         }
@@ -525,8 +564,10 @@ impl LiveRuntime {
         cancel: CancellationToken,
     ) {
         let frames = Arc::clone(&self.frames);
+        let active_display_id = Arc::clone(&self.active_display_id);
         tokio::spawn(async move {
             let mut gate = LiveFrameGate::new();
+            let mut last_display_id: Option<u32> = None;
             let mut seq = 0u64;
             let mut tick = tokio::time::interval(Duration::from_millis(LIVE_STREAM_INTERVAL_MS));
             loop {
@@ -542,14 +583,27 @@ impl LiveRuntime {
                         if !should_share {
                             continue;
                         }
+                        let target_display = match active_display_id.load(Ordering::Acquire) {
+                            0 => resolve_display(None).map(|d| d.id),
+                            id => Some(id),
+                        };
+                        if target_display != last_display_id {
+                            gate.reset();
+                            last_display_id = target_display;
+                        }
                         seq += 1;
                         let ts = now_ms();
                         let frame_id = format!("f-{seq}");
-                        let cached = frames.lock().ok().and_then(|c| c.get_fresh(ts));
+                        let cached = frames
+                            .lock()
+                            .ok()
+                            .and_then(|c| c.get_fresh_for(ts, target_display));
                         let (next_gate, frame_and_jpeg) = tokio::task::spawn_blocking(move || {
                             let frame = match cached {
                                 Some(f) => Some((f, false)),
-                                None => capture_main_display(frame_id, ts).ok().map(|f| (Arc::new(f), true)),
+                                None => capture_display(target_display, frame_id, ts)
+                                    .ok()
+                                    .map(|f| (Arc::new(f), true)),
                             };
                             let out = frame.map(|(f, is_new)| {
                                 let jpeg = gate.take_if_changed(&f, ts).ok().flatten();
@@ -674,7 +728,15 @@ impl LiveRuntime {
                                 let outcome = {
                                     let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                     if cancel.is_cancelled() { break; }
-                                    handle_tool_call(&handle, &runtime.frames, &call_id, &name, &arguments)
+                                    handle_tool_call(
+                                        &runtime.app,
+                                        &handle,
+                                        &runtime.frames,
+                                        &runtime.active_display_id,
+                                        &call_id,
+                                        &name,
+                                        &arguments,
+                                    )
                                 };
                                 match outcome {
                                     ToolOutcome::WaitApproval { revision } => {
@@ -727,7 +789,8 @@ impl LiveRuntime {
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
                                                         if !is_error {
-                                                            if let Some(frame) = frames.lock().ok().and_then(|c| c.latest()) {
+                                                            let target_display = runtime.active_display_option();
+                                                            if let Some(frame) = frames.lock().ok().and_then(|c| c.latest_for(target_display)) {
                                                                 if let Ok(Ok(jpeg)) = tokio::task::spawn_blocking(move || {
                                                                     frame.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)
                                                                 }).await {
@@ -749,6 +812,53 @@ impl LiveRuntime {
                                                     }
                                                 }
                                             }
+                                        });
+                                    }
+                                    ToolOutcome::SwitchScreen { display, output } => {
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let frames = Arc::clone(&runtime.frames);
+                                        let detail = format!("display {}", display.index);
+                                        tokio::spawn(async move {
+                                            if gemdive_input::check_permissions().screen_recording
+                                                && !gemdive_input::is_secure_event_input_enabled()
+                                            {
+                                                let ts = now_ms();
+                                                let did = display.id;
+                                                let cap = tokio::task::spawn_blocking(move || {
+                                                    let f = capture_display(Some(did), format!("sw-{did}-{ts}"), ts).ok()?;
+                                                    let jpeg = f.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY).ok()?;
+                                                    Some((f, jpeg))
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                                if let Some((frame, jpeg)) = cap {
+                                                    if let Ok(mut cache) = frames.lock() {
+                                                        cache.push(frame);
+                                                    }
+                                                    let _ = session.send(LiveOutbound::VideoFrame(jpeg)).await;
+                                                }
+                                            }
+                                            if cancel.is_cancelled() {
+                                                return;
+                                            }
+                                            let dur = now_ms().saturating_sub(t_tool);
+                                            runtime.telemetry.record(
+                                                "tool_call",
+                                                format!("Tool: {name}"),
+                                                Some(dur),
+                                                true,
+                                                Some(detail),
+                                            );
+                                            runtime.emit_telemetry();
+                                            let _ = session.send(LiveOutbound::ToolResult {
+                                                call_id,
+                                                name,
+                                                output,
+                                                is_error: false,
+                                            }).await;
                                         });
                                     }
                                     ToolOutcome::Immediate { output, detail } => {
@@ -1008,6 +1118,10 @@ enum ToolOutcome {
         timeout_ms: u64,
         detail: String,
     },
+    SwitchScreen {
+        display: DisplayInfo,
+        output: Value,
+    },
 }
 
 fn immediate(output: Value) -> ToolOutcome {
@@ -1061,15 +1175,56 @@ async fn step_result(
     }
 }
 
-const ACTION_FORMAT_HINT: &str = "Expected action_type ('move'|'click'|'double_click' with x,y in 0..1000; 'type_text' with text; 'key_chord' with key and optional modifiers; 'scroll' with dx/dy; or 'wait' with ms).";
+const ACTION_FORMAT_HINT: &str = "Expected action_type ('move'|'click'|'double_click' with x,y in 0..1000; 'type_text' with text; 'key_chord' with key and optional modifiers; 'scroll' with dx/dy and optional x,y; or 'wait' with ms).";
 
-fn display_crop(frames: &Arc<Mutex<FrameCache>>) -> Option<Rect> {
-    frames
-        .lock()
-        .ok()
-        .and_then(|c| c.latest())
-        .map(|f| f.meta.crop)
-        .or_else(main_display_bounds)
+fn display_crop(frames: &Arc<Mutex<FrameCache>>, display_id: Option<u32>) -> Option<Rect> {
+    display_bounds(display_id).or_else(|| {
+        frames
+            .lock()
+            .ok()
+            .and_then(|c| c.latest_for(display_id))
+            .map(|f| f.meta.crop)
+    })
+}
+
+fn displays_json(displays: &[DisplayInfo]) -> Vec<Value> {
+    displays
+        .iter()
+        .map(|d| {
+            json!({
+                "index": d.index,
+                "is_main": d.is_main,
+                "position": d.position,
+                "width": d.bounds.width.round() as i64,
+                "height": d.bounds.height.round() as i64,
+            })
+        })
+        .collect()
+}
+
+fn find_display_arg(arg: &Value, displays: &[DisplayInfo], active_id: Option<u32>) -> Option<DisplayInfo> {
+    if let Some(n) = arg.as_u64() {
+        return displays.iter().find(|d| d.index as u64 == n).cloned();
+    }
+    if let Some(s) = arg.as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        if let Ok(n) = lower.parse::<u32>() {
+            return displays.iter().find(|d| d.index == n).cloned();
+        }
+        return match lower.as_str() {
+            "main" | "primary" | "first" => displays.iter().find(|d| d.is_main).cloned(),
+            "secondary" | "second" => displays.iter().find(|d| !d.is_main).cloned(),
+            "next" | "other" => {
+                let cur = active_id.and_then(|id| displays.iter().position(|d| d.id == id)).unwrap_or(0);
+                displays.get((cur + 1) % displays.len().max(1)).cloned()
+            }
+            "left" | "right" | "above" | "below" => {
+                displays.iter().find(|d| d.position == lower).cloned()
+            }
+            _ => None,
+        };
+    }
+    None
 }
 
 fn map_normalized_point(nx: f64, ny: f64, crop: Option<Rect>) -> Point {
@@ -1126,9 +1281,11 @@ fn parse_action(value: &Value, crop: Option<Rect>) -> Result<ActionKind, String>
             if dx.is_none() && dy.is_none() {
                 return Err(format!("scroll requires dx and/or dy. {ACTION_FORMAT_HINT}"));
             }
+            let at = extract_point(value, "at", crop);
             Ok(ActionKind::Scroll {
                 dx: dx.unwrap_or(0.0).round() as i32,
                 dy: dy.unwrap_or(0.0).round() as i32,
+                at,
             })
         }
         "type_text" | "type" => {
@@ -1203,31 +1360,105 @@ fn action_summary(action: &ActionKind) -> String {
 }
 
 fn handle_tool_call(
+    app: &AppHandle,
     handle: &TaskHandle,
     frames: &Arc<Mutex<FrameCache>>,
+    active_display_id: &Arc<AtomicU32>,
     call_id: &str,
     name: &str,
     args: &Value,
 ) -> ToolOutcome {
     let snap = handle.snapshot();
+    let current_display = match active_display_id.load(Ordering::Acquire) {
+        0 => None,
+        id => Some(id),
+    };
     match name {
-        "get_status" => immediate(json!({
-            "mode": snap.mode,
-            "phase": snap.phase,
-            "standby": snap.standby,
-            "epoch": snap.epoch,
-            "revision": snap.revision,
-            "gate_open": snap.gate_open,
-            "session_approved": snap.session_approved,
-            "completed_steps": snap.completed_steps,
-        })),
+        "get_status" => {
+            let displays = list_displays();
+            let active_idx = resolve_display(current_display).map_or(1, |d| d.index);
+            immediate(json!({
+                "mode": snap.mode,
+                "phase": snap.phase,
+                "standby": snap.standby,
+                "epoch": snap.epoch,
+                "revision": snap.revision,
+                "gate_open": snap.gate_open,
+                "session_approved": snap.session_approved,
+                "completed_steps": snap.completed_steps,
+                "active_display": active_idx,
+                "displays": displays_json(&displays),
+            }))
+        }
+        "set_mode" => {
+            let Some(raw) = args.get("mode").and_then(Value::as_str) else {
+                return immediate(json!({ "ok": false, "error": "mode must be 'talk', 'watch', or 'do'" }));
+            };
+            let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                "talk" => Mode::Talk,
+                "watch" => Mode::Watch,
+                "do" => Mode::Do,
+                other => {
+                    return immediate(json!({
+                        "ok": false,
+                        "error": format!("unknown mode '{other}'; expected 'talk', 'watch', or 'do'")
+                    }));
+                }
+            };
+            handle.send(Event::SetMode(mode));
+            ToolOutcome::Immediate {
+                output: json!({ "ok": true, "mode": mode }),
+                detail: Some(format!("mode:{mode:?}").to_ascii_lowercase()),
+            }
+        }
+        "switch_screen" => {
+            let displays = list_displays();
+            if displays.is_empty() {
+                return immediate(json!({ "ok": false, "error": "no active displays found" }));
+            }
+            let Some(arg) = args.get("display").or_else(|| args.get("screen")) else {
+                return immediate(json!({
+                    "ok": false,
+                    "error": "missing display parameter (1-based display index)",
+                    "displays": displays_json(&displays),
+                }));
+            };
+            let Some(target) = find_display_arg(arg, &displays, current_display) else {
+                return immediate(json!({
+                    "ok": false,
+                    "error": format!("display not found; available displays: 1..={}", displays.len()),
+                    "displays": displays_json(&displays),
+                }));
+            };
+            crate::select_display(app, target.id);
+            let output = json!({
+                "ok": true,
+                "active_display": target.index,
+                "position": target.position,
+                "width": target.bounds.width.round() as i64,
+                "height": target.bounds.height.round() as i64,
+                "displays": displays_json(&displays),
+            });
+            ToolOutcome::SwitchScreen {
+                display: target,
+                output,
+            }
+        }
         "preview_target" => {
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or("Target")
                 .to_string();
-            let crop = display_crop(frames);
+            let mut target_display = current_display;
+            if let Some(d_arg) = args.get("display").or_else(|| args.get("screen")) {
+                let displays = list_displays();
+                if let Some(info) = find_display_arg(d_arg, &displays, current_display) {
+                    target_display = Some(info.id);
+                    crate::select_display(app, info.id);
+                }
+            }
+            let crop = display_crop(frames, target_display);
             let nx = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
             let ny = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
             let nw = args.get("width").and_then(Value::as_f64).unwrap_or(60.0);
@@ -1338,15 +1569,40 @@ fn handle_tool_call(
                     "error": "missing or invalid effect; expected one of: read, navigate, edit, send, pay, delete"
                 }));
             };
-            let crop = display_crop(frames);
+            let mut target_display = current_display;
+            if let Some(d_arg) = args.get("display").or_else(|| args.get("screen")) {
+                let displays = list_displays();
+                let Some(info) = find_display_arg(d_arg, &displays, current_display) else {
+                    return immediate(json!({
+                        "ok": false,
+                        "error": format!("display not found; available displays: 1..={}", displays.len()),
+                        "displays": displays_json(&displays),
+                    }));
+                };
+                target_display = Some(info.id);
+                crate::select_display(app, info.id);
+            }
+            let crop = display_crop(frames, target_display);
             let action_val = args
                 .get("action")
                 .filter(|v| v.is_object())
                 .unwrap_or(args);
-            let action = match parse_action(action_val, crop) {
+            let mut action = match parse_action(action_val, crop) {
                 Ok(a) => a,
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
             };
+            // On macOS, scroll events always target the window under the cursor.
+            // If no explicit (x, y) was given and the cursor sits on a different
+            // display, move to the center of the active display before scrolling.
+            if let ActionKind::Scroll { ref mut at, .. } = action {
+                if at.is_none() {
+                    if let (Some(bounds), Some(cur)) = (crop, gemdive_input::current_cursor_location()) {
+                        if !bounds.contains(cur) {
+                            *at = Some(bounds.center());
+                        }
+                    }
+                }
+            }
             let target = args
                 .get("target")
                 .and_then(|v| serde_json::from_value::<Rect>(v.clone()).ok())
@@ -1639,10 +1895,47 @@ mod tests {
         );
         assert_eq!(
             parse_action(&json!({"type": "scroll", "dy": -240}), crop).unwrap(),
-            ActionKind::Scroll { dx: 0, dy: -240 }
+            ActionKind::Scroll { dx: 0, dy: -240, at: None }
+        );
+        assert_eq!(
+            parse_action(&json!({"type": "scroll", "dy": -240, "x": 500, "y": 500}), crop).unwrap(),
+            ActionKind::Scroll {
+                dx: 0,
+                dy: -240,
+                at: Some(Point { x: 600.0, y: 450.0 }),
+            }
         );
         let err = parse_action(&json!({"type": "click", "x": 500}), crop).unwrap_err();
         assert!(err.contains("Expected"));
+    }
+
+    #[test]
+    fn find_display_arg_resolves_index_position_and_next() {
+        let displays = vec![
+            DisplayInfo {
+                index: 1,
+                id: 10,
+                is_main: true,
+                bounds: Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 },
+                scale: 2.0,
+                position: "main".into(),
+            },
+            DisplayInfo {
+                index: 2,
+                id: 20,
+                is_main: false,
+                bounds: Rect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
+                scale: 2.0,
+                position: "right".into(),
+            },
+        ];
+        assert_eq!(find_display_arg(&json!(1), &displays, None).unwrap().id, 10);
+        assert_eq!(find_display_arg(&json!(2), &displays, None).unwrap().id, 20);
+        assert_eq!(find_display_arg(&json!("right"), &displays, Some(10)).unwrap().id, 20);
+        assert_eq!(find_display_arg(&json!("main"), &displays, Some(20)).unwrap().id, 10);
+        assert_eq!(find_display_arg(&json!("next"), &displays, Some(10)).unwrap().id, 20);
+        assert_eq!(find_display_arg(&json!("next"), &displays, Some(20)).unwrap().id, 10);
+        assert!(find_display_arg(&json!(3), &displays, None).is_none());
     }
 
     #[tokio::test]
