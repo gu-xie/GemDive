@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GemDive — Your computer, in conversation.</title>
+    <meta
+      name="description"
+      content="GemDive is a voice-controlled desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it at any time."
+    />
+    <meta name="theme-color" content="#0A1230" />
+    <link rel="canonical" href="https://gemdive.app/" />
+    <link rel="icon" type="image/svg+xml" href="./assets/app-icon.svg" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://gemdive.app/" />
+    <meta property="og:title" content="GemDive — Your computer, in conversation." />
+    <meta
+      property="og:description"
+      content="Voice-controlled desktop assistant built in Rust and powered by Gemini. Talk through a task, watch it use your mouse and keyboard, and take over instantly."
+    />
+    <meta property="og:image" content="https://gemdive.app/og.png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+
+    <!-- Twitter -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="GemDive — Your computer, in conversation." />
+    <meta
+      name="twitter:description"
+      content="Voice-controlled macOS desktop assistant built in Rust + Tauri 2 and powered by Gemini."
+    />
+    <meta name="twitter:image" content="https://gemdive.app/og.png" />
+
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="bg-shards" aria-hidden="true">
+      <div class="shard shard-1"></div>
+      <div class="shard shard-2"></div>
+      <div class="shard shard-3"></div>
+    </div>
+
+    <header class="nav-wrap">
+      <nav class="nav container" aria-label="Primary">
+        <a class="nav-brand" href="#top" aria-label="GemDive home">
+          <img src="./assets/gemdive-white.svg" alt="GemDive" height="24" />
+        </a>
+        <div class="nav-links">
+          <a href="#demo">Demo</a>
+          <a href="#modes">Modes</a>
+          <a href="#safety">Safety</a>
+          <a href="#stack">Stack</a>
+          <a href="#install">Install</a>
+        </div>
+        <a
+          class="btn btn-primary btn-sm"
+          href="https://github.com/gu-xie/GemDive"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub ↗
+        </a>
+      </nav>
+    </header>
+
+    <main id="top">
+      <!-- Hero -->
+      <section class="hero container">
+        <div class="hero-copy">
+          <div class="eyebrow mono">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            Rust + Tauri 2 · macOS 14+ · MIT
+          </div>
+          <h1>
+            Your computer,<br />
+            <span class="grad-text">in conversation.</span>
+          </h1>
+          <p class="hero-sub">
+            GemDive is a voice-controlled desktop assistant built in Rust and powered by Gemini.
+            Talk through a task, watch it use your mouse and keyboard, and interrupt or redirect it
+            at any time.
+          </p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="#install">Get started on macOS →</a>
+            <a
+              class="btn btn-ghost"
+              href="https://github.com/gu-xie/GemDive/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Releases ↗
+            </a>
+          </div>
+        </div>
+
+        <!-- Interactive Desktop Stage -->
+        <div class="stage-wrap" id="demo">
+          <div class="stage-controls" role="group" aria-label="Preview cursor state">
+            <button class="chip" data-st="idle" type="button">Standby</button>
+            <button class="chip" data-st="listening" type="button">Talk</button>
+            <button class="chip" data-st="watching" type="button">Watch · 1 FPS</button>
+            <button class="chip" data-st="preview" type="button" aria-pressed="true">Preview click</button>
+            <button class="chip" data-st="typing" type="button">Typing</button>
+            <button class="chip" data-st="paused" type="button">Paused</button>
+            <button class="chip chip-play" id="autoPlayBtn" type="button">▶ Auto-play</button>
+          </div>
+
+          <div class="desktop" id="desktop">
+            <div class="menubar mono">
+              <div class="mb-left">
+                <span></span><strong>Safari</strong><span>File</span><span>Edit</span><span>View</span>
+              </div>
+              <div class="mb-right">
+                <span class="mb-status">
+                  <img src="./assets/mark-white.svg" alt="" width="12" height="12" />
+                  <span id="mbLabel">Do</span>
+                </span>
+                <span>Thu 5:15 PM</span>
+              </div>
+            </div>
+
+            <div class="window" id="sandbox">
+              <div class="titlebar">
+                <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+                <span class="url mono">billing.acme.example/invoices</span>
+              </div>
+              <div class="win-body">
+                <div class="win-head">
+                  <div>
+                    <strong>December Invoices</strong>
+                    <small>Acme Billing</small>
+                  </div>
+                  <div class="filters">
+                    <span class="flt" data-flt="all">All</span>
+                    <span class="flt" id="fltOverdue" data-flt="overdue">Overdue</span>
+                    <span class="flt" data-flt="soon">Due soon</span>
+                  </div>
+                </div>
+                <div class="search-box" id="searchBox">
+                  <span id="searchTxt">Filter by client or invoice…</span>
+                  <kbd class="mono">⌘F</kbd>
+                </div>
+                <div class="inv-table">
+                  <div class="inv-row inv-head-row mono">
+                    <span>ID</span><span>Client</span><span>Status</span><span>Amount</span>
+                  </div>
+                  <div class="inv-row">
+                    <span class="mono">INV-1042</span><span>Northwind Labs</span><em class="late">Overdue</em><strong>$1,420</strong>
+                  </div>
+                  <div class="inv-row">
+                    <span class="mono">INV-1043</span><span>Kestrel Studio</span><em class="soon">Due soon</em><strong>$860</strong>
+                  </div>
+                  <div class="inv-row">
+                    <span class="mono">INV-1044</span><span>Cinder Works</span><em class="late">Overdue</em><strong>$2,150</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Faceted GemDive Cursor -->
+            <div class="gd-cursor" id="gdCursor" aria-hidden="true">
+              <img
+                class="gd-cursor-img"
+                id="gdCursorImg"
+                src="./assets/cursor-32.png"
+                srcset="./assets/cursor-32.png 1x, ./assets/cursor-64.png 2x"
+                width="32"
+                height="32"
+                alt=""
+              />
+              <span class="gd-pill" id="gdPill">Click “Overdue”</span>
+            </div>
+
+            <!-- Floating Dock -->
+            <div class="gd-dock" role="status" aria-live="polite">
+              <div class="wave live" id="dockWave" aria-hidden="true">
+                <i></i><i></i><i></i><i></i>
+              </div>
+              <div class="dock-copy">
+                <span class="dock-mode" id="dockMode">Do · Previewing click</span>
+                <span class="dock-sub" id="dockSub">“Filtering to overdue December invoices…”</span>
+              </div>
+              <button class="dock-stop" id="dockStop" type="button">■ Stop · Esc</button>
+            </div>
+          </div>
+
+          <p class="stage-hint mono" id="stageHint">
+            Tip: move your mouse across the invoice window or press <kbd>Esc</kbd> to trigger instant takeover.
+          </p>
+        </div>
+      </section>
+
+      <!-- Three Modes -->
+      <section class="section container" id="modes">
+        <div class="sec-head">
+          <span class="eyebrow mono">Three explicit modes</span>
+          <h2>Only grant the access a moment needs.</h2>
+          <p>Switch instantly with the floating dock or menu bar. Nothing shares or clicks unless you turn it on.</p>
+        </div>
+        <div class="grid-3">
+          <article class="card mode-card">
+            <div class="card-tag mono">01 · Talk</div>
+            <h3>Voice only</h3>
+            <p>
+              Brainstorm, ask questions, or draft a plan with continuous bidirectional audio. Screen
+              sharing and mouse/keyboard input stay completely off.
+            </p>
+            <ul class="perms-list mono">
+              <li class="on">✓ Microphone</li>
+              <li class="off">✕ Screen capture</li>
+              <li class="off">✕ OS input</li>
+            </ul>
+          </article>
+          <article class="card mode-card mode-watch">
+            <div class="card-tag mono tag-glacier">02 · Watch</div>
+            <h3>Voice + 1 FPS screen</h3>
+            <p>
+              Share what you're looking at using deduplicated 1 FPS frames while you talk. The
+              Glacier cursor pill signals observation only — zero clicks can be dispatched.
+            </p>
+            <ul class="perms-list mono">
+              <li class="on">✓ Microphone</li>
+              <li class="on">✓ 1 FPS deduplicated video</li>
+              <li class="off">✕ OS input</li>
+            </ul>
+          </article>
+          <article class="card mode-card mode-do">
+            <div class="card-tag mono tag-cobalt">03 · Do</div>
+            <h3>Guarded actuation</h3>
+            <p>
+              Review the brief, watch the target ring preview, and let Rust move one OS cursor
+              across browsers and native apps. Move your mouse or tap <kbd>Esc</kbd> to take back
+              control immediately.
+            </p>
+            <ul class="perms-list mono">
+              <li class="on">✓ Microphone</li>
+              <li class="on">✓ 1 FPS video + local verify</li>
+              <li class="on">✓ Tagged CGEvent input</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <!-- Safety & Speed -->
+      <section class="section container" id="safety">
+        <div class="sec-head">
+          <span class="eyebrow mono">Safety &amp; speed</span>
+          <h2>A cursor you can always interrupt.</h2>
+          <p>
+            Rust owns the single-writer task engine and OS input latch. Slow models or blocked UI
+            threads can never delay a stop.
+          </p>
+        </div>
+        <div class="grid-2">
+          <article class="card stat-card">
+            <div class="stat mono">&lt; 25 ms</div>
+            <h3>Lock-free local stop latch</h3>
+            <p>
+              The input gate bit and 63-bit monotonic epoch live inside one <code>AtomicU64</code>.
+              <code>Esc</code>, physical mouse movement (&gt; 12 px), keypresses, or speech onset
+              slam the gate shut and discard stale model replies.
+            </p>
+          </article>
+          <article class="card stat-card">
+            <div class="stat mono">0 blind retries</div>
+            <h3>Pre-click pixel &amp; AX re-check</h3>
+            <p>
+              Before dispatching a click, Rust compares the live pixel patch and probes macOS
+              Accessibility off-thread (310 ms timeout). If a banner shifts the button, the click is
+              blocked automatically.
+            </p>
+          </article>
+          <article class="card stat-card">
+            <div class="stat mono">Click / ⌘↩</div>
+            <h3>Isolated consent sheet</h3>
+            <p>
+              <code>pay</code> and <code>delete</code> actions suspend the gate and open a separate,
+              capture-excluded review sheet with a 1× target crop. Voice approval is disabled for
+              payments and deletions.
+            </p>
+          </article>
+          <article class="card stat-card">
+            <div class="stat mono">No extension</div>
+            <h3>One driver across every app</h3>
+            <p>
+              No Chrome extension or injected page scripts. GemDive tags every CoreGraphics
+              <code>CGEvent</code> across Safari, Chrome, Mail, and TextEdit, and stores your API
+              key natively in macOS Keychain.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <!-- Gemini Stack -->
+      <section class="section container" id="stack">
+        <div class="sec-head">
+          <span class="eyebrow mono">Intelligence stack</span>
+          <h2>Right model for every millisecond.</h2>
+          <p>Deterministic commands like “scroll down” skip models entirely.</p>
+        </div>
+        <div class="stack-list">
+          <div class="stack-row">
+            <div class="stack-name">
+              <strong>Gemini Live Duplex 1</strong>
+              <span class="mono badge">Primary</span>
+            </div>
+            <p>
+              Continuous voice + 1 FPS screen video over <code>v1beta</code> Live Interactions
+              WebSocket (<code>store: false</code>) with async tool calls and seeded
+              <strong>Live 1</strong> handoff for typed corrections.
+            </p>
+          </div>
+          <div class="stack-row">
+            <div class="stack-name">
+              <strong>Gemini Decision 2</strong>
+              <span class="mono badge">120–170 ms</span>
+            </div>
+            <p>
+              Optional multimodal classifier and candidate ranker (<code>POST /v1beta/decisions</code>,
+              zero output tokens) on numbered crops with fail-closed margin and blocked-view checks.
+            </p>
+          </div>
+          <div class="stack-row">
+            <div class="stack-name">
+              <strong>Gemini 4 Hydrogen</strong>
+              <span class="mono badge">Escalation</span>
+            </div>
+            <p>
+              Desktop <code>computer_use</code> planning for unfamiliar interfaces and hard visual
+              grounding, mapped through Rust's epoch-stamped guard pipeline.
+            </p>
+          </div>
+          <div class="stack-row">
+            <div class="stack-name">
+              <strong>Antigravity ACP</strong>
+              <span class="mono badge">Optional</span>
+            </div>
+            <p>
+              Delegates bounded coding jobs to the official <code>agy acp</code> runtime inside a
+              canonical workspace directory — with zero desktop input privileges and instant
+              <code>session/cancel</code> quarantine.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Install -->
+      <section class="section container" id="install">
+        <div class="install-card">
+          <div class="install-copy">
+            <span class="eyebrow mono">Quickstart · macOS 14+</span>
+            <h2>Build &amp; run in two minutes.</h2>
+            <p>
+              On first launch, GemDive's 3-step setup wizard links you to Google AI Studio,
+              verifies your key at zero token cost, saves it to macOS Keychain, and walks you
+              through Accessibility, Screen Recording, and Microphone permissions.
+            </p>
+            <ol class="steps-mini">
+              <li><span class="mono">1</span> Paste &amp; verify your Gemini API key</li>
+              <li><span class="mono">2</span> Grant macOS permissions (auto-refreshing)</li>
+              <li><span class="mono">3</span> Press <kbd>⌃ Space</kbd> and talk</li>
+            </ol>
+          </div>
+          <div class="terminal">
+            <div class="term-bar">
+              <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+              <span class="mono">zsh</span>
+              <button class="copy-btn mono" id="copyCmd" type="button">Copy</button>
+            </div>
+            <pre class="mono" id="installCode"><code>git clone https://github.com/gu-xie/GemDive.git
+cd GemDive
+npm --prefix ui install
+cargo tauri dev</code></pre>
+            <p class="term-note mono">
+              Requires Rust (<code>rustup</code>), Node 20+, and <code>cargo-tauri</code> v2.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer container">
+      <div class="foot-left">
+        <img src="./assets/gemdive-white.svg" alt="GemDive" height="18" />
+        <span class="mono">MIT License · gemdive.app</span>
+      </div>
+      <div class="foot-links">
+        <a href="https://github.com/gu-xie/GemDive" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/gu-xie/GemDive/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/gu-xie/GemDive/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
