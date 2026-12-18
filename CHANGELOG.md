@@ -2,6 +2,18 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.5]
+
+### Fixed
+- Stop now closes the Live session. Releasing a hold shortcut cancels a pending connection so it cannot reopen the microphone later.
+- GemDive waits for the server to confirm a connection before playing the chime. Connection errors take priority over old transcripts in the dock.
+- Typed corrections leave paused tasks paused. Click Resume to continue. Revised tasks require fresh approval.
+- Desktop actions that need a visible result now pause for review if GemDive cannot detect a screen change.
+- The dock and overlay avoid repeatedly showing windows that are already visible.
+
+### Privacy
+- Response timing telemetry no longer includes transcript snippets or raw WebSocket event previews.
+
 ## [0.1.4]
 
 ### Fixed
