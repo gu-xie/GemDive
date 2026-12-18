@@ -37,6 +37,12 @@ pub struct LiveConfig {
     pub model: LiveModel,
     pub api_key: String,
     pub system_instruction: String,
+    /// Preset voice name for `generation_config.speech_config` (e.g. `"Fola"`, `"Aoede"`).
+    pub voice: String,
+    /// BCP-47 language tag (e.g. `"en-US"`).
+    pub language: String,
+    /// Optional thinking depth (`"low"`, `"medium"`, `"high"`).
+    pub thinking_level: Option<String>,
     /// Optional silent create-time seed (e.g. approved brief + verified progress
     /// when handing off from Duplex 1 to Live 1 or after reconnection expiry).
     pub seed_context: Option<String>,
@@ -48,6 +54,9 @@ impl Default for LiveConfig {
             model: LiveModel::Duplex1,
             api_key: String::new(),
             system_instruction: DEFAULT_SYSTEM_INSTRUCTION.into(),
+            voice: "Fola".into(),
+            language: "en-US".into(),
+            thinking_level: None,
             seed_context: None,
         }
     }
@@ -193,20 +202,39 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
 /// Builds the `POST /v1beta/interactions` request body (`store: false`)
 /// matching the Live Interactions API schema.
 pub fn build_create_payload(cfg: &LiveConfig) -> Value {
+    let voice = if cfg.voice.trim().is_empty() {
+        "Fola"
+    } else {
+        cfg.voice.trim()
+    };
+    let language = if cfg.language.trim().is_empty() {
+        "en-US"
+    } else {
+        cfg.language.trim()
+    };
     let mut gen_cfg = json!({
         "audio_config": {
             "input_stream": "audio/pcm;rate=16000",
         },
-        "speech_config": [{ "voice": "Fola", "language": "en-US" }],
+        "speech_config": [{ "voice": voice, "language": language }],
     });
+    let requested_thinking = cfg
+        .thinking_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "low" | "medium" | "high" | "minimal"));
     match cfg.model {
         LiveModel::Live1 => {
-            gen_cfg["thinking_level"] = json!("low");
+            gen_cfg["thinking_level"] = json!(requested_thinking.unwrap_or("low"));
             gen_cfg["audio_config"]["vad_mode"] = json!("auto");
         }
         LiveModel::Duplex1 => {
             // Duplex 1 rejects "minimal" and uses continuous full-duplex turn-taking.
-            gen_cfg["thinking_level"] = json!("medium");
+            let level = match requested_thinking {
+                Some("low" | "medium" | "high") => requested_thinking.unwrap(),
+                _ => "medium",
+            };
+            gen_cfg["thinking_level"] = json!(level);
         }
     }
 

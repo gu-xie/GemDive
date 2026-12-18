@@ -152,6 +152,8 @@ pub struct PlaybackQueue {
     buf: Arc<Mutex<VecDeque<i16>>>,
     recent_rms_bits: Arc<AtomicU32>,
     ducked: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
 }
 
 impl Default for PlaybackQueue {
@@ -166,6 +168,8 @@ impl PlaybackQueue {
             buf: Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_SAMPLE_RATE as usize))),
             recent_rms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             ducked: Arc::new(AtomicBool::new(false)),
+            muted: Arc::new(AtomicBool::new(false)),
+            volume_bits: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         }
     }
 
@@ -207,11 +211,24 @@ impl PlaybackQueue {
         self.ducked.store(ducked, Ordering::Relaxed);
     }
 
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn gain(&self) -> f32 {
+        if self.muted.load(Ordering::Relaxed) {
+            return 0.0;
+        }
+        let vol = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
         if self.ducked.load(Ordering::Relaxed) {
-            0.25
+            vol * 0.25
         } else {
-            1.0
+            vol
         }
     }
 
@@ -283,10 +300,13 @@ where
                         let mono: Vec<f32> = data.iter().step_by(channels.max(1)).copied().collect();
                         let echo_rms = pb_for_in.recent_rms();
                         if let Ok(mut v) = vad.lock() {
-                            if v.process_with_echo_floor(&mono, echo_rms) && latch_cb.is_open() {
+                            let onset = v.process_with_echo_floor(&mono, echo_rms);
+                            if onset && latch_cb.is_open() {
                                 pb_for_in.set_ducked(true);
                                 let epoch = latch_cb.trip();
                                 onset_cb(epoch);
+                            } else if !v.is_speaking() {
+                                pb_for_in.set_ducked(false);
                             }
                         }
                         let pcm = resample_f32_to_pcm16le(&mono, from_hz, INPUT_SAMPLE_RATE);

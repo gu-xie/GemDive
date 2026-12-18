@@ -1,0 +1,325 @@
+import "./settings.css";
+import { listen } from "@tauri-apps/api/event";
+import brandWhite from "@brand/svg/gemdive-white.svg";
+import { bridge } from "./bridge";
+import type { AppSettings, HotkeyMode, LiveModelId, TelemetrySnapshot } from "./types";
+
+const VOICES: Array<[string, string]> = [
+  ["Fola", "Default · Natural"],
+  ["Aoede", "Breezy"],
+  ["Kore", "Firm"],
+  ["Puck", "Upbeat"],
+  ["Zephyr", "Bright"],
+  ["Charon", "Informative"],
+  ["Fenrir", "Excitable"],
+  ["Leda", "Youthful"],
+  ["Orus", "Firm"],
+  ["Sulafat", "Warm"],
+  ["Achird", "Friendly"],
+  ["Vindemiatrix", "Gentle"],
+  ["Schedar", "Even"],
+  ["Iapetus", "Clear"],
+  ["Algieba", "Smooth"],
+  ["Achernar", "Soft"],
+];
+
+const STAGE_LABELS: Record<string, string> = {
+  live_connect: "Live connect",
+  first_audio: "First audio",
+  first_transcript: "First transcript",
+  tool_call: "Tool call",
+  local_cmd: "Local cmd",
+  hotkey: "Hotkey",
+  interrupt: "Interrupt",
+  dispatch: "Dispatch",
+  hydrogen: "Hydrogen",
+  decision2: "Decision 2",
+};
+
+(document.getElementById("settingsLogo") as HTMLImageElement).src = brandWhite;
+
+const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"));
+const panels: Record<string, HTMLElement> = {
+  general: document.getElementById("tab-general")!,
+  voice: document.getElementById("tab-voice")!,
+  telemetry: document.getElementById("tab-telemetry")!,
+};
+
+const hotkeyButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-hotkey]"));
+const autoHideToggle = document.getElementById("autoHideToggle") as HTMLInputElement;
+const autoHideDelayRow = document.getElementById("autoHideDelayRow")!;
+const delayButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-delay]"));
+const voiceEnabledToggle = document.getElementById("voiceEnabledToggle") as HTMLInputElement;
+const voiceVolume = document.getElementById("voiceVolume") as HTMLInputElement;
+const voiceVolumeVal = document.getElementById("voiceVolumeVal")!;
+const greetToggle = document.getElementById("greetToggle") as HTMLInputElement;
+const voiceSelect = document.getElementById("voiceSelect") as HTMLSelectElement;
+const langSelect = document.getElementById("langSelect") as HTMLSelectElement;
+const modelButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-model]"));
+const thinkingButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-thinking]"));
+const promptExtra = document.getElementById("promptExtra") as HTMLTextAreaElement;
+const saveNote = document.getElementById("saveNote")!;
+
+const telUsage = document.getElementById("telUsage")!;
+const statsGrid = document.getElementById("statsGrid")!;
+const logBody = document.getElementById("logBody")!;
+
+for (const [name, trait] of VOICES) {
+  const opt = document.createElement("option");
+  opt.value = name;
+  opt.textContent = `${name} — ${trait}`;
+  voiceSelect.appendChild(opt);
+}
+
+let current: AppSettings = {
+  hotkeyMode: "toggle",
+  autoHideDock: true,
+  autoHideDelayMs: 4000,
+  voiceEnabled: true,
+  voiceVolume: 1,
+  voiceName: "Fola",
+  voiceLanguage: "en-US",
+  thinkingLevel: "medium",
+  greetOnConnect: true,
+  systemPromptExtra: "",
+  defaultModel: "duplex-1",
+};
+let latestTel: TelemetrySnapshot = { stats: [], events: [] };
+let saveTimer: number | null = null;
+
+function selectTab(tab: string): void {
+  const key = panels[tab] ? tab : "general";
+  for (const btn of tabButtons) {
+    btn.setAttribute("aria-selected", String(btn.dataset.tab === key));
+  }
+  for (const [k, el] of Object.entries(panels)) {
+    el.hidden = k !== key;
+  }
+  if (key === "telemetry") {
+    void refreshTelemetry();
+  }
+}
+
+function renderSettings(s: AppSettings): void {
+  current = s;
+  for (const btn of hotkeyButtons) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.hotkey === s.hotkeyMode));
+  }
+  autoHideToggle.checked = s.autoHideDock;
+  autoHideDelayRow.classList.toggle("disabled", !s.autoHideDock);
+  for (const btn of delayButtons) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.delay) === s.autoHideDelayMs));
+  }
+  voiceEnabledToggle.checked = s.voiceEnabled;
+  const pct = Math.round(s.voiceVolume * 100);
+  voiceVolume.value = String(pct);
+  voiceVolumeVal.textContent = `${pct}%`;
+  greetToggle.checked = s.greetOnConnect;
+  voiceSelect.value = VOICES.some(([n]) => n === s.voiceName) ? s.voiceName : "Fola";
+  langSelect.value = s.voiceLanguage;
+  for (const btn of modelButtons) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.model === s.defaultModel));
+  }
+  for (const btn of thinkingButtons) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.thinking === s.thinkingLevel));
+  }
+  if (document.activeElement !== promptExtra) {
+    promptExtra.value = s.systemPromptExtra;
+  }
+}
+
+async function persist(patch: Partial<AppSettings>): Promise<void> {
+  current = { ...current, ...patch };
+  renderSettings(current);
+  const saved = await bridge.updateSettings(current);
+  current = saved;
+  saveNote.textContent = "Saved ✓";
+  if (saveTimer !== null) window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    saveNote.textContent = "Changes save automatically.";
+  }, 1500);
+}
+
+function fmtMs(v: number | null): string {
+  if (v === null) return "—";
+  return v >= 1000 ? `${(v / 1000).toFixed(2)}s` : `${v}ms`;
+}
+
+function fmtTime(ms: number): string {
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const mmm = String(d.getMilliseconds()).padStart(3, "0");
+  return `${hh}:${mm}:${ss}.${mmm}`;
+}
+
+function renderTelemetry(snap: TelemetrySnapshot): void {
+  latestTel = snap;
+  const order = ["live_connect", "first_audio", "first_transcript", "tool_call", "hotkey", "interrupt"];
+  const byCat = new Map(snap.stats.map((s) => [s.category, s]));
+  const cards = order.map((cat) => {
+    const st = byCat.get(cat);
+    const card = document.createElement("div");
+    card.className = `stat-card${st && st.errors > 0 ? " has-err" : ""}`;
+    const name = document.createElement("div");
+    name.className = "stat-name mono";
+    const left = document.createElement("span");
+    left.textContent = STAGE_LABELS[cat] ?? cat;
+    const right = document.createElement("span");
+    right.textContent = st ? (st.errors ? `${st.count} (${st.errors} err)` : `n=${st.count}`) : "n=0";
+    name.append(left, right);
+
+    const main = document.createElement("div");
+    main.className = "stat-main mono";
+    main.textContent = st ? fmtMs(st.lastMs) : "—";
+
+    const sub = document.createElement("div");
+    sub.className = "stat-sub mono";
+    sub.textContent = st
+      ? `avg ${fmtMs(st.avgMs)} · p50 ${fmtMs(st.p50Ms)} · p95 ${fmtMs(st.p95Ms)}`
+      : "No samples yet";
+    card.append(name, main, sub);
+    return card;
+  });
+  statsGrid.replaceChildren(...cards);
+
+  if (snap.events.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent =
+      "No telemetry events yet — press ⌃ Space or connect to measure response times.";
+    logBody.replaceChildren(empty);
+    return;
+  }
+
+  logBody.replaceChildren(
+    ...snap.events.map((ev) => {
+      const row = document.createElement("div");
+      row.className = `log-row${ev.ok ? "" : " err"}`;
+      const t = document.createElement("span");
+      t.textContent = fmtTime(ev.timestampMs);
+      const cat = document.createElement("span");
+      cat.className = "log-cat";
+      cat.textContent = STAGE_LABELS[ev.category] ?? ev.category;
+      const body = document.createElement("div");
+      const lbl = document.createElement("div");
+      lbl.textContent = ev.label;
+      body.appendChild(lbl);
+      if (ev.detail) {
+        const det = document.createElement("div");
+        det.className = "log-detail";
+        det.textContent = ev.detail;
+        body.appendChild(det);
+      }
+      const dur = document.createElement("span");
+      dur.className = "num";
+      dur.textContent = fmtMs(ev.durationMs);
+      row.append(t, cat, body, dur);
+      return row;
+    }),
+  );
+}
+
+async function refreshTelemetry(): Promise<void> {
+  const [snap, usage] = await Promise.all([
+    bridge.getTelemetry(),
+    bridge.getUsageTotals().catch(() => null),
+  ]);
+  renderTelemetry(snap);
+  if (usage) {
+    telUsage.textContent = `${usage.duplexSeconds}s Duplex · ${usage.inputTokens} in / ${usage.outputTokens} out`;
+  }
+}
+
+tabButtons.forEach((btn) =>
+  btn.addEventListener("click", () => selectTab(btn.dataset.tab ?? "general")),
+);
+
+hotkeyButtons.forEach((btn) =>
+  btn.addEventListener("click", () =>
+    void persist({ hotkeyMode: btn.dataset.hotkey as HotkeyMode }),
+  ),
+);
+
+autoHideToggle.addEventListener("change", () =>
+  void persist({ autoHideDock: autoHideToggle.checked }),
+);
+
+delayButtons.forEach((btn) =>
+  btn.addEventListener("click", () =>
+    void persist({ autoHideDelayMs: Number(btn.dataset.delay) }),
+  ),
+);
+
+voiceEnabledToggle.addEventListener("change", () =>
+  void persist({ voiceEnabled: voiceEnabledToggle.checked }),
+);
+
+voiceVolume.addEventListener("input", () => {
+  const pct = Number(voiceVolume.value);
+  voiceVolumeVal.textContent = `${pct}%`;
+  void persist({ voiceVolume: pct / 100 });
+});
+
+greetToggle.addEventListener("change", () =>
+  void persist({ greetOnConnect: greetToggle.checked }),
+);
+
+voiceSelect.addEventListener("change", () =>
+  void persist({ voiceName: voiceSelect.value }),
+);
+
+langSelect.addEventListener("change", () =>
+  void persist({ voiceLanguage: langSelect.value }),
+);
+
+modelButtons.forEach((btn) =>
+  btn.addEventListener("click", () =>
+    void persist({ defaultModel: btn.dataset.model as LiveModelId }),
+  ),
+);
+
+thinkingButtons.forEach((btn) =>
+  btn.addEventListener("click", () =>
+    void persist({
+      thinkingLevel: btn.dataset.thinking as "low" | "medium" | "high",
+    }),
+  ),
+);
+
+let promptTimer: number | null = null;
+promptExtra.addEventListener("input", () => {
+  if (promptTimer !== null) window.clearTimeout(promptTimer);
+  promptTimer = window.setTimeout(() => {
+    void persist({ systemPromptExtra: promptExtra.value });
+  }, 400);
+});
+
+document.getElementById("openSetupBtn")?.addEventListener("click", () => {
+  void bridge.openOnboarding();
+});
+
+document.getElementById("clearTelBtn")?.addEventListener("click", () => {
+  void bridge.clearTelemetry();
+});
+
+document.getElementById("copyTelBtn")?.addEventListener("click", async () => {
+  const btn = document.getElementById("copyTelBtn") as HTMLButtonElement;
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(latestTel, null, 2));
+    btn.textContent = "Copied ✓";
+  } catch {
+    btn.textContent = "Copy failed";
+  }
+  window.setTimeout(() => {
+    btn.textContent = "Copy JSON";
+  }, 1500);
+});
+
+void listen<string>("gemdive://settings-tab", (ev) => selectTab(ev.payload));
+void listen<AppSettings>("gemdive://settings", (ev) => renderSettings(ev.payload));
+void listen<TelemetrySnapshot>("gemdive://telemetry", (ev) => renderTelemetry(ev.payload));
+
+void bridge.getSettings().then(renderSettings);
+void refreshTelemetry();

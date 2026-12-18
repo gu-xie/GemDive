@@ -1,7 +1,8 @@
 import "./tray.css";
 import brandWhite from "@brand/svg/gemdive-white.svg";
+import { listen } from "@tauri-apps/api/event";
 import { bridge, subscribeSnapshot } from "./bridge";
-import type { Mode, OverlayVisualState, TaskSnapshot } from "./types";
+import type { AppSettings, Mode, OverlayVisualState, TaskSnapshot } from "./types";
 
 const brandLogo = document.getElementById("brandLogo") as HTMLImageElement;
 brandLogo.src = brandWhite;
@@ -14,9 +15,7 @@ const liveLabel = document.getElementById("liveLabel")!;
 const liveToggleBtn = document.getElementById("liveToggleBtn") as HTMLButtonElement;
 const hydrogenForm = document.getElementById("hydrogenForm") as HTMLFormElement;
 const hydrogenGoal = document.getElementById("hydrogenGoal") as HTMLInputElement;
-const acpForm = document.getElementById("acpForm") as HTMLFormElement;
-const acpWorkspace = document.getElementById("acpWorkspace") as HTMLInputElement;
-const acpCancelBtn = document.getElementById("acpCancelBtn") as HTMLButtonElement;
+const hotkeyHint = document.getElementById("hotkeyHint")!;
 const toolStatus = document.getElementById("toolStatus")!;
 const usageText = document.getElementById("usageText")!;
 const clearMemBtn = document.getElementById("clearMemBtn") as HTMLButtonElement;
@@ -89,10 +88,7 @@ function render(snap: TaskSnapshot): void {
   permScreen.classList.toggle("ok", snap.permissions.screenRecording);
   permMic.textContent = snap.permissions.microphone ? "Granted" : "Grant";
   permMic.classList.toggle("ok", snap.permissions.microphone);
-  acpCancelBtn.hidden = !snap.acpRunning;
-  if (snap.acpStatusText && snap.acpRunning) {
-    setToolStatus(`ACP: ${snap.acpStatusText}`);
-  } else if (snap.liveError && !snap.liveConnected && !toolStatus.textContent) {
+  if (snap.liveError && !snap.liveConnected && !toolStatus.textContent) {
     setToolStatus(snap.liveError, true);
   }
 
@@ -110,9 +106,9 @@ liveToggleBtn.addEventListener("click", async () => {
     await bridge.disconnectLive();
     setToolStatus("Disconnected");
   } else {
-    setToolStatus("Connecting to Duplex 1…");
+    setToolStatus("Connecting to Gemini Live…");
     try {
-      const id = await bridge.connectLive("duplex-1");
+      const id = await bridge.connectLive();
       setToolStatus(`Connected (${id.slice(0, 12)})`);
     } catch (err) {
       setToolStatus(String(err), true);
@@ -132,25 +128,6 @@ hydrogenForm.addEventListener("submit", async (e) => {
   } catch (err) {
     setToolStatus(String(err), true);
   }
-});
-
-acpForm.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const ws = acpWorkspace.value.trim();
-  if (!ws) return;
-  setToolStatus("Starting agy acp…");
-  try {
-    await bridge.delegateCodingTask(ws, "Inspect workspace and await instructions.");
-    acpWorkspace.value = "";
-    setToolStatus("ACP session started");
-  } catch (err) {
-    setToolStatus(String(err), true);
-  }
-});
-
-acpCancelBtn.addEventListener("click", async () => {
-  await bridge.cancelCodingTask();
-  setToolStatus("ACP: Cancellation pending…");
 });
 
 clearMemBtn.addEventListener("click", async () => {
@@ -223,6 +200,10 @@ document.getElementById("devConsentPay")?.addEventListener("click", async () => 
   }
 });
 
+document.getElementById("openSettings")?.addEventListener("click", () => {
+  void bridge.openSettings("general");
+});
+
 document.getElementById("openOnboard")?.addEventListener("click", () => {
   void bridge.openOnboarding();
 });
@@ -231,5 +212,11 @@ document.getElementById("quitBtn")?.addEventListener("click", () => {
   void bridge.quitApp();
 });
 
+function applyHotkeyHint(s: AppSettings): void {
+  hotkeyHint.textContent = s.hotkeyMode === "hold" ? "Hold: ⌃ Space" : "Toggle: ⌃ Space";
+}
+
+void bridge.getSettings().then(applyHotkeyHint).catch(() => {});
+void listen<AppSettings>("gemdive://settings", (ev) => applyHotkeyHint(ev.payload));
 void refreshUsage();
 void subscribeSnapshot(render);

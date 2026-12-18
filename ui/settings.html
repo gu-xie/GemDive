@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GemDive · Settings &amp; Telemetry</title>
+  </head>
+  <body>
+    <div class="shell">
+      <header class="top">
+        <div class="brand-wrap">
+          <img id="settingsLogo" alt="GemDive" height="20" />
+          <span class="mono sub-tag">v0.1.1</span>
+        </div>
+        <nav class="tabs" role="tablist" aria-label="Settings sections">
+          <button class="tab" data-tab="general" role="tab" aria-selected="true" type="button">
+            General
+          </button>
+          <button class="tab" data-tab="voice" role="tab" aria-selected="false" type="button">
+            Voice &amp; AI
+          </button>
+          <button class="tab" data-tab="telemetry" role="tab" aria-selected="false" type="button">
+            Telemetry
+          </button>
+        </nav>
+      </header>
+
+      <main class="content">
+        <!-- General Tab -->
+        <section class="panel" id="tab-general" role="tabpanel">
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>Global shortcut (<kbd>⌃ Space</kbd>)</strong>
+                <small>Choose whether pressing the shortcut toggles listening or acts as push-to-talk.</small>
+              </div>
+              <div class="seg" role="group" aria-label="Hotkey mode">
+                <button data-hotkey="toggle" type="button" aria-pressed="true">Toggle</button>
+                <button data-hotkey="hold" type="button" aria-pressed="false">Hold</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>Auto-hide floating dock &amp; overlay</strong>
+                <small>Hide the dock automatically once GemDive returns to standby or finishes a task. Hovering keeps it visible.</small>
+              </div>
+              <label class="switch">
+                <input id="autoHideToggle" type="checkbox" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="row sub-row" id="autoHideDelayRow">
+              <div class="copy">
+                <small>Hide delay after finishing</small>
+              </div>
+              <div class="pills" id="delayPills">
+                <button data-delay="2000" type="button">2s</button>
+                <button data-delay="4000" type="button" aria-pressed="true">4s</button>
+                <button data-delay="8000" type="button">8s</button>
+                <button data-delay="15000" type="button">15s</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>API key &amp; macOS permissions</strong>
+                <small>Re-open the setup wizard to update your Gemini API key or drag GemDive into System Settings.</small>
+              </div>
+              <button class="btn-secondary" id="openSetupBtn" type="button">Open Setup…</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Voice & AI Tab -->
+        <section class="panel" id="tab-voice" role="tabpanel" hidden>
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>Voice replies (talk back)</strong>
+                <small>Play Gemini’s 24 kHz spoken audio directly through your Mac speakers or headphones.</small>
+              </div>
+              <label class="switch">
+                <input id="voiceEnabledToggle" type="checkbox" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="row sub-row">
+              <div class="copy">
+                <small>Output volume</small>
+              </div>
+              <div class="vol-wrap">
+                <input id="voiceVolume" type="range" min="0" max="100" step="5" value="100" />
+                <span class="mono vol-val" id="voiceVolumeVal">100%</span>
+              </div>
+            </div>
+
+            <div class="row sub-row">
+              <div class="copy">
+                <strong>Greet when connected</strong>
+                <small>Say a quick hello when a live session starts (useful for Duplex 1).</small>
+              </div>
+              <label class="switch">
+                <input id="greetToggle" type="checkbox" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>Voice preset</strong>
+                <small>Takes effect on the next Live connection.</small>
+              </div>
+              <select id="voiceSelect" aria-label="Voice preset"></select>
+            </div>
+
+            <div class="row sub-row">
+              <div class="copy">
+                <strong>Language</strong>
+                <small>BCP-47 locale for speech synthesis and recognition.</small>
+              </div>
+              <select id="langSelect" aria-label="Voice language">
+                <option value="en-US">English (US) · en-US</option>
+                <option value="en-GB">English (UK) · en-GB</option>
+                <option value="es-US">Spanish (US) · es-US</option>
+                <option value="fr-FR">French · fr-FR</option>
+                <option value="de-DE">German · de-DE</option>
+                <option value="ja-JP">Japanese · ja-JP</option>
+                <option value="ko-KR">Korean · ko-KR</option>
+                <option value="zh-CN">Chinese (Mandarin) · zh-CN</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>Live model</strong>
+                <small>Duplex 1 supports continuous overlapping speech; Live 1 supports typed turns mid-session.</small>
+              </div>
+              <div class="seg" role="group" aria-label="Default Live model">
+                <button data-model="duplex-1" type="button" aria-pressed="true">Duplex 1</button>
+                <button data-model="live-1" type="button" aria-pressed="false">Live 1</button>
+              </div>
+            </div>
+
+            <div class="row sub-row">
+              <div class="copy">
+                <strong>Reasoning depth</strong>
+                <small>Lower is faster; higher improves multi-step tool calls.</small>
+              </div>
+              <div class="pills" id="thinkingPills">
+                <button data-thinking="low" type="button">Low</button>
+                <button data-thinking="medium" type="button" aria-pressed="true">Medium</button>
+                <button data-thinking="high" type="button">High</button>
+              </div>
+            </div>
+
+            <div class="col sub-row">
+              <label class="copy" for="promptExtra">
+                <strong>Custom style instructions</strong>
+                <small>Optional extra guidance appended to GemDive’s system prompt.</small>
+              </label>
+              <textarea
+                id="promptExtra"
+                rows="3"
+                placeholder="e.g. Keep answers under two sentences and speak with an upbeat, friendly tone."
+              ></textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- Telemetry Tab -->
+        <section class="panel" id="tab-telemetry" role="tabpanel" hidden>
+          <div class="tel-toolbar">
+            <div class="mono usage-chip" id="telUsage">0s Duplex · 0 in / 0 out</div>
+            <div class="tel-actions">
+              <button class="btn-sm" id="copyTelBtn" type="button">Copy JSON</button>
+              <button class="btn-sm" id="clearTelBtn" type="button">Clear</button>
+            </div>
+          </div>
+
+          <div class="stats-grid" id="statsGrid"></div>
+
+          <div class="log-wrap">
+            <div class="log-head mono">
+              <span>Time</span>
+              <span>Stage</span>
+              <span>Event</span>
+              <span class="num">Latency</span>
+            </div>
+            <div class="log-body mono" id="logBody">
+              <div class="empty">No telemetry events yet — press ⌃ Space or connect to measure response times.</div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="foot">
+        <span class="mono save-note" id="saveNote" role="status">Changes save automatically.</span>
+        <span class="mono save-note">Live session settings apply on next connect.</span>
+      </footer>
+    </div>
+    <script type="module" src="/src/settings.ts"></script>
+  </body>
+</html>

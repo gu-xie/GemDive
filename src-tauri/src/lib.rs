@@ -1,11 +1,12 @@
 mod drag;
 mod keychain;
 mod live_bridge;
+mod telemetry;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -36,7 +37,8 @@ use gemdive_input::{
     MonitorEvent, TakeoverMonitor,
 };
 use keychain::ApiKeyStatus;
-use live_bridge::LiveRuntime;
+use live_bridge::{LiveRuntime, VoicePrefs};
+use telemetry::{TelemetryLog, TelemetrySnapshot};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -47,7 +49,214 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 const SNAPSHOT_EVENT: &str = "gemdive://snapshot";
+const SETTINGS_EVENT: &str = "gemdive://settings";
+pub const TELEMETRY_EVENT: &str = "gemdive://telemetry";
 const DEV_MODE: bool = cfg!(debug_assertions);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HotkeyMode {
+    Toggle,
+    Hold,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub hotkey_mode: HotkeyMode,
+    pub auto_hide_dock: bool,
+    pub auto_hide_delay_ms: u64,
+    pub voice_enabled: bool,
+    pub voice_volume: f32,
+    pub voice_name: String,
+    pub voice_language: String,
+    pub thinking_level: String,
+    pub greet_on_connect: bool,
+    pub system_prompt_extra: String,
+    pub default_model: LiveModel,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            hotkey_mode: HotkeyMode::Toggle,
+            auto_hide_dock: true,
+            auto_hide_delay_ms: 4_000,
+            voice_enabled: true,
+            voice_volume: 1.0,
+            voice_name: "Fola".into(),
+            voice_language: "en-US".into(),
+            thinking_level: "medium".into(),
+            greet_on_connect: true,
+            system_prompt_extra: String::new(),
+            default_model: LiveModel::Duplex1,
+        }
+    }
+}
+
+impl AppSettings {
+    fn load(memory: &MemoryStore) -> Self {
+        let mut s = Self::default();
+        if let Some(v) = memory.get_setting("hotkey_mode") {
+            if v == "hold" {
+                s.hotkey_mode = HotkeyMode::Hold;
+            }
+        }
+        if let Some(v) = memory.get_setting("auto_hide_dock") {
+            s.auto_hide_dock = v != "0";
+        }
+        if let Some(v) = memory.get_setting("auto_hide_delay_ms") {
+            if let Ok(ms) = v.parse::<u64>() {
+                s.auto_hide_delay_ms = ms.clamp(1_000, 60_000);
+            }
+        }
+        if let Some(v) = memory.get_setting("voice_enabled") {
+            s.voice_enabled = v != "0";
+        }
+        if let Some(v) = memory.get_setting("voice_volume") {
+            if let Ok(vol) = v.parse::<f32>() {
+                s.voice_volume = vol.clamp(0.0, 1.0);
+            }
+        }
+        if let Some(v) = memory.get_setting("voice_name") {
+            if !v.trim().is_empty() {
+                s.voice_name = v;
+            }
+        }
+        if let Some(v) = memory.get_setting("voice_language") {
+            if !v.trim().is_empty() {
+                s.voice_language = v;
+            }
+        }
+        if let Some(v) = memory.get_setting("thinking_level") {
+            if matches!(v.as_str(), "low" | "medium" | "high") {
+                s.thinking_level = v;
+            }
+        }
+        if let Some(v) = memory.get_setting("greet_on_connect") {
+            s.greet_on_connect = v != "0";
+        }
+        if let Some(v) = memory.get_setting("system_prompt_extra") {
+            s.system_prompt_extra = v;
+        }
+        if let Some(v) = memory.get_setting("default_model") {
+            if let Ok(m) = serde_json::from_str::<LiveModel>(&format!("\"{v}\"")) {
+                s.default_model = m;
+            }
+        }
+        s
+    }
+
+    fn save(&self, memory: &MemoryStore) {
+        let _ = memory.set_setting(
+            "hotkey_mode",
+            match self.hotkey_mode {
+                HotkeyMode::Toggle => "toggle",
+                HotkeyMode::Hold => "hold",
+            },
+        );
+        let _ = memory.set_setting("auto_hide_dock", if self.auto_hide_dock { "1" } else { "0" });
+        let _ = memory.set_setting("auto_hide_delay_ms", &self.auto_hide_delay_ms.to_string());
+        let _ = memory.set_setting("voice_enabled", if self.voice_enabled { "1" } else { "0" });
+        let _ = memory.set_setting("voice_volume", &format!("{:.2}", self.voice_volume));
+        let _ = memory.set_setting("voice_name", self.voice_name.trim());
+        let _ = memory.set_setting("voice_language", self.voice_language.trim());
+        let _ = memory.set_setting("thinking_level", self.thinking_level.trim());
+        let _ = memory.set_setting(
+            "greet_on_connect",
+            if self.greet_on_connect { "1" } else { "0" },
+        );
+        let _ = memory.set_setting("system_prompt_extra", &self.system_prompt_extra);
+        let _ = memory.set_setting(
+            "default_model",
+            match self.default_model {
+                LiveModel::Duplex1 => "duplex-1",
+                LiveModel::Live1 => "live-1",
+            },
+        );
+    }
+
+    fn to_voice_prefs(&self) -> VoicePrefs {
+        VoicePrefs {
+            voice: self.voice_name.clone(),
+            language: self.voice_language.clone(),
+            thinking_level: self.thinking_level.clone(),
+            system_prompt_extra: self.system_prompt_extra.clone(),
+            greet_on_connect: self.greet_on_connect,
+        }
+    }
+}
+
+fn record_telemetry(
+    app: &AppHandle,
+    telemetry: &TelemetryLog,
+    category: &str,
+    label: impl Into<String>,
+    duration_ms: Option<u64>,
+    ok: bool,
+    detail: Option<String>,
+) {
+    telemetry.record(category, label, duration_ms, ok, detail);
+    let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+}
+
+fn sync_dock_and_overlay_visibility(
+    app: &AppHandle,
+    snap: &TaskSnapshot,
+    settings: &AppSettings,
+    hide_gen: &Arc<AtomicU64>,
+    dock_pinned: &Arc<AtomicBool>,
+) {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let show_overlay = !snap.standby
+            && (snap.overlay.cursor_visible
+                || snap.overlay.pill.is_some()
+                || snap.overlay.target_ring.is_some()
+                || snap.overlay.typing_caret.is_some());
+        if show_overlay {
+            let _ = overlay.show();
+        } else {
+            let _ = overlay.hide();
+        }
+    }
+
+    let keep_dock = !snap.standby
+        || snap.live_connecting
+        || snap.live_connected
+        || snap.pending_consent.is_some()
+        || snap.active_brief.is_some()
+        || dock_pinned.load(Ordering::Acquire)
+        || matches!(
+            snap.phase,
+            TaskPhase::Running
+                | TaskPhase::Ready
+                | TaskPhase::Paused
+                | TaskPhase::Draft
+                | TaskPhase::Clarify
+        );
+
+    if keep_dock || !settings.auto_hide_dock {
+        hide_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(dock) = app.get_webview_window("dock") {
+            let _ = dock.show();
+        }
+        return;
+    }
+
+    let my_gen = hide_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let delay = Duration::from_millis(settings.auto_hide_delay_ms.clamp(1_000, 60_000));
+    let app_clone = app.clone();
+    let gen_clone = Arc::clone(hide_gen);
+    let pinned_clone = Arc::clone(dock_pinned);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if gen_clone.load(Ordering::Acquire) == my_gen && !pinned_clone.load(Ordering::Acquire) {
+            if let Some(dock) = app_clone.get_webview_window("dock") {
+                let _ = dock.hide();
+            }
+        }
+    });
+}
 
 #[derive(Default)]
 struct AcpUiState {
@@ -60,6 +269,11 @@ struct AppState {
     driver: InputDriver,
     live: LiveRuntime,
     memory: MemoryStore,
+    telemetry: Arc<TelemetryLog>,
+    settings: Arc<Mutex<AppSettings>>,
+    hold_mode: Arc<AtomicBool>,
+    hide_dock_gen: Arc<AtomicU64>,
+    dock_pinned: Arc<AtomicBool>,
     monitor: Mutex<Option<TakeoverMonitor>>,
     _capture_worker: CaptureWorker,
     acp: Arc<tokio::sync::Mutex<Option<AcpSession>>>,
@@ -232,6 +446,18 @@ impl CommandHandler for ShellHandler {
                 &state.live,
                 &state.overlay_origin,
             );
+            let settings = state
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            sync_dock_and_overlay_visibility(
+                &self.app,
+                &enriched,
+                &settings,
+                &state.hide_dock_gen,
+                &state.dock_pinned,
+            );
         }
         if let Some(tray) = self.app.tray_by_id("gemdive-tray") {
             let label = if enriched.standby {
@@ -279,18 +505,26 @@ fn spawn_cancel_acp(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_start_monitor(
+    app: &AppHandle,
     handle: &TaskHandle,
     live: &LiveRuntime,
+    telemetry: &Arc<TelemetryLog>,
+    settings: &Arc<Mutex<AppSettings>>,
+    hold_mode: &Arc<AtomicBool>,
     acp: &Arc<tokio::sync::Mutex<Option<AcpSession>>>,
     acp_ui: &Arc<Mutex<AcpUiState>>,
 ) -> Option<TakeoverMonitor> {
     let latch = handle.latch().clone();
+    let cb_app = app.clone();
     let cb_handle = handle.clone();
     let cb_live = live.clone();
+    let cb_tel = Arc::clone(telemetry);
+    let cb_settings = Arc::clone(settings);
     let cb_acp = Arc::clone(acp);
     let cb_acp_ui = Arc::clone(acp_ui);
-    match TakeoverMonitor::start(latch, move |ev| match ev {
+    match TakeoverMonitor::start(latch, Arc::clone(hold_mode), move |ev| match ev {
         MonitorEvent::Interrupt { reason, epoch } => {
             if reason == InterruptReason::Escape {
                 let snap = cb_handle.snapshot();
@@ -309,6 +543,15 @@ fn try_start_monitor(
                 latch_epoch: Some(epoch),
             });
             cb_live.flush_audio();
+            record_telemetry(
+                &cb_app,
+                &cb_tel,
+                "interrupt",
+                format!("Interrupt ({reason:?})"),
+                Some(0),
+                true,
+                None,
+            );
             if reason.is_hard_stop() {
                 spawn_cancel_acp(
                     Arc::clone(&cb_acp),
@@ -319,8 +562,70 @@ fn try_start_monitor(
         }
         MonitorEvent::ToggleStandby => {
             let was_standby = cb_handle.snapshot().standby;
+            let model = cb_settings
+                .lock()
+                .map(|s| s.default_model)
+                .unwrap_or(LiveModel::Duplex1);
+            if was_standby {
+                cb_tel.mark_turn_start();
+            }
+            record_telemetry(
+                &cb_app,
+                &cb_tel,
+                "hotkey",
+                if was_standby {
+                    "⌃ Space → Wake (toggle)"
+                } else {
+                    "⌃ Space → Standby (toggle)"
+                },
+                Some(0),
+                true,
+                None,
+            );
             cb_handle.send(Event::ToggleStandby);
-            maybe_autoconnect_live(cb_live.clone(), cb_handle.clone(), !was_standby);
+            maybe_autoconnect_live(cb_live.clone(), cb_handle.clone(), model, !was_standby);
+        }
+        MonitorEvent::ActivateFromHold => {
+            let was_standby = cb_handle.snapshot().standby;
+            if was_standby {
+                let model = cb_settings
+                    .lock()
+                    .map(|s| s.default_model)
+                    .unwrap_or(LiveModel::Duplex1);
+                cb_tel.mark_turn_start();
+                record_telemetry(
+                    &cb_app,
+                    &cb_tel,
+                    "hotkey",
+                    "⌃ Space → Hold start",
+                    Some(0),
+                    true,
+                    None,
+                );
+                cb_handle.send(Event::ToggleStandby);
+                maybe_autoconnect_live(cb_live.clone(), cb_handle.clone(), model, false);
+            }
+        }
+        MonitorEvent::DeactivateFromHold => {
+            let was_standby = cb_handle.snapshot().standby;
+            if !was_standby {
+                record_telemetry(
+                    &cb_app,
+                    &cb_tel,
+                    "hotkey",
+                    "⌃ Space → Hold release",
+                    Some(0),
+                    true,
+                    None,
+                );
+                cb_handle.send(Event::ToggleStandby);
+                maybe_autoconnect_live(
+                    cb_live.clone(),
+                    cb_handle.clone(),
+                    LiveModel::Duplex1,
+                    true,
+                );
+            }
         }
     }) {
         Ok(mon) => {
@@ -403,7 +708,12 @@ fn enrich_snapshot(
     }
 }
 
-fn maybe_autoconnect_live(live: LiveRuntime, handle: TaskHandle, entering_standby: bool) {
+fn maybe_autoconnect_live(
+    live: LiveRuntime,
+    handle: TaskHandle,
+    model: LiveModel,
+    entering_standby: bool,
+) {
     if entering_standby {
         live.stop();
         handle.send(Event::RefreshSnapshot);
@@ -416,10 +726,7 @@ fn maybe_autoconnect_live(live: LiveRuntime, handle: TaskHandle, entering_standb
         return;
     };
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = live
-            .connect(LiveModel::Duplex1, api_key, handle.clone(), None)
-            .await
-        {
+        if let Err(err) = live.connect(model, api_key, handle.clone(), None).await {
             warn!(%err, "auto-connect to Gemini Live failed");
         }
         handle.send(Event::RefreshSnapshot);
@@ -441,15 +748,28 @@ fn get_snapshot(state: State<'_, AppState>) -> TaskSnapshot {
 
 #[tauri::command]
 fn set_mode(state: State<'_, AppState>, mode: Mode) {
+    let model = state
+        .settings
+        .lock()
+        .map(|s| s.default_model)
+        .unwrap_or(LiveModel::Duplex1);
     state.handle.send(Event::SetMode(mode));
-    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), false);
+    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), model, false);
 }
 
 #[tauri::command]
 fn toggle_standby(state: State<'_, AppState>) {
     let was_standby = state.handle.snapshot().standby;
+    let model = state
+        .settings
+        .lock()
+        .map(|s| s.default_model)
+        .unwrap_or(LiveModel::Duplex1);
+    if was_standby {
+        state.telemetry.mark_turn_start();
+    }
     state.handle.send(Event::ToggleStandby);
-    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), !was_standby);
+    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), model, !was_standby);
 }
 
 #[tauri::command]
@@ -531,7 +851,7 @@ fn decide_consent(
 }
 
 #[tauri::command]
-fn refresh_permissions(state: State<'_, AppState>) {
+fn refresh_permissions(app: AppHandle, state: State<'_, AppState>) {
     let perms = check_permissions();
     state.handle.send(Event::UpdatePermissions(perms));
     if perms.accessibility {
@@ -539,29 +859,38 @@ fn refresh_permissions(state: State<'_, AppState>) {
         let needs_upgrade = guard.as_ref().is_none_or(|m| !m.is_active());
         if needs_upgrade {
             *guard = None;
-            *guard = try_start_monitor(&state.handle, &state.live, &state.acp, &state.acp_ui);
+            *guard = try_start_monitor(
+                &app,
+                &state.handle,
+                &state.live,
+                &state.telemetry,
+                &state.settings,
+                &state.hold_mode,
+                &state.acp,
+                &state.acp_ui,
+            );
         }
     }
 }
 
 #[tauri::command]
-fn request_accessibility(state: State<'_, AppState>) -> bool {
+fn request_accessibility(app: AppHandle, state: State<'_, AppState>) -> bool {
     let granted = request_accessibility_prompt();
-    refresh_permissions(state);
+    refresh_permissions(app, state);
     granted
 }
 
 #[tauri::command]
-fn request_screen_recording(state: State<'_, AppState>) -> bool {
+fn request_screen_recording(app: AppHandle, state: State<'_, AppState>) -> bool {
     let granted = gemdive_input::request_screen_recording();
-    refresh_permissions(state);
+    refresh_permissions(app, state);
     granted
 }
 
 #[tauri::command]
-fn request_microphone(state: State<'_, AppState>) -> bool {
+fn request_microphone(app: AppHandle, state: State<'_, AppState>) -> bool {
     let granted = request_microphone_access();
-    refresh_permissions(state);
+    refresh_permissions(app, state);
     granted
 }
 
@@ -686,6 +1015,113 @@ fn hide_onboarding(app: AppHandle, state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut settings: AppSettings,
+) -> AppSettings {
+    settings.auto_hide_delay_ms = settings.auto_hide_delay_ms.clamp(1_000, 60_000);
+    settings.voice_volume = settings.voice_volume.clamp(0.0, 1.0);
+    if settings.voice_name.trim().is_empty() {
+        settings.voice_name = "Fola".into();
+    }
+    if settings.voice_language.trim().is_empty() {
+        settings.voice_language = "en-US".into();
+    }
+    if !matches!(settings.thinking_level.as_str(), "low" | "medium" | "high") {
+        settings.thinking_level = "medium".into();
+    }
+    settings.save(&state.memory);
+    state
+        .hold_mode
+        .store(settings.hotkey_mode == HotkeyMode::Hold, Ordering::Release);
+    state
+        .live
+        .set_audio_output(settings.voice_enabled, settings.voice_volume);
+    state.live.set_voice_prefs(settings.to_voice_prefs());
+    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+    let snap = state.handle.snapshot();
+    sync_dock_and_overlay_visibility(
+        &app,
+        &snap,
+        &settings,
+        &state.hide_dock_gen,
+        &state.dock_pinned,
+    );
+    let _ = app.emit(SETTINGS_EVENT, &settings);
+    settings
+}
+
+#[tauri::command]
+fn get_telemetry(state: State<'_, AppState>) -> TelemetrySnapshot {
+    state.telemetry.snapshot()
+}
+
+#[tauri::command]
+fn clear_telemetry(app: AppHandle, state: State<'_, AppState>) {
+    state.telemetry.clear();
+    let _ = app.emit(TELEMETRY_EVENT, &state.telemetry.snapshot());
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle, tab: Option<String>) {
+    if let Some(win) = app.get_webview_window("settings") {
+        if let Some(t) = tab {
+            let _ = win.emit("gemdive://settings-tab", t);
+        }
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    if let Some(tray) = app.get_webview_window("tray") {
+        let _ = tray.hide();
+    }
+}
+
+#[tauri::command]
+fn set_dock_pinned(app: AppHandle, state: State<'_, AppState>, pinned: bool) {
+    state.dock_pinned.store(pinned, Ordering::Release);
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut snap = state.handle.snapshot();
+    enrich_snapshot(
+        &mut snap,
+        state.acp_available,
+        &state.acp_ui,
+        &state.live,
+        &state.overlay_origin,
+    );
+    sync_dock_and_overlay_visibility(
+        &app,
+        &snap,
+        &settings,
+        &state.hide_dock_gen,
+        &state.dock_pinned,
+    );
+}
+
+#[tauri::command]
+fn dismiss_dock(app: AppHandle, state: State<'_, AppState>) {
+    state.dock_pinned.store(false, Ordering::Release);
+    state.hide_dock_gen.fetch_add(1, Ordering::AcqRel);
+    if let Some(dock) = app.get_webview_window("dock") {
+        let _ = dock.hide();
+    }
+}
+
+#[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
 }
@@ -694,7 +1130,13 @@ fn quit_app(app: AppHandle) {
 async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> Result<String, String> {
     let api_key = keychain::load_api_key()
         .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
-    let chosen = model.unwrap_or(LiveModel::Duplex1);
+    let chosen = model.unwrap_or_else(|| {
+        state
+            .settings
+            .lock()
+            .map(|s| s.default_model)
+            .unwrap_or(LiveModel::Duplex1)
+    });
     let res = state
         .live
         .connect(chosen, api_key, state.handle.clone(), None)
@@ -1502,6 +1944,23 @@ fn build_windows(
         }
     });
 
+    // Settings & Telemetry window (hide on close so it can always be reopened).
+    let settings_win =
+        WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
+            .title("GemDive · Settings & Telemetry")
+            .inner_size(640.0, 580.0)
+            .center()
+            .resizable(true)
+            .visible(false)
+            .build()?;
+    let settings_ref = settings_win.clone();
+    settings_win.on_window_event(move |ev| {
+        if let WindowEvent::CloseRequested { api, .. } = ev {
+            api.prevent_close();
+            let _ = settings_ref.hide();
+        }
+    });
+
     Ok(())
 }
 
@@ -1604,9 +2063,20 @@ pub fn run() {
                     MemoryStore::open_in_memory().expect("in-memory sqlite")
                 });
 
+            let initial_settings = AppSettings::load(&memory);
+            let telemetry = Arc::new(TelemetryLog::new());
+            let settings = Arc::new(Mutex::new(initial_settings.clone()));
+            let hold_mode = Arc::new(AtomicBool::new(
+                initial_settings.hotkey_mode == HotkeyMode::Hold,
+            ));
+            let hide_dock_gen = Arc::new(AtomicU64::new(0));
+            let dock_pinned = Arc::new(AtomicBool::new(false));
+
             let latch = StopLatch::new();
             let driver = InputDriver::new(latch.clone());
-            let live = LiveRuntime::new(memory.clone());
+            let live = LiveRuntime::new(app.handle().clone(), memory.clone(), Arc::clone(&telemetry));
+            live.set_audio_output(initial_settings.voice_enabled, initial_settings.voice_volume);
+            live.set_voice_prefs(initial_settings.to_voice_prefs());
             let last_approved_ms = Arc::new(AtomicU64::new(0));
             let handler = Arc::new(ShellHandler {
                 app: app.handle().clone(),
@@ -1621,7 +2091,16 @@ pub fn run() {
             handle.send(Event::UpdatePermissions(perms));
             let acp = Arc::new(tokio::sync::Mutex::new(None));
             let acp_ui = Arc::new(Mutex::new(AcpUiState::default()));
-            let monitor = try_start_monitor(&handle, &live, &acp, &acp_ui);
+            let monitor = try_start_monitor(
+                app.handle(),
+                &handle,
+                &live,
+                &telemetry,
+                &settings,
+                &hold_mode,
+                &acp,
+                &acp_ui,
+            );
             let cap_handle = handle.clone();
             let capture_worker = CaptureWorker::start(live.frames(), 150, move || {
                 let s = cap_handle.snapshot();
@@ -1636,10 +2115,15 @@ pub fn run() {
             let acp_available = is_agy_installed();
             let overlay_origin = Arc::new(Mutex::new((0.0, 0.0)));
             app.manage(AppState {
-                handle,
+                handle: handle.clone(),
                 driver,
                 live,
                 memory,
+                telemetry,
+                settings: Arc::clone(&settings),
+                hold_mode,
+                hide_dock_gen: Arc::clone(&hide_dock_gen),
+                dock_pinned: Arc::clone(&dock_pinned),
                 monitor: Mutex::new(monitor),
                 _capture_worker: capture_worker,
                 acp,
@@ -1654,6 +2138,7 @@ pub fn run() {
                     && (!perms.accessibility || !perms.screen_recording || !perms.microphone));
             build_windows(app.handle(), needs_onboarding, overlay_origin)?;
             setup_tray(app.handle())?;
+            handle.send(Event::RefreshSnapshot);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1679,6 +2164,13 @@ pub fn run() {
             open_external_url,
             open_onboarding,
             hide_onboarding,
+            get_settings,
+            update_settings,
+            get_telemetry,
+            clear_telemetry,
+            open_settings,
+            set_dock_pinned,
+            dismiss_dock,
             quit_app,
             connect_live,
             disconnect_live,

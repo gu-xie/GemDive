@@ -1,3 +1,4 @@
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use gemdive_core::{InterruptReason, StopLatch};
@@ -12,6 +13,8 @@ pub const PHYSICAL_MOVE_THRESHOLD_PX: f64 = 12.0;
 pub enum MonitorEvent {
     Interrupt { reason: InterruptReason, epoch: u64 },
     ToggleStandby,
+    ActivateFromHold,
+    DeactivateFromHold,
 }
 
 /// Global input watcher running on a dedicated OS thread outside the UI and
@@ -31,17 +34,21 @@ impl TakeoverMonitor {
         self.active
     }
 
-    pub fn start<F>(latch: StopLatch, on_event: F) -> Result<Self, InputError>
+    pub fn start<F>(
+        latch: StopLatch,
+        hold_mode: Arc<AtomicBool>,
+        on_event: F,
+    ) -> Result<Self, InputError>
     where
         F: Fn(MonitorEvent) + Send + Sync + 'static,
     {
         #[cfg(target_os = "macos")]
         {
-            macos::start(latch, Arc::new(on_event))
+            macos::start(latch, hold_mode, Arc::new(on_event))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (latch, on_event);
+            let _ = (latch, hold_mode, on_event);
             Ok(Self { active: false })
         }
     }
@@ -66,7 +73,7 @@ impl Drop for TakeoverMonitor {
 mod macos {
     use std::cell::Cell;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{mpsc, Arc};
 
     use core_foundation::base::TCFType;
@@ -92,6 +99,7 @@ mod macos {
 
     pub fn start(
         latch: StopLatch,
+        hold_mode: Arc<AtomicBool>,
         on_event: Arc<dyn Fn(MonitorEvent) + Send + Sync>,
     ) -> Result<TakeoverMonitor, InputError> {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<bool, InputError>>(1);
@@ -105,6 +113,8 @@ mod macos {
                 let port_ptr = Arc::new(AtomicPtr::new(std::ptr::null_mut::<c_void>()));
                 let events = vec![
                     CGEventType::KeyDown,
+                    CGEventType::KeyUp,
+                    CGEventType::FlagsChanged,
                     CGEventType::MouseMoved,
                     CGEventType::LeftMouseDown,
                     CGEventType::RightMouseDown,
@@ -117,9 +127,11 @@ mod macos {
                                 is_active: bool| {
                     let port_for_cb = Arc::clone(&port_ptr);
                     let latch_cb = latch.clone();
+                    let hold_cb = Arc::clone(&hold_mode);
                     let on_event_cb = Arc::clone(&on_event);
                     let anchor: Cell<Option<(f64, f64)>> = Cell::new(None);
                     let was_open = Cell::new(false);
+                    let hotkey_held = Cell::new(false);
 
                     unsafe {
                         CGEventTap::new_unchecked(
@@ -181,7 +193,12 @@ mod macos {
                                             )
                                         {
                                             if !is_repeat {
-                                                on_event_cb(MonitorEvent::ToggleStandby);
+                                                if hold_cb.load(Ordering::Relaxed) {
+                                                    hotkey_held.set(true);
+                                                    on_event_cb(MonitorEvent::ActivateFromHold);
+                                                } else {
+                                                    on_event_cb(MonitorEvent::ToggleStandby);
+                                                }
                                             }
                                             if is_active {
                                                 return CallbackResult::Drop;
@@ -192,6 +209,25 @@ mod macos {
                                                 reason: InterruptReason::PhysicalKey,
                                                 epoch,
                                             });
+                                        }
+                                    }
+                                    CGEventType::KeyUp if hotkey_held.get() => {
+                                        let code = event.get_integer_value_field(
+                                            EventField::KEYBOARD_EVENT_KEYCODE,
+                                        ) as u16;
+                                        if code == KeyCode::SPACE {
+                                            hotkey_held.set(false);
+                                            on_event_cb(MonitorEvent::DeactivateFromHold);
+                                            if is_active {
+                                                return CallbackResult::Drop;
+                                            }
+                                        }
+                                    }
+                                    CGEventType::FlagsChanged if hotkey_held.get() => {
+                                        let flags = event.get_flags();
+                                        if !flags.contains(CGEventFlags::CGEventFlagControl) {
+                                            hotkey_held.set(false);
+                                            on_event_cb(MonitorEvent::DeactivateFromHold);
                                         }
                                     }
                                     CGEventType::LeftMouseDown | CGEventType::RightMouseDown

@@ -137,7 +137,6 @@ function renderPermissions(): void {
 
 function renderSummary(): void {
   const perms = latestSnap?.permissions;
-  const acpLinked = latestSnap?.engines.some((e) => e.id === "agy-acp" && e.status !== "offline");
   const items: Array<[string, boolean, string, string]> = [
     [
       "Gemini API",
@@ -168,9 +167,7 @@ function renderSummary(): void {
   if (!keyStatus.configured) {
     readyHeadline.textContent = "Add your Gemini API key on Step 1 to connect.";
   } else if (allGood) {
-    readyHeadline.textContent = acpLinked
-      ? "All set — including Antigravity ACP."
-      : "You’re ready to dive in.";
+    readyHeadline.textContent = "You’re ready to dive in.";
   } else {
     readyHeadline.textContent = "API key ready — grant permissions as needed.";
   }

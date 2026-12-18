@@ -51,16 +51,6 @@
           />
           <button type="submit">Plan</button>
         </form>
-        <form class="mini-form" id="acpForm">
-          <input
-            id="acpWorkspace"
-            type="text"
-            placeholder="ACP workspace path…"
-            aria-label="Antigravity ACP workspace directory path"
-          />
-          <button type="submit" id="acpBtn">Run</button>
-          <button type="button" id="acpCancelBtn" hidden>Stop</button>
-        </form>
       </details>
       <div class="tool-status mono" id="toolStatus" role="status" aria-live="polite"></div>
 
@@ -87,11 +77,12 @@
       </section>
 
       <footer class="pop-foot mono">
-        <span>Toggle: ⌃ Space</span>
+        <span id="hotkeyHint">Toggle: ⌃ Space</span>
         <span>Stop: Esc</span>
       </footer>
       <div class="pop-links">
-        <button id="openOnboard" type="button">Setup &amp; permissions…</button>
+        <button id="openSettings" type="button">Settings…</button>
+        <button id="openOnboard" type="button">Setup…</button>
         <button id="quitBtn" type="button">Quit</button>
       </div>
     </div>
