@@ -9,15 +9,31 @@
     <div class="onboard">
       <div class="onboard-head">
         <img id="onboardLogo" alt="GemDive" height="26" />
-        <span class="mono tag">Milestone 1 · macOS</span>
+        <span class="mono tag">v0.1 · macOS</span>
       </div>
       <h1>Your computer, in conversation.</h1>
       <p>
-        Grant macOS Accessibility so GemDive can move the cursor and detect instant
-        <span class="mono">Esc</span> or mouse takeover. Screen Recording unlocks
-        <span class="mono">Watch</span> and <span class="mono">Do</span> modes.
+        Connect Gemini (stored in macOS Keychain), grant Accessibility &amp; Screen
+        Recording, and press <span class="mono">⌃ Space</span> to begin.
       </p>
       <div class="perm-cards">
+        <div class="perm-card key-card">
+          <div class="key-head">
+            <strong>Gemini API Key</strong>
+            <small id="keyStatus">Stored in macOS Keychain (or GEMINI_API_KEY)</small>
+          </div>
+          <div class="key-row">
+            <input
+              id="apiKeyInput"
+              type="password"
+              autocomplete="off"
+              placeholder="Paste AIza… key"
+              aria-label="Gemini API Key"
+            />
+            <button id="saveKeyBtn" type="button">Save</button>
+            <button id="deleteKeyBtn" class="btn-danger" type="button" hidden>Remove</button>
+          </div>
+        </div>
         <div class="perm-card">
           <div>
             <strong>Accessibility</strong>

@@ -33,6 +33,15 @@ export const bridge = {
       "get_usage_totals",
     ),
   clearMemory: () => invoke<void>("clear_memory"),
+  hasApiKey: () => invoke<boolean>("has_api_key"),
+  saveApiKey: (key: string) => invoke<void>("save_api_key", { key }),
+  deleteApiKey: () => invoke<void>("delete_api_key"),
+  escalateHydrogen: (goal: string, context?: string) =>
+    invoke<number>("escalate_hydrogen", { goal, context }),
+  acpStatus: () => invoke<boolean>("acp_status"),
+  delegateCodingTask: (workspace: string, prompt: string) =>
+    invoke("delegate_coding_task", { workspace, prompt }),
+  cancelCodingTask: () => invoke<void>("cancel_coding_task"),
   // Dev-only commands (rejected by Rust when dev_mode == false).
   devSetOverlayState: (targetState: OverlayVisualState) =>
     invoke<void>("dev_set_overlay_state", { targetState }),

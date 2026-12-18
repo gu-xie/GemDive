@@ -4,6 +4,7 @@
 //! - Computer Use (`Gemini 4 Hydrogen`, Interactions API) — Milestone 4
 
 pub mod decision;
+pub mod hydrogen;
 pub mod live;
 
 use serde::{Deserialize, Serialize};
