@@ -28,6 +28,8 @@ export default defineConfig({
         tray: resolve(__dirname, "tray.html"),
         consent: resolve(__dirname, "consent.html"),
         onboarding: resolve(__dirname, "onboarding.html"),
+        permHelper: resolve(__dirname, "perm-helper.html"),
+        settings: resolve(__dirname, "settings.html"),
       },
     },
   },

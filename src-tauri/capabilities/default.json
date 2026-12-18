@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Narrow event-subscription capability for GemDive UI windows (no shell, fs, or input access).",
-  "windows": ["overlay", "tray", "onboarding"],
+  "windows": ["overlay", "tray", "onboarding", "settings"],
   "permissions": [
     "core:event:default"
   ]

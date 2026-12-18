@@ -3,9 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   ApiKeyStatus,
   ApprovalChannel,
+  AppSettings,
+  LiveModelId,
   Mode,
   OverlayVisualState,
   TaskSnapshot,
+  TelemetrySnapshot,
   VerifyKeyResult,
 } from "./types";
 
@@ -29,11 +32,24 @@ export const bridge = {
   requestMicrophone: () => invoke<boolean>("request_microphone"),
   openPrivacySettings: (pane: "accessibility" | "screen" | "microphone") =>
     invoke<void>("open_privacy_settings", { pane }),
+  showPermissionHelper: (pane: "accessibility" | "screen") =>
+    invoke<void>("show_permission_helper", { pane }),
+  hidePermissionHelper: () => invoke<void>("hide_permission_helper"),
+  startAppDrag: () => invoke<void>("start_app_drag"),
+  revealAppInFinder: () => invoke<void>("reveal_app_in_finder"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   openOnboarding: () => invoke<void>("open_onboarding"),
   hideOnboarding: () => invoke<void>("hide_onboarding"),
+  openSettings: (tab?: "general" | "voice" | "telemetry") =>
+    invoke<void>("open_settings", { tab }),
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  updateSettings: (settings: AppSettings) => invoke<AppSettings>("update_settings", { settings }),
+  getTelemetry: () => invoke<TelemetrySnapshot>("get_telemetry"),
+  clearTelemetry: () => invoke<void>("clear_telemetry"),
+  setDockPinned: (pinned: boolean) => invoke<void>("set_dock_pinned", { pinned }),
+  dismissDock: () => invoke<void>("dismiss_dock"),
   quitApp: () => invoke<void>("quit_app"),
-  connectLive: (model?: "duplex-1" | "live-1") =>
+  connectLive: (model?: LiveModelId) =>
     invoke<string>("connect_live", { model }),
   disconnectLive: () => invoke<void>("disconnect_live"),
   sendTypedTurn: (text: string) => invoke<void>("send_typed_turn", { text }),

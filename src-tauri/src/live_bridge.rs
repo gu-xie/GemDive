@@ -8,11 +8,38 @@ use gemdive_core::{
     ActionKind, EffectKind, Event, InterruptReason, LocalCommand, MemoryStore, Mode, Point,
     Proposal, Rect, TaskBrief, TaskHandle, UsageEntry,
 };
-use gemdive_gemini::live::{LiveConfig, LiveInbound, LiveModel, LiveOutbound, LiveSession};
+use gemdive_gemini::live::{
+    LiveConfig, LiveInbound, LiveModel, LiveOutbound, LiveSession, DEFAULT_SYSTEM_INSTRUCTION,
+};
 use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+use crate::telemetry::TelemetryLog;
+use crate::TELEMETRY_EVENT;
+
+#[derive(Debug, Clone)]
+pub struct VoicePrefs {
+    pub voice: String,
+    pub language: String,
+    pub thinking_level: String,
+    pub system_prompt_extra: String,
+    pub greet_on_connect: bool,
+}
+
+impl Default for VoicePrefs {
+    fn default() -> Self {
+        Self {
+            voice: "Fola".into(),
+            language: "en-US".into(),
+            thinking_level: "medium".into(),
+            system_prompt_extra: String::new(),
+            greet_on_connect: true,
+        }
+    }
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -32,9 +59,12 @@ pub struct LiveStatus {
 /// feeder, and CoreAudio capture/playback worker thread.
 #[derive(Clone)]
 pub struct LiveRuntime {
+    app: AppHandle,
     playback: PlaybackQueue,
     frames: Arc<Mutex<FrameCache>>,
     memory: MemoryStore,
+    telemetry: Arc<TelemetryLog>,
+    voice_prefs: Arc<Mutex<VoicePrefs>>,
     inner: Arc<Mutex<Option<ActiveSession>>>,
     connecting: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -48,15 +78,31 @@ struct ActiveSession {
 }
 
 impl LiveRuntime {
-    pub fn new(memory: MemoryStore) -> Self {
+    pub fn new(app: AppHandle, memory: MemoryStore, telemetry: Arc<TelemetryLog>) -> Self {
         Self {
+            app,
             playback: PlaybackQueue::new(),
             frames: Arc::new(Mutex::new(FrameCache::new())),
             memory,
+            telemetry,
+            voice_prefs: Arc::new(Mutex::new(VoicePrefs::default())),
             inner: Arc::new(Mutex::new(None)),
             connecting: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_audio_output(&self, enabled: bool, volume: f32) {
+        self.playback.set_muted(!enabled);
+        self.playback.set_volume(volume);
+    }
+
+    pub fn set_voice_prefs(&self, prefs: VoicePrefs) {
+        *self.voice_prefs.lock().unwrap_or_else(|e| e.into_inner()) = prefs;
+    }
+
+    fn emit_telemetry(&self) {
+        let _ = self.app.emit(TELEMETRY_EVENT, &self.telemetry.snapshot());
     }
 
     pub fn status(&self) -> LiveStatus {
@@ -135,17 +181,58 @@ impl LiveRuntime {
         self.connecting.store(true, Ordering::Release);
         handle.send(Event::RefreshSnapshot);
 
+        let prefs = self
+            .voice_prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut system_instruction = DEFAULT_SYSTEM_INSTRUCTION.to_string();
+        if prefs.greet_on_connect && seed_context.is_none() {
+            system_instruction.push_str(
+                " Greet the user briefly with your voice when the session begins.",
+            );
+        }
+        if !prefs.system_prompt_extra.trim().is_empty() {
+            system_instruction.push(' ');
+            system_instruction.push_str(prefs.system_prompt_extra.trim());
+        }
+
         let cfg = LiveConfig {
             model,
             api_key: api_key.clone(),
+            system_instruction,
+            voice: prefs.voice,
+            language: prefs.language,
+            thinking_level: Some(prefs.thinking_level),
             seed_context,
-            ..LiveConfig::default()
         };
+        let t0 = now_ms();
         let (session, inbound) = match LiveSession::connect(cfg).await {
-            Ok(pair) => pair,
+            Ok(pair) => {
+                let dur = now_ms().saturating_sub(t0);
+                self.telemetry.record(
+                    "live_connect",
+                    format!("Connected ({})", model.as_str()),
+                    Some(dur),
+                    true,
+                    None,
+                );
+                self.telemetry.mark_turn_start();
+                self.emit_telemetry();
+                pair
+            }
             Err(e) => {
+                let dur = now_ms().saturating_sub(t0);
                 self.connecting.store(false, Ordering::Release);
                 let msg = e.to_string();
+                self.telemetry.record(
+                    "live_connect",
+                    format!("Connect failed ({})", model.as_str()),
+                    Some(dur),
+                    false,
+                    Some(msg.clone()),
+                );
+                self.emit_telemetry();
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
                 handle.send(Event::RefreshSnapshot);
                 return Err(msg);
@@ -228,6 +315,7 @@ impl LiveRuntime {
 
         match current {
             Some(sess) if sess.model() == LiveModel::Live1 => {
+                self.telemetry.mark_turn_start();
                 sess.send(LiveOutbound::TextTurn(text))
                     .await
                     .map_err(|e| e.to_string())
@@ -379,11 +467,18 @@ impl LiveRuntime {
                                 handle.send(Event::RefreshSnapshot);
                             }
                             LiveInbound::AudioDelta { pcm24k_le } => {
+                                if runtime.telemetry.record_first_audio_if_pending().is_some() {
+                                    runtime.emit_telemetry();
+                                }
                                 playback.push_pcm24k_le(&pcm24k_le);
+                            }
+                            LiveInbound::Interrupted => {
+                                runtime.flush_audio();
                             }
                             LiveInbound::UserTranscript { text, is_final } => {
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
                                 if is_final {
+                                    runtime.telemetry.mark_turn_start();
                                     if let Some(LocalCommand::Interrupt(reason)) =
                                         gemdive_core::parse_local_command(&text)
                                     {
@@ -392,11 +487,34 @@ impl LiveRuntime {
                                 }
                             }
                             LiveInbound::ModelTranscript { text, .. } => {
+                                if runtime
+                                    .telemetry
+                                    .record_first_transcript_if_pending(&text)
+                                    .is_some()
+                                {
+                                    runtime.emit_telemetry();
+                                }
                                 handle.send(Event::SetTranscript(Some(text)));
                             }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
+                                let t_tool = now_ms();
                                 let out = handle_tool_call(&handle, &name, &arguments);
-                                session.try_send(LiveOutbound::ToolResult { call_id, output: out });
+                                let dur = now_ms().saturating_sub(t_tool);
+                                let is_error = out.get("error").is_some();
+                                runtime.telemetry.record(
+                                    "tool_call",
+                                    format!("Tool: {name}"),
+                                    Some(dur),
+                                    !is_error,
+                                    None,
+                                );
+                                runtime.emit_telemetry();
+                                session.try_send(LiveOutbound::ToolResult {
+                                    call_id,
+                                    name,
+                                    output: out,
+                                    is_error,
+                                });
                             }
                             LiveInbound::RequiresReconnection { interaction_id } => {
                                 // Freeze work without restoring execution grants;

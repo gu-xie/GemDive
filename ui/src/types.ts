@@ -132,3 +132,45 @@ export interface VerifyKeyResult {
   message: string;
   isNetworkError: boolean;
 }
+
+export type HotkeyMode = "toggle" | "hold";
+export type LiveModelId = "duplex-1" | "live-1";
+
+export interface AppSettings {
+  hotkeyMode: HotkeyMode;
+  autoHideDock: boolean;
+  autoHideDelayMs: number;
+  voiceEnabled: boolean;
+  voiceVolume: number;
+  voiceName: string;
+  voiceLanguage: string;
+  thinkingLevel: "low" | "medium" | "high";
+  greetOnConnect: boolean;
+  systemPromptExtra: string;
+  defaultModel: LiveModelId;
+}
+
+export interface TelemetryEvent {
+  id: number;
+  timestampMs: number;
+  category: string;
+  label: string;
+  durationMs: number | null;
+  ok: boolean;
+  detail: string | null;
+}
+
+export interface CategoryStats {
+  category: string;
+  count: number;
+  errors: number;
+  lastMs: number | null;
+  avgMs: number | null;
+  p50Ms: number | null;
+  p95Ms: number | null;
+}
+
+export interface TelemetrySnapshot {
+  stats: CategoryStats[];
+  events: TelemetryEvent[];
+}

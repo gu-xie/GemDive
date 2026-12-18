@@ -244,12 +244,6 @@ impl TaskEngine {
                     status: EngineStatus::Standby,
                     detail: "Standby".into(),
                 },
-                EngineCard {
-                    id: "agy-acp".into(),
-                    name: "Antigravity ACP".into(),
-                    status: EngineStatus::Offline,
-                    detail: "M4".into(),
-                },
             ],
             completed_steps: self.completed_steps,
             dev_mode: self.dev_mode,

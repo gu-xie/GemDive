@@ -40,6 +40,7 @@ async function setExpanded(next: boolean): Promise<void> {
   expanded = next;
   typedBar.hidden = !next;
   typeToggle.setAttribute("aria-pressed", String(next));
+  void bridge.setDockPinned(next);
   const showBrief = Boolean(latest && !latest.standby && latest.phase === "ready" && latest.activeBrief);
   syncDockHeight(showBrief);
   if (next) {
@@ -193,12 +194,23 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     if (expanded) {
       void setExpanded(false);
+    } else if (latest?.standby) {
+      void bridge.dismissDock();
     } else {
       void bridge.stopRun();
     }
   } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     void setExpanded(!expanded);
+  }
+});
+
+document.body.addEventListener("mouseenter", () => {
+  void bridge.setDockPinned(true);
+});
+document.body.addEventListener("mouseleave", () => {
+  if (!expanded) {
+    void bridge.setDockPinned(false);
   }
 });
 

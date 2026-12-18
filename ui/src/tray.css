@@ -154,11 +154,17 @@ body {
 
 .tool-status {
   font-size: 9.5px;
+  line-height: 1.35;
   color: var(--gd-accent);
   min-height: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.tool-status.err {
+  color: #FFB3BA;
 }
 
 .usage-row {
