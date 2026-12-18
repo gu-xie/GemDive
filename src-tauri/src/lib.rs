@@ -34,9 +34,9 @@ use gemdive_gemini::live::LiveModel;
 use gemdive_gemini::{verify_api_key as verify_gemini_key, MODEL_DECISION_2, MODEL_HYDROGEN_4};
 use gemdive_input::{
     check_permissions, collect_visible_controls, current_cursor_location,
-    is_secure_event_input_enabled, matches_expected, probe_element_at,
-    request_accessibility_prompt, request_microphone_access, InputDriver, MonitorEvent,
-    TakeoverMonitor,
+    is_screen_recording_granted, is_secure_event_input_enabled, matches_expected,
+    probe_element_at, request_accessibility_prompt, request_microphone_access, InputDriver,
+    MonitorEvent, TakeoverMonitor,
 };
 use keychain::ApiKeyStatus;
 use live_bridge::{LiveRuntime, VoicePrefs};
@@ -133,7 +133,7 @@ impl Default for AppSettings {
             voice_volume: 1.0,
             voice_name: "Fola".into(),
             voice_language: "en-US".into(),
-            thinking_level: "low".into(),
+            thinking_level: "minimal".into(),
             greet_on_connect: true,
             system_prompt_extra: String::new(),
             default_model: LiveModel::Live1,
@@ -187,7 +187,7 @@ impl AppSettings {
             }
         }
         if let Some(v) = memory.get_setting("thinking_level") {
-            if matches!(v.as_str(), "low" | "medium" | "high") {
+            if matches!(v.as_str(), "minimal" | "low" | "medium" | "high") {
                 s.thinking_level = v;
             }
         }
@@ -392,8 +392,24 @@ struct ShellHandler {
 // Event taps must never wait for a main-thread window query.
 static DOCK_FOCUSED: AtomicBool = AtomicBool::new(false);
 
-fn needs_screen_change(action: &ActionKind) -> bool {
-    !matches!(action, ActionKind::Move { .. } | ActionKind::Wait { .. })
+/// Returns `true` when an action should capture a synchronous post-action frame
+/// before returning `ActionVerified`. Fast routine gestures (`Move`, `Wait`,
+/// `KeyChord`, `Scroll`, `TypeText`) return immediately and refresh the frame
+/// asynchronously so rapid inputs (e.g. arrow keys or scrolling) feel instant
+/// and never falsely pause when a screen edge or blocked tile doesn't move.
+fn needs_sync_post_capture(proposal: &Proposal) -> bool {
+    proposal.effect.requires_consent()
+        || proposal.target.is_some()
+        || matches!(
+            proposal.action,
+            ActionKind::Click { .. } | ActionKind::DoubleClick { .. }
+        )
+}
+
+/// Only consent-gated actions or explicit `target` patches require a blocking
+/// pre-action capture and strict `VerificationFailed` pause on unchanged pixels.
+fn needs_strict_verification(proposal: &Proposal) -> bool {
+    proposal.effect.requires_consent() || proposal.target.is_some()
 }
 
 impl CommandHandler for ShellHandler {
@@ -408,6 +424,7 @@ impl CommandHandler for ShellHandler {
         let active_display_id = self.live.active_display_id();
         let last_approved = Arc::clone(&self.last_approved_ms);
         tauri::async_runtime::spawn_blocking(move || {
+            let t_disp = std::time::Instant::now();
             let epoch = proposal.epoch;
             let step_id = proposal.step_id.clone();
             let handle = app.state::<AppState>().handle.clone();
@@ -447,15 +464,14 @@ impl CommandHandler for ShellHandler {
                 0 => None,
                 id => Some(id),
             };
-            // Compare against the last observation, but always verify change
-            // against a fresh baseline taken after the approval sheet closes.
-            let needs_change = needs_screen_change(&proposal.action);
+            let sync_post = needs_sync_post_capture(&proposal);
+            let strict_verify = needs_strict_verification(&proposal);
             let mut before_hash = None;
-            if needs_change {
+            if strict_verify {
                 if stale() {
                     return;
                 }
-                if !check_permissions().screen_recording || is_secure_event_input_enabled() {
+                if !is_screen_recording_granted() || is_secure_event_input_enabled() {
                     handle.interrupt_now(InterruptReason::VerificationFailed);
                     return;
                 }
@@ -522,7 +538,7 @@ impl CommandHandler for ShellHandler {
             if stale() {
                 return;
             }
-            if needs_change && !check_permissions().screen_recording {
+            if strict_verify && !is_screen_recording_granted() {
                 handle.interrupt_now(InterruptReason::VerificationFailed);
                 return;
             }
@@ -562,35 +578,38 @@ impl CommandHandler for ShellHandler {
             }
             match exec_res {
                 Ok(()) => {
-                    // Post-action read-only change check with a single 120 ms retry.
-                    let mut observed = !needs_change;
-                    if let Some(before) = before_hash {
-                        if check_permissions().screen_recording {
-                            for attempt in 0..2 {
-                                if stale() {
-                                    return;
+                    let t_cap = std::time::Instant::now();
+                    let mut cap_ms: Option<u64> = None;
+                    let mut observed = !strict_verify;
+                    if sync_post && is_screen_recording_granted() && !is_secure_event_input_enabled()
+                    {
+                        let attempts = if strict_verify { 2 } else { 1 };
+                        for attempt in 0..attempts {
+                            if stale() {
+                                return;
+                            }
+                            if let Ok(after) = capture_display(
+                                active_display,
+                                format!("post-{step_id}-{attempt}"),
+                                now_ms(),
+                            ) {
+                                let changed =
+                                    before_hash.is_none_or(|before| after.content_hash() != before);
+                                if let Ok(mut cache) = frames.lock() {
+                                    cache.push(after);
                                 }
-                                if let Ok(after) = capture_display(
-                                    active_display,
-                                    format!("post-{step_id}-{attempt}"),
-                                    now_ms(),
-                                ) {
-                                    let changed = after.content_hash() != before;
-                                    if let Ok(mut cache) = frames.lock() {
-                                        cache.push(after);
-                                    }
-                                    if changed {
-                                        observed = true;
-                                        break;
-                                    }
-                                }
-                                if attempt == 0 {
-                                    std::thread::sleep(std::time::Duration::from_millis(
-                                        UNCHANGED_FRAME_RETRY_MS,
-                                    ));
+                                if changed {
+                                    observed = true;
+                                    break;
                                 }
                             }
+                            if attempt == 0 && attempts > 1 {
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    UNCHANGED_FRAME_RETRY_MS,
+                                ));
+                            }
                         }
+                        cap_ms = Some(t_cap.elapsed().as_millis() as u64);
                     }
                     if stale() {
                         return;
@@ -600,19 +619,52 @@ impl CommandHandler for ShellHandler {
                         return;
                     }
                     let state = app.state::<AppState>();
+                    let next_completed = state.handle.snapshot().completed_steps as u64 + 1;
+                    // Signal ActionVerified BEFORE SQLite checkpoint so disk I/O
+                    // never delays ToolResult back to Gemini Live.
+                    state.handle.send(Event::ActionVerified {
+                        epoch,
+                        step_id: step_id.clone(),
+                        summary: proposal.expected_result,
+                    });
+                    let disp_ms = t_disp.elapsed().as_millis() as u64;
+                    let detail = match cap_ms {
+                        Some(c) => format!("cap={c}ms"),
+                        None => "fast".into(),
+                    };
+                    record_telemetry(
+                        &app,
+                        &state.telemetry,
+                        "dispatch",
+                        format!("Dispatch: {}", proposal.label),
+                        Some(disp_ms),
+                        true,
+                        Some(detail),
+                    );
                     let _ = state.memory.save_checkpoint(&TaskCheckpoint {
                         task_id: proposal.task_id.clone(),
                         revision: proposal.revision,
                         phase: "running".into(),
                         goal: proposal.label.clone(),
-                        completed_steps: state.handle.snapshot().completed_steps as u64 + 1,
+                        completed_steps: next_completed,
                         updated_at_ms: now_ms(),
                     });
-                    state.handle.send(Event::ActionVerified {
-                        epoch,
-                        step_id,
-                        summary: proposal.expected_result,
-                    });
+                    // For fast gestures (key_chord/scroll/type_text), refresh the
+                    // frame cache asynchronously ~40 ms later without blocking.
+                    if !sync_post && is_screen_recording_granted() {
+                        let bg_frames = Arc::clone(&frames);
+                        let bg_id = step_id;
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        if !is_secure_event_input_enabled() {
+                            if let Ok(after) =
+                                capture_display(active_display, format!("bg-{bg_id}"), now_ms())
+                            {
+                                if let Ok(mut cache) = bg_frames.lock() {
+                                    cache.push(after);
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
                     warn!(%err, "action dispatch aborted");
@@ -1371,8 +1423,8 @@ fn update_settings(
     if settings.voice_language.trim().is_empty() {
         settings.voice_language = "en-US".into();
     }
-    if !matches!(settings.thinking_level.as_str(), "low" | "medium" | "high") {
-        settings.thinking_level = "low".into();
+    if !matches!(settings.thinking_level.as_str(), "minimal" | "low" | "medium" | "high") {
+        settings.thinking_level = "minimal".into();
     }
     if !matches!(
         settings.hotkey_shortcut.as_str(),
@@ -2814,10 +2866,14 @@ pub fn run() {
             );
             let cap_handle = handle.clone();
             let cap_display = live.active_display_id();
+            let cap_connected = live.is_connected_flag();
             let capture_worker = CaptureWorker::start_for_display(
                 live.frames(),
-                400,
+                350,
                 move || {
+                    if !cap_connected.load(Ordering::Acquire) {
+                        return false;
+                    }
                     let s = cap_handle.snapshot();
                     !s.standby
                         && matches!(s.mode, Mode::Watch | Mode::Do)
@@ -3046,13 +3102,44 @@ mod verification_tests {
     use super::*;
 
     #[test]
-    fn desk_writes_require_an_observable_change() {
+    fn fast_gestures_skip_blocking_capture_while_clicks_and_consent_verify() {
         let at = gemdive_core::Point::default();
-        assert!(needs_screen_change(&ActionKind::Click { at }));
-        assert!(needs_screen_change(&ActionKind::TypeText {
-            text: "sample".into()
-        }));
-        assert!(!needs_screen_change(&ActionKind::Move { to: at }));
-        assert!(!needs_screen_change(&ActionKind::Wait { ms: 10 }));
+        let make = |action: ActionKind, effect: EffectKind, target: Option<gemdive_core::Rect>| {
+            Proposal {
+                task_id: "t".into(),
+                revision: 1,
+                epoch: 1,
+                step_id: "s".into(),
+                observation_id: "o".into(),
+                label: "step".into(),
+                target,
+                action,
+                effect,
+                expected_result: "ok".into(),
+            }
+        };
+        let click = make(ActionKind::Click { at }, EffectKind::Navigate, None);
+        assert!(needs_sync_post_capture(&click));
+        assert!(!needs_strict_verification(&click));
+
+        let send_click = make(ActionKind::Click { at }, EffectKind::Send, None);
+        assert!(needs_sync_post_capture(&send_click));
+        assert!(needs_strict_verification(&send_click));
+
+        let key = make(
+            ActionKind::KeyChord { key: "up".into(), modifiers: vec![] },
+            EffectKind::Navigate,
+            None,
+        );
+        assert!(!needs_sync_post_capture(&key));
+        assert!(!needs_strict_verification(&key));
+
+        let scroll = make(ActionKind::Scroll { dx: 0, dy: -200, at: None }, EffectKind::Navigate, None);
+        assert!(!needs_sync_post_capture(&scroll));
+        assert!(!needs_strict_verification(&scroll));
+
+        let typing = make(ActionKind::TypeText { text: "hi".into() }, EffectKind::Edit, None);
+        assert!(!needs_sync_post_capture(&typing));
+        assert!(!needs_strict_verification(&typing));
     }
 }

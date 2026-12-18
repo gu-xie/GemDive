@@ -147,7 +147,7 @@ export interface AppSettings {
   voiceVolume: number;
   voiceName: string;
   voiceLanguage: string;
-  thinkingLevel: "low" | "medium" | "high";
+  thinkingLevel: "minimal" | "low" | "medium" | "high";
   greetOnConnect: boolean;
   systemPromptExtra: string;
   defaultModel: LiveModelId;

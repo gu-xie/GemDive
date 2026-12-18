@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use gemdive_core::Rect;
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, RgbaImage};
 
 use crate::{CaptureError, CapturedFrame};
 
@@ -115,12 +114,12 @@ pub fn render_marked_copy(frame: &CapturedFrame, boxes: &[MarkedBox]) -> Capture
             scale,
         );
     }
-    CapturedFrame {
-        meta: frame.meta.clone(),
-        width: frame.width,
-        height: frame.height,
-        rgba: Arc::new(rgba),
-    }
+    CapturedFrame::new(
+        frame.meta.clone(),
+        frame.width,
+        frame.height,
+        Arc::new(rgba),
+    )
 }
 
 /// Crops `rect` (in pixel coordinates, expanded by `padding_px` and clamped to
@@ -139,20 +138,27 @@ pub fn crop_jpeg(
     let cw = x1.saturating_sub(x0).max(1);
     let ch = y1.saturating_sub(y0).max(1);
 
-    let img = RgbaImage::from_raw(frame.width, frame.height, (*frame.rgba).clone())
-        .ok_or_else(|| CaptureError::Encode("invalid RGBA buffer".into()))?;
-    let cropped = DynamicImage::ImageRgba8(img).crop_imm(x0, y0, cw, ch);
-    let rgb = cropped.to_rgb8();
+    let stride = frame.width as usize * 4;
+    if frame.rgba.len() < stride * frame.height as usize {
+        return Err(CaptureError::Encode("invalid RGBA buffer".into()));
+    }
+    let mut rgb = vec![0u8; (cw as usize) * (ch as usize) * 3];
+    for row in 0..ch as usize {
+        let src_start = (y0 as usize + row) * stride + x0 as usize * 4;
+        let dst_start = row * cw as usize * 3;
+        for col in 0..cw as usize {
+            let s = src_start + col * 4;
+            let d = dst_start + col * 3;
+            rgb[d] = frame.rgba[s];
+            rgb[d + 1] = frame.rgba[s + 1];
+            rgb[d + 2] = frame.rgba[s + 2];
+        }
+    }
     let mut buf = Vec::new();
     let mut cursor = Cursor::new(&mut buf);
     let mut enc = JpegEncoder::new_with_quality(&mut cursor, quality);
-    enc.encode(
-        rgb.as_raw(),
-        rgb.width(),
-        rgb.height(),
-        image::ExtendedColorType::Rgb8,
-    )
-    .map_err(|e| CaptureError::Encode(e.to_string()))?;
+    enc.encode(&rgb, cw, ch, image::ExtendedColorType::Rgb8)
+        .map_err(|e| CaptureError::Encode(e.to_string()))?;
     Ok(buf)
 }
 
@@ -164,8 +170,8 @@ mod tests {
     fn blank_frame() -> CapturedFrame {
         let w = 120u32;
         let h = 80u32;
-        CapturedFrame {
-            meta: FrameMeta {
+        CapturedFrame::new(
+            FrameMeta {
                 frame_id: "b".into(),
                 captured_at_ms: 0,
                 display_id: 1,
@@ -177,10 +183,10 @@ mod tests {
                 },
                 scale: 1.0,
             },
-            width: w,
-            height: h,
-            rgba: Arc::new(vec![0xFF; (w * h * 4) as usize]),
-        }
+            w,
+            h,
+            Arc::new(vec![0xFF; (w * h * 4) as usize]),
+        )
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -66,7 +67,7 @@ impl Default for LiveConfig {
 pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
     "You are Gem, the hands-free voice assistant in GemDive on macOS. \
      SILENCE IS THE DEFAULT. Never fill silence or dead air. \
-     When told to do something, NEVER speak before, during, or after acting—no 'Sure', 'Okay', 'Got it', 'Done', 'Going up', 'Clicked', 'Switched', or any confirmation or narration. Just call the tool silently, and after it returns ok, stay COMPLETELY SILENT. \
+     When told to do something, NEVER speak before, during, or after acting—no 'Sure', 'Okay', 'Got it', 'Done', 'Going up', 'Clicked', 'Switched', or any confirmation or narration. Just call the tool silently, and after it returns ok (especially when silent:true), output ZERO speech and ZERO text unless another tool call is needed. \
      ONLY speak when: (1) the user asks a question (answer in 1 short sentence), (2) a tool fails or you are blocked (1 short question), or (3) the user explicitly asks you to speak or explain. \
      Never give verbal confirmations, recap what you did, apologize, add pleasantries, or offer follow-ups unless explicitly asked. \
      You HAVE full desktop control through GemDive's tools (clicking, moving, scrolling, typing, and shortcuts in Chrome, Safari, Finder, or any Mac app). \
@@ -273,7 +274,7 @@ pub fn build_create_payload(cfg: &LiveConfig) -> Value {
         .filter(|s| matches!(*s, "low" | "medium" | "high" | "minimal"));
     match cfg.model {
         LiveModel::Live1 => {
-            gen_cfg["thinking_level"] = json!(requested_thinking.unwrap_or("low"));
+            gen_cfg["thinking_level"] = json!(requested_thinking.unwrap_or("minimal"));
             gen_cfg["audio_config"]["vad_mode"] = json!("auto");
         }
         LiveModel::Duplex1 => {
@@ -577,6 +578,17 @@ pub struct LiveSession {
     tx: mpsc::Sender<LiveOutbound>,
 }
 
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 impl LiveSession {
     pub fn model(&self) -> LiveModel {
         self.model
@@ -593,8 +605,7 @@ impl LiveSession {
         if cfg.api_key.trim().is_empty() {
             return Err(GeminiError::MissingApiKey);
         }
-        let client = reqwest::Client::new();
-        let resp = client
+        let resp = shared_http_client()
             .post(INTERACTIONS_URL)
             .header("x-goog-api-key", &cfg.api_key)
             .json(&build_create_payload(&cfg))
@@ -661,7 +672,8 @@ impl LiveSession {
             );
         }
 
-        let (ws, _) = tokio_tungstenite::connect_async(req)
+        // Disable Nagle's algorithm so small audio chunks and tool results flush immediately.
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(req, None, true)
             .await
             .map_err(|e| GeminiError::WebSocket(e.to_string()))?;
         Self::attach_socket(model, interaction_id, ws, Duration::from_secs(5)).await

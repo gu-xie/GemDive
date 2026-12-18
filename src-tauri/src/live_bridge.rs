@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gemdive_audio::{silence_chunk_100ms, start_streams, PlaybackQueue};
 use gemdive_capture::{
     capture_display, display_bounds, list_displays, resolve_display, DisplayInfo, FrameCache,
-    LiveFrameGate, LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE, LIVE_STREAM_INTERVAL_MS,
+    LiveFrameGate, LIVE_STREAM_INTERVAL_MS,
 };
 use gemdive_core::{
     ActionKind, EffectKind, Event, InterruptReason, LocalCommand, MemoryStore, Mode, Point,
@@ -37,7 +37,7 @@ impl Default for VoicePrefs {
         Self {
             voice: "Fola".into(),
             language: "en-US".into(),
-            thinking_level: "low".into(),
+            thinking_level: "minimal".into(),
             system_prompt_extra: String::new(),
             greet_on_connect: true,
         }
@@ -67,6 +67,8 @@ pub struct LiveRuntime {
     frames: Arc<Mutex<FrameCache>>,
     /// Active captured display ID (`0` = primary/main display).
     active_display_id: Arc<AtomicU32>,
+    /// Lock-free flag mirrored from `inner.active.is_some()` for `CaptureWorker`.
+    connected: Arc<AtomicBool>,
     memory: MemoryStore,
     telemetry: Arc<TelemetryLog>,
     voice_prefs: Arc<Mutex<VoicePrefs>>,
@@ -110,6 +112,7 @@ impl LiveRuntime {
             playback: PlaybackQueue::new(),
             frames: Arc::new(Mutex::new(FrameCache::new())),
             active_display_id: Arc::new(AtomicU32::new(0)),
+            connected: Arc::new(AtomicBool::new(false)),
             memory,
             telemetry,
             voice_prefs: Arc::new(Mutex::new(VoicePrefs::default())),
@@ -174,12 +177,17 @@ impl LiveRuntime {
         self.active_display_id.store(display_id, Ordering::Release);
     }
 
+    pub fn is_connected_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.connected)
+    }
+
     pub fn stop(&self) {
         let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.clear(&mut slot);
     }
 
     fn clear(&self, slot: &mut SessionSlot) {
+        self.connected.store(false, Ordering::Release);
         let prev = slot.invalidate();
         self.flush_audio();
         if let Some(active) = prev {
@@ -371,6 +379,7 @@ impl LiveRuntime {
                 started_at_ms,
                 audio_stop,
             });
+            self.connected.store(true, Ordering::Release);
             self.spawn_inbound_loop(
                 model,
                 api_key,
@@ -430,6 +439,7 @@ impl LiveRuntime {
             started_at_ms,
             audio_stop,
         });
+        self.connected.store(true, Ordering::Release);
         info!(%interaction_id, "Gemini Live session reconnected (grants remain revoked)");
         Ok(())
     }
@@ -785,25 +795,32 @@ impl LiveRuntime {
                                                 _ = cancel.cancelled() => (),
                                                 output = step_result(snapshots, epoch, prev_completed, Duration::from_millis(timeout_ms)) => {
                                                     if !cancel.is_cancelled() {
-                                                        let dur = now_ms().saturating_sub(t_tool);
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
+                                                        let mut enc_ms: Option<u64> = None;
                                                         if !is_error {
                                                             let target_display = runtime.active_display_option();
                                                             if let Some(frame) = frames.lock().ok().and_then(|c| c.latest_for(target_display)) {
+                                                                let t_enc = Instant::now();
                                                                 if let Ok(Ok(jpeg)) = tokio::task::spawn_blocking(move || {
-                                                                    frame.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)
+                                                                    frame.encode_live_jpeg()
                                                                 }).await {
-                                                                    let _ = session.send(LiveOutbound::VideoFrame(jpeg)).await;
+                                                                    enc_ms = Some(t_enc.elapsed().as_millis() as u64);
+                                                                    let _ = session.send(LiveOutbound::VideoFrame((*jpeg).clone())).await;
                                                                 }
                                                             }
                                                         }
+                                                        let dur = now_ms().saturating_sub(t_tool);
+                                                        let info_detail = match enc_ms {
+                                                            Some(e) => format!("{detail} · enc={e}ms"),
+                                                            None => detail,
+                                                        };
                                                         runtime.telemetry.record(
                                                             "tool_call",
                                                             format!("Tool: {name}"),
                                                             Some(dur),
                                                             !is_error,
-                                                            err.or(Some(detail)),
+                                                            err.or(Some(info_detail)),
                                                         );
                                                         runtime.emit_telemetry();
                                                         let _ = session.send(LiveOutbound::ToolResult {
@@ -821,14 +838,14 @@ impl LiveRuntime {
                                         let frames = Arc::clone(&runtime.frames);
                                         let detail = format!("display {}", display.index);
                                         tokio::spawn(async move {
-                                            if gemdive_input::check_permissions().screen_recording
+                                            if gemdive_input::is_screen_recording_granted()
                                                 && !gemdive_input::is_secure_event_input_enabled()
                                             {
                                                 let ts = now_ms();
                                                 let did = display.id;
                                                 let cap = tokio::task::spawn_blocking(move || {
                                                     let f = capture_display(Some(did), format!("sw-{did}-{ts}"), ts).ok()?;
-                                                    let jpeg = f.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY).ok()?;
+                                                    let jpeg = f.encode_live_jpeg().ok()?;
                                                     Some((f, jpeg))
                                                 })
                                                 .await
@@ -838,7 +855,7 @@ impl LiveRuntime {
                                                     if let Ok(mut cache) = frames.lock() {
                                                         cache.push(frame);
                                                     }
-                                                    let _ = session.send(LiveOutbound::VideoFrame(jpeg)).await;
+                                                    let _ = session.send(LiveOutbound::VideoFrame((*jpeg).clone())).await;
                                                 }
                                             }
                                             if cancel.is_cancelled() {
@@ -1155,6 +1172,7 @@ async fn step_result(
         Ok(Ok(s)) if s.completed_steps > prev_completed => json!({
             "ok": true,
             "verified": true,
+            "silent": true,
             "completed_steps": s.completed_steps,
         }),
         Ok(Ok(s)) => {
@@ -1407,7 +1425,7 @@ fn handle_tool_call(
             };
             handle.send(Event::SetMode(mode));
             ToolOutcome::Immediate {
-                output: json!({ "ok": true, "mode": mode }),
+                output: json!({ "ok": true, "mode": mode, "silent": true }),
                 detail: Some(format!("mode:{mode:?}").to_ascii_lowercase()),
             }
         }
@@ -1433,6 +1451,7 @@ fn handle_tool_call(
             crate::select_display(app, target.id);
             let output = json!({
                 "ok": true,
+                "silent": true,
                 "active_display": target.index,
                 "position": target.position,
                 "width": target.bounds.width.round() as i64,
@@ -1838,6 +1857,109 @@ mod tests {
         assert!(res.is_ok(), "Live1 timed out (saw_step={saw_step})");
         assert!(saw_step, "Live1 did not call request_step");
         assert!(!reply.is_empty(), "Live1 returned no post-tool reply");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Gemini key and uses Live quota"]
+    async fn real_live_do_mode_latency_benchmark() {
+        let api_key = std::env::var("GEMINI_API_KEY").unwrap();
+        let crop = Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        for level in ["minimal", "low"] {
+            let t0 = Instant::now();
+            let cfg = LiveConfig {
+                model: LiveModel::Live1,
+                api_key: api_key.clone(),
+                thinking_level: Some(level.into()),
+                system_instruction: format!(
+                    "{DEFAULT_SYSTEM_INSTRUCTION} Attached displays: 1 (main, 1920x1080), 2 (right, 1920x1080). Currently viewing display 1. A Do task is already approved and running (gate_open=true)."
+                ),
+                ..Default::default()
+            };
+            let (session, mut inbound) = match LiveSession::connect(cfg).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("[{level}] connect failed: {err}");
+                    continue;
+                }
+            };
+            eprintln!("[{level}] connected in {} ms", t0.elapsed().as_millis());
+            // Send a tiny 64x36 frame so the model has screen context.
+            let frame = gemdive_capture::CapturedFrame::new(
+                gemdive_capture::FrameMeta {
+                    frame_id: "bench".into(),
+                    captured_at_ms: 0,
+                    display_id: 1,
+                    crop,
+                    scale: 1.0,
+                },
+                64,
+                36,
+                Arc::new(vec![0x20; 64 * 36 * 4]),
+            );
+            let jpeg = (*frame.encode_live_jpeg().unwrap()).clone();
+            session.send(LiveOutbound::VideoFrame(jpeg)).await.unwrap();
+
+            let cases = [
+                ("arrow_up", "We are playing 2048. Press the up arrow key.", "request_step", json!({"ok": true, "verified": true, "silent": true, "completed_steps": 1})),
+                ("click_center", "Click the center of the screen.", "request_step", json!({"ok": true, "verified": true, "silent": true, "completed_steps": 2})),
+                ("switch_screen", "Switch to the right screen.", "switch_screen", json!({"ok": true, "silent": true, "active_display": 2, "position": "right"})),
+                ("set_mode", "Switch to watch mode.", "set_mode", json!({"ok": true, "silent": true, "mode": "watch"})),
+            ];
+            for (tag, prompt, expected_tool, result_json) in cases {
+                let ts = Instant::now();
+                session.send(LiveOutbound::TextTurn(prompt.into())).await.unwrap();
+                let mut got_tool = None;
+                let mut tool_ms = 0u128;
+                let mut post_speech = String::new();
+                let _ = tokio::time::timeout(Duration::from_secs(12), async {
+                    let mut sent_result = false;
+                    let mut quiet_deadline: Option<Instant> = None;
+                    loop {
+                        let wait = if let Some(dl) = quiet_deadline {
+                            dl.saturating_duration_since(Instant::now())
+                        } else {
+                            Duration::from_secs(12)
+                        };
+                        if sent_result && wait.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(wait, inbound.recv()).await {
+                            Ok(Some(LiveInbound::ToolCall { call_id, name, arguments })) if !sent_result => {
+                                tool_ms = ts.elapsed().as_millis();
+                                got_tool = Some((name.clone(), arguments));
+                                session.send(LiveOutbound::ToolResult {
+                                    call_id,
+                                    name,
+                                    output: result_json.clone(),
+                                    is_error: false,
+                                }).await.unwrap();
+                                sent_result = true;
+                                quiet_deadline = Some(Instant::now() + Duration::from_millis(1800));
+                            }
+                            Ok(Some(LiveInbound::Usage { .. })) if sent_result => {
+                                break;
+                            }
+                            Ok(Some(LiveInbound::ModelTranscript { text, .. })) => {
+                                post_speech = text;
+                            }
+                            Ok(Some(LiveInbound::Error { message })) => {
+                                eprintln!("[{level}] {tag} ERROR: {message}");
+                                break;
+                            }
+                            Ok(None) | Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                }).await;
+                let matched = got_tool.as_ref().is_some_and(|(n, _)| n == expected_tool);
+                eprintln!(
+                    "[{level}] {tag}: matched={matched} tool={:?} latency={tool_ms}ms post_speech={:?}",
+                    got_tool.as_ref().map(|(n, a)| format!("{n}({a})")),
+                    post_speech
+                );
+            }
+            session.close();
+        }
     }
 
     #[test]

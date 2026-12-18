@@ -7,7 +7,7 @@ pub mod ocr;
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use annotate::{crop_jpeg, render_marked_copy, MarkedBox};
@@ -15,15 +15,13 @@ pub use ocr::recognize_text;
 
 use gemdive_core::{Point, Rect};
 use image::codecs::jpeg::JpegEncoder;
-use image::imageops::FilterType;
-use image::{DynamicImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-/// Opensky-derived frame reuse window to avoid redundant captures between
-/// rapid verification reads.
-pub const FRAME_CACHE_TTL_MS: u64 = 180;
+/// Frame reuse window (kept comfortably above `CaptureWorker`'s 350 ms cadence
+/// so hot-path reads hit the cache instead of spawning redundant captures).
+pub const FRAME_CACHE_TTL_MS: u64 = 450;
 
 /// Maximum continuous Live upload cadence (1 FPS per stream).
 pub const LIVE_STREAM_INTERVAL_MS: u64 = 1_000;
@@ -32,11 +30,12 @@ pub const LIVE_STREAM_INTERVAL_MS: u64 = 1_000;
 /// frame so full-duplex Live sessions do not assume screen sharing stopped.
 pub const LIVE_FRAME_KEEPALIVE_MS: u64 = 5_000;
 
-/// Maximum long edge (pixels) for continuous 1 FPS Live JPEG uploads.
-pub const LIVE_MAX_LONG_EDGE: u32 = 1_280;
+/// Maximum long edge (pixels) for continuous Live JPEG uploads.
+/// 1024 px keeps UI text crisp while cutting encode time and upload bytes ~45% vs 1280 px.
+pub const LIVE_MAX_LONG_EDGE: u32 = 1_024;
 
-/// JPEG quality for continuous 1 FPS Live uploads.
-pub const LIVE_JPEG_QUALITY: u8 = 80;
+/// JPEG quality for continuous Live JPEG uploads.
+pub const LIVE_JPEG_QUALITY: u8 = 72;
 
 /// Capacity of the local 30 FPS ring buffer (~1 second of history).
 pub const RING_BUFFER_CAPACITY: usize = 30;
@@ -89,62 +88,147 @@ impl FrameMeta {
     }
 }
 
-/// A single RGBA frame stored in memory.
+/// A single RGBA frame stored in memory with lazy, shared caches for its
+/// content digest and Live-sized JPEG so callers never clone or re-encode the
+/// same frame twice.
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
     pub meta: FrameMeta,
     pub width: u32,
     pub height: u32,
     pub rgba: Arc<Vec<u8>>,
+    hash_cache: Arc<OnceLock<[u8; 32]>>,
+    live_jpeg_cache: Arc<OnceLock<Arc<Vec<u8>>>>,
+}
+
+/// Directly downscales packed RGBA bytes into tightly packed RGB8 using
+/// fixed-point bilinear sampling without cloning or allocating an intermediate
+/// RGBA `DynamicImage`.
+fn downscale_rgba_to_rgb(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut rgb = vec![0u8; dw * dh * 3];
+    if sw == dw && sh == dh {
+        for (i, dst) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let s = i * 4;
+            dst[0] = rgba[s];
+            dst[1] = rgba[s + 1];
+            dst[2] = rgba[s + 2];
+        }
+        return rgb;
+    }
+    let scale_x = sw as f64 / dw as f64;
+    let scale_y = sh as f64 / dh as f64;
+    let max_x = sw - 1;
+    let max_y = sh - 1;
+    let row_stride = sw * 4;
+    let mut x_map = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_x as f64);
+        let x0 = sx as usize;
+        let x1 = (x0 + 1).min(max_x);
+        let fx = ((sx - x0 as f64) * 256.0 + 0.5) as u32;
+        x_map.push((x0 * 4, x1 * 4, fx));
+    }
+    for dy in 0..dh {
+        let sy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_y as f64);
+        let y0 = sy as usize;
+        let y1 = (y0 + 1).min(max_y);
+        let fy = ((sy - y0 as f64) * 256.0 + 0.5) as u32;
+        let iy = 256 - fy;
+        let r0 = &rgba[y0 * row_stride..y0 * row_stride + row_stride];
+        let r1 = &rgba[y1 * row_stride..y1 * row_stride + row_stride];
+        let out_row = &mut rgb[dy * dw * 3..(dy + 1) * dw * 3];
+        for (dx, &(x0, x1, fx)) in x_map.iter().enumerate() {
+            let ix = 256 - fx;
+            let o = dx * 3;
+            for c in 0..3 {
+                let top = r0[x0 + c] as u32 * ix + r0[x1 + c] as u32 * fx;
+                let bot = r1[x0 + c] as u32 * ix + r1[x1 + c] as u32 * fx;
+                out_row[o + c] = ((top * iy + bot * fy + 32_768) >> 16) as u8;
+            }
+        }
+    }
+    rgb
 }
 
 impl CapturedFrame {
+    pub fn new(meta: FrameMeta, width: u32, height: u32, rgba: Arc<Vec<u8>>) -> Self {
+        Self {
+            meta,
+            width,
+            height,
+            rgba,
+            hash_cache: Arc::new(OnceLock::new()),
+            live_jpeg_cache: Arc::new(OnceLock::new()),
+        }
+    }
+
     /// Downscales (if needed) to `max_long_edge` and encodes as JPEG (`quality` 1..=100).
     pub fn encode_jpeg(&self, max_long_edge: u32, quality: u8) -> Result<Vec<u8>, CaptureError> {
-        let img = RgbaImage::from_raw(self.width, self.height, (*self.rgba).clone())
-            .ok_or_else(|| CaptureError::Encode("invalid RGBA buffer length".into()))?;
-        let dyn_img = DynamicImage::ImageRgba8(img);
-        let resized = if self.width.max(self.height) > max_long_edge {
-            dyn_img.resize(max_long_edge, max_long_edge, FilterType::Triangle)
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| CaptureError::Encode("frame dimensions overflow".into()))?;
+        if self.width == 0 || self.height == 0 || self.rgba.len() != expected {
+            return Err(CaptureError::Encode("invalid RGBA buffer length".into()));
+        }
+        let long = self.width.max(self.height);
+        let (dst_w, dst_h) = if long > max_long_edge && max_long_edge > 0 {
+            let ratio = max_long_edge as f64 / long as f64;
+            (
+                ((self.width as f64 * ratio).round() as u32).max(1),
+                ((self.height as f64 * ratio).round() as u32).max(1),
+            )
         } else {
-            dyn_img
+            (self.width, self.height)
         };
-        let rgb = resized.to_rgb8();
-        let mut buf = Vec::new();
+        let rgb = downscale_rgba_to_rgb(&self.rgba, self.width, self.height, dst_w, dst_h);
+        let mut buf = Vec::with_capacity((dst_w as usize * dst_h as usize) / 6);
         let mut cursor = Cursor::new(&mut buf);
         let mut enc = JpegEncoder::new_with_quality(&mut cursor, quality);
-        enc.encode(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| CaptureError::Encode(e.to_string()))?;
+        enc.encode(&rgb, dst_w, dst_h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| CaptureError::Encode(e.to_string()))?;
         Ok(buf)
     }
 
+    /// Returns the cached Live-resolution JPEG (`LIVE_MAX_LONG_EDGE`, `LIVE_JPEG_QUALITY`),
+    /// encoding at most once per captured frame.
+    pub fn encode_live_jpeg(&self) -> Result<Arc<Vec<u8>>, CaptureError> {
+        if let Some(cached) = self.live_jpeg_cache.get() {
+            return Ok(Arc::clone(cached));
+        }
+        let encoded = Arc::new(self.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)?);
+        let stored = self.live_jpeg_cache.get_or_init(|| Arc::clone(&encoded));
+        Ok(Arc::clone(stored))
+    }
+
     /// SHA-256 digest of a downsampled luminance thumbnail (64×36) for fast
-    /// deduplication of unchanged screens.
+    /// deduplication of unchanged screens (cached per frame).
     pub fn content_hash(&self) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(self.width.to_le_bytes());
-        hasher.update(self.height.to_le_bytes());
-        let step_x = (self.width / 64).max(1) as usize;
-        let step_y = (self.height / 36).max(1) as usize;
-        let stride = self.width as usize * 4;
-        for y in (0..self.height as usize).step_by(step_y) {
-            for x in (0..self.width as usize).step_by(step_x) {
-                let idx = y * stride + x * 4;
-                if idx + 2 < self.rgba.len() {
-                    let luma = ((self.rgba[idx] as u16 * 77
-                        + self.rgba[idx + 1] as u16 * 150
-                        + self.rgba[idx + 2] as u16 * 29)
-                        >> 8) as u8;
-                    hasher.update([luma]);
+        *self.hash_cache.get_or_init(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(self.width.to_le_bytes());
+            hasher.update(self.height.to_le_bytes());
+            let step_x = (self.width / 64).max(1) as usize;
+            let step_y = (self.height / 36).max(1) as usize;
+            let stride = self.width as usize * 4;
+            for y in (0..self.height as usize).step_by(step_y) {
+                for x in (0..self.width as usize).step_by(step_x) {
+                    let idx = y * stride + x * 4;
+                    if idx + 2 < self.rgba.len() {
+                        let luma = ((self.rgba[idx] as u16 * 77
+                            + self.rgba[idx + 1] as u16 * 150
+                            + self.rgba[idx + 2] as u16 * 29)
+                            >> 8) as u8;
+                        hasher.update([luma]);
+                    }
                 }
             }
-        }
-        hasher.finalize().into()
+            hasher.finalize().into()
+        })
     }
 }
 
@@ -277,7 +361,7 @@ impl LiveFrameGate {
         if self.last_hash == Some(hash) && !keepalive_due {
             return Ok(None);
         }
-        let jpeg = frame.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)?;
+        let jpeg = (*frame.encode_live_jpeg()?).clone();
         self.last_sent_ms = Some(now_ms);
         self.last_hash = Some(hash);
         Ok(Some(jpeg))
@@ -588,8 +672,8 @@ mod macos {
             1.0
         };
 
-        Ok(CapturedFrame {
-            meta: FrameMeta {
+        Ok(CapturedFrame::new(
+            FrameMeta {
                 frame_id,
                 captured_at_ms: now_ms,
                 display_id: display.id,
@@ -603,8 +687,8 @@ mod macos {
             },
             width,
             height,
-            rgba: Arc::new(rgba),
-        })
+            Arc::new(rgba),
+        ))
     }
 
     /// Fallback when `CGDisplay::image()` returns `None` on newer macOS SDKs.
@@ -657,8 +741,8 @@ mod macos {
         } else {
             1.0
         };
-        Ok(CapturedFrame {
-            meta: FrameMeta {
+        Ok(CapturedFrame::new(
+            FrameMeta {
                 frame_id,
                 captured_at_ms: now_ms,
                 display_id,
@@ -667,8 +751,8 @@ mod macos {
             },
             width,
             height,
-            rgba: Arc::new(img.into_raw()),
-        })
+            Arc::new(img.into_raw()),
+        ))
     }
 }
 
@@ -681,8 +765,8 @@ mod tests {
         for _ in 0..(w * h) {
             rgba.extend_from_slice(&color);
         }
-        CapturedFrame {
-            meta: FrameMeta {
+        CapturedFrame::new(
+            FrameMeta {
                 frame_id: id.into(),
                 captured_at_ms: ts,
                 display_id: 1,
@@ -694,10 +778,10 @@ mod tests {
                 },
                 scale: 1.0,
             },
-            width: w,
-            height: h,
-            rgba: Arc::new(rgba),
-        }
+            w,
+            h,
+            Arc::new(rgba),
+        )
     }
 
     #[test]
@@ -808,5 +892,24 @@ mod tests {
         assert_eq!(cache.latest_for(Some(1)).unwrap().meta.frame_id, "a");
         assert_eq!(cache.latest_for(Some(2)).unwrap().meta.frame_id, "b");
         assert!(cache.get_fresh_for(150, Some(3)).is_none());
+    }
+
+    #[test]
+    fn downscale_and_encode_live_jpeg_caches_per_frame() {
+        let w = 2560u32;
+        let h = 1440u32;
+        let frame = solid_frame("hi", 10, w, h, [24, 96, 220, 255]);
+        let t0 = std::time::Instant::now();
+        let a = frame.encode_live_jpeg().unwrap();
+        let first_ms = t0.elapsed().as_millis();
+        let t1 = std::time::Instant::now();
+        let b = frame.encode_live_jpeg().unwrap();
+        let second_us = t1.elapsed().as_micros();
+        assert!(a.starts_with(&[0xFF, 0xD8]));
+        assert!(Arc::ptr_eq(&a, &b));
+        let decoded = image::load_from_memory(&a).unwrap();
+        assert_eq!(decoded.width(), LIVE_MAX_LONG_EDGE);
+        assert_eq!(decoded.height(), 576);
+        eprintln!("2560x1440 -> 1024x576 JPEG: {first_ms} ms ({} bytes), cache hit: {second_us} us", a.len());
     }
 }
