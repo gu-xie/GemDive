@@ -392,12 +392,11 @@ testLiveBtn.addEventListener("click", async () => {
   testLiveBtn.textContent = "Testing…";
   setFeedback(readyFeedback, null);
   try {
-    const id = await bridge.connectLive("duplex-1");
-    await bridge.disconnectLive();
+    await bridge.testLiveVoice();
     setFeedback(
       readyFeedback,
       "ok",
-      `Connected to Gemini Live Duplex 1 (${id.slice(0, 12)}…) and closed cleanly.`,
+      "Gemini returned a greeting. If you didn’t hear it, check your Mac’s audio output.",
     );
   } catch (err) {
     setFeedback(readyFeedback, "err", `Live test failed: ${String(err)}`);
