@@ -22,8 +22,9 @@ export const bridge = {
   pauseRun: () => invoke<void>("pause_run"),
   stopRun: () => invoke<void>("stop_run"),
   approveBrief: (revision: number, session = false) => invoke<void>("approve_brief", { revision, session }),
-  setDockHeight: (height: number) => invoke<void>("set_dock_height", { height }),
-  setDockExpanded: (expanded: boolean) => invoke<void>("set_dock_expanded", { expanded }),
+  setDockSize: (width: number, height: number) => invoke<void>("set_dock_size", { width, height }),
+  overlayCaptureRect: () =>
+    invoke<[number, number, number, number] | null>("overlay_capture_rect"),
   resumeRun: () => invoke<void>("resume_run"),
   decideConsent: (requestId: string, approved: boolean, channel: ApprovalChannel) =>
     invoke<void>("decide_consent", { requestId, approved, channel }),

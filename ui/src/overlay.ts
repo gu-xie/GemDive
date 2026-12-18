@@ -1,7 +1,7 @@
 import "./overlay.css";
 import cursor32 from "@brand/icons/cursor-32.png";
 import cursor64 from "@brand/icons/cursor-64.png";
-import { subscribeSnapshot } from "./bridge";
+import { bridge, subscribeSnapshot } from "./bridge";
 import type { TaskSnapshot } from "./types";
 
 // Approved cursor hotspot is (2, 2) logical pixels from the top left.
@@ -13,12 +13,32 @@ const cursorImg = document.getElementById("cursorImg") as HTMLImageElement;
 const cursorPill = document.getElementById("cursorPill")!;
 const targetRing = document.getElementById("targetRing")!;
 const typingCaret = document.getElementById("typingCaret")!;
+const edgeGlow = document.getElementById("edgeGlow")!;
+
+// The glow frames the display Watch and Do capture. It lives in the same
+// content-protected overlay as Gem's cursor.
+async function placeEdgeGlow(): Promise<void> {
+  const rect = await bridge.overlayCaptureRect().catch(() => null);
+  const [x, y, w, h] = rect ?? [0, 0, window.innerWidth, window.innerHeight];
+  Object.assign(edgeGlow.style, {
+    left: `${x}px`,
+    top: `${y}px`,
+    width: `${w}px`,
+    height: `${h}px`,
+  });
+}
+void placeEdgeGlow();
+window.addEventListener("resize", () => void placeEdgeGlow());
 
 cursorImg.src = cursor32;
 cursorImg.srcset = `${cursor32} 1x, ${cursor64} 2x`;
 
 function render(snap: TaskSnapshot): void {
   const ov = snap.overlay;
+  const sharing = !snap.standby && snap.liveConnected &&
+    (snap.mode === "watch" || snap.mode === "do") && snap.permissions.screenRecording;
+  edgeGlow.hidden = !sharing;
+  edgeGlow.classList.toggle("paused", snap.phase === "paused");
   const showWrap = ov.cursorVisible || Boolean(ov.pill);
 
   cursorWrap.classList.toggle("hidden", !showWrap);

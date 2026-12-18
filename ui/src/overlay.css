@@ -10,6 +10,29 @@ body,
   background: transparent;
 }
 
+/* Screen-sharing indicator around the captured display (Watch and Do). */
+.edge-glow {
+  position: fixed;
+  border-radius: 10px;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 3px rgba(67, 240, 247, 0.75),
+    inset 0 0 32px rgba(67, 240, 247, 0.28);
+  animation: edge-breathe 3.2s ease-in-out infinite;
+}
+
+.edge-glow.paused {
+  box-shadow:
+    inset 0 0 0 3px rgba(245, 176, 65, 0.8),
+    inset 0 0 32px rgba(245, 176, 65, 0.28);
+  animation: none;
+}
+
+@keyframes edge-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
 .target-ring {
   position: fixed;
   border-radius: 8px;

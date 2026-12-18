@@ -199,6 +199,9 @@
     dockSub.textContent = s.sub;
     dockStop.textContent = s.stop;
     dockStop.className = `dock-stop${s.stopCls ? ` ${s.stopCls}` : ""}`;
+    // Watch and Do send the screen, so the demo shows the app's edge glow.
+    desktop.classList.toggle("sharing", ["watching", "preview", "typing", "paused"].includes(key));
+    desktop.classList.toggle("paused", key === "paused");
 
     fltOverdue.classList.toggle("ring", s.ring);
     fltOverdue.classList.toggle("selected", s.selected);
