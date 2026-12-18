@@ -32,9 +32,10 @@ use gemdive_gemini::hydrogen::{plan_step, DesktopAction, HydrogenRequest};
 use gemdive_gemini::live::LiveModel;
 use gemdive_gemini::{verify_api_key as verify_gemini_key, MODEL_DECISION_2, MODEL_HYDROGEN_4};
 use gemdive_input::{
-    check_permissions, collect_visible_controls, is_secure_event_input_enabled, matches_expected,
-    probe_element_at, request_accessibility_prompt, request_microphone_access, InputDriver,
-    MonitorEvent, TakeoverMonitor,
+    check_permissions, collect_visible_controls, current_cursor_location,
+    is_secure_event_input_enabled, matches_expected, probe_element_at,
+    request_accessibility_prompt, request_microphone_access, InputDriver, MonitorEvent,
+    TakeoverMonitor,
 };
 use keychain::ApiKeyStatus;
 use live_bridge::{LiveRuntime, VoicePrefs};
@@ -53,6 +54,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 const SNAPSHOT_EVENT: &str = "gemdive://snapshot";
+const CURSOR_EVENT: &str = "gemdive://cursor";
 const SETTINGS_EVENT: &str = "gemdive://settings";
 pub const TELEMETRY_EVENT: &str = "gemdive://telemetry";
 const UPDATE_AVAILABLE_EVENT: &str = "gemdive://update-available";
@@ -126,7 +128,7 @@ impl Default for AppSettings {
             voice_volume: 1.0,
             voice_name: "Fola".into(),
             voice_language: "en-US".into(),
-            thinking_level: "medium".into(),
+            thinking_level: "low".into(),
             greet_on_connect: true,
             system_prompt_extra: String::new(),
             default_model: LiveModel::Duplex1,
@@ -344,11 +346,19 @@ struct AppState {
     overlay_origin: Arc<Mutex<(f64, f64)>>,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+struct CursorUpdate {
+    x: f64,
+    y: f64,
+    gliding: bool,
+}
+
 struct ShellHandler {
     app: AppHandle,
     driver: InputDriver,
     live: LiveRuntime,
     last_approved_ms: Arc<AtomicU64>,
+    was_gate_open: AtomicBool,
 }
 
 // Event taps must never wait for a main-thread window query.
@@ -416,11 +426,23 @@ impl CommandHandler for ShellHandler {
                     handle.interrupt_now(InterruptReason::VerificationFailed);
                     return;
                 }
-                let Ok(fresh) = capture_main_display(format!("pre-{step_id}"), now_ms()) else {
-                    if !stale() {
-                        handle.interrupt_now(InterruptReason::VerificationFailed);
-                    }
-                    return;
+                let ts = now_ms();
+                let cached = if proposal.effect.requires_consent() {
+                    None
+                } else {
+                    frames.lock().ok().and_then(|c| c.get_fresh(ts))
+                };
+                let (fresh, was_cached) = match cached {
+                    Some(f) => (f, true),
+                    None => match capture_main_display(format!("pre-{step_id}"), ts) {
+                        Ok(f) => (Arc::new(f), false),
+                        Err(_) => {
+                            if !stale() {
+                                handle.interrupt_now(InterruptReason::VerificationFailed);
+                            }
+                            return;
+                        }
+                    },
                 };
                 if let Some(target) = proposal.target {
                     let prev = frames.lock().ok().and_then(|c| c.latest());
@@ -438,8 +460,10 @@ impl CommandHandler for ShellHandler {
                     }
                 }
                 before_hash = Some(fresh.content_hash());
-                if let Ok(mut cache) = frames.lock() {
-                    cache.push(fresh);
+                if !was_cached {
+                    if let Ok(mut cache) = frames.lock() {
+                        cache.push((*fresh).clone());
+                    }
                 }
             }
             if let Some(target) = proposal.target {
@@ -483,7 +507,32 @@ impl CommandHandler for ShellHandler {
                 }
             }
             // Actuate strictly once — never blind retry.
-            match driver.execute(epoch, &proposal.action) {
+            let mut last_cursor = None;
+            let exec_res = driver.execute_with_cursor(epoch, &proposal.action, |pt| {
+                last_cursor = Some(pt);
+                let _ = app.emit_to(
+                    "overlay",
+                    CURSOR_EVENT,
+                    CursorUpdate {
+                        x: pt.x,
+                        y: pt.y,
+                        gliding: true,
+                    },
+                );
+            });
+            if let Some(pt) = last_cursor {
+                let _ = app.emit_to(
+                    "overlay",
+                    CURSOR_EVENT,
+                    CursorUpdate {
+                        x: pt.x,
+                        y: pt.y,
+                        gliding: false,
+                    },
+                );
+                handle.send(Event::SyncCursor(pt));
+            }
+            match exec_res {
                 Ok(()) => {
                     // Post-action read-only change check with a single 120 ms retry.
                     let mut observed = !needs_change;
@@ -615,6 +664,31 @@ impl CommandHandler for ShellHandler {
                 }
             };
             let _ = tray.set_tooltip(Some(label));
+        }
+        let prev_open = self
+            .was_gate_open
+            .swap(enriched.gate_open, Ordering::AcqRel);
+        if !prev_open
+            && enriched.gate_open
+            && enriched.mode == Mode::Do
+            && enriched.overlay.cursor_visible
+        {
+            if let Some(pt) = current_cursor_location() {
+                enriched.overlay.x = pt.x;
+                enriched.overlay.y = pt.y;
+                if let Some(state) = self.app.try_state::<AppState>() {
+                    state.handle.send(Event::SyncCursor(pt));
+                }
+                let _ = self.app.emit_to(
+                    "overlay",
+                    CURSOR_EVENT,
+                    CursorUpdate {
+                        x: pt.x,
+                        y: pt.y,
+                        gliding: false,
+                    },
+                );
+            }
         }
         let _ = self.app.emit(SNAPSHOT_EVENT, &enriched);
     }
@@ -2470,6 +2544,7 @@ pub fn run() {
                 driver: driver.clone(),
                 live: live.clone(),
                 last_approved_ms: Arc::clone(&last_approved_ms),
+                was_gate_open: AtomicBool::new(false),
             });
             let rt = tauri::async_runtime::handle();
             let handle = TaskController::spawn_on(rt.inner(), DEV_MODE, latch, handler);
@@ -2488,7 +2563,7 @@ pub fn run() {
                 &acp_ui,
             );
             let cap_handle = handle.clone();
-            let capture_worker = CaptureWorker::start(live.frames(), 150, move || {
+            let capture_worker = CaptureWorker::start(live.frames(), 400, move || {
                 let s = cap_handle.snapshot();
                 !s.standby
                     && matches!(s.mode, Mode::Watch | Mode::Do)

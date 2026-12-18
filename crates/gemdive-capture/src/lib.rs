@@ -299,6 +299,28 @@ impl Drop for CaptureWorker {
     }
 }
 
+/// Returns the logical bounds of the primary display in global display points.
+pub fn main_display_bounds() -> Option<Rect> {
+    #[cfg(target_os = "macos")]
+    {
+        let bounds = core_graphics::display::CGDisplay::main().bounds();
+        if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+            Some(Rect {
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+            })
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Captures a snapshot of the primary display at `now_ms`.
 pub fn capture_main_display(frame_id: String, now_ms: u64) -> Result<CapturedFrame, CaptureError> {
     #[cfg(target_os = "macos")]
@@ -391,12 +413,15 @@ mod macos {
         display_id: u32,
         crop: Rect,
     ) -> Result<CapturedFrame, CaptureError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = std::env::temp_dir().join(format!(
-            "gemdive-cap-{}-{now_ms}.png",
+            "gemdive-cap-{}-{now_ms}-{seq}.jpg",
             std::process::id()
         ));
         let status = std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-m", "-t", "png"])
+            .args(["-x", "-m", "-t", "jpg"])
             .arg(&tmp)
             .status()
             .map_err(|_| CaptureError::Unavailable)?;

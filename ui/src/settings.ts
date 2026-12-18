@@ -105,7 +105,7 @@ let current: AppSettings = {
   voiceVolume: 1,
   voiceName: "Fola",
   voiceLanguage: "en-US",
-  thinkingLevel: "medium",
+  thinkingLevel: "low",
   greetOnConnect: true,
   systemPromptExtra: "",
   defaultModel: "duplex-1",

@@ -66,7 +66,7 @@ impl Default for LiveConfig {
 pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
     "Your name is Gem. Respond to Gem and introduce yourself as Gem. You are the voice assistant in GemDive on macOS. \
      Use the fewest words possible. Default to one sentence under ten words. Skip filler, recaps, step narration and follow-up offers. Give details only on request. \
-     The app handles explicit spoken approval, pause, resume and stop. Never speak approval phrases for the user or treat ordinary speech as a pause. Use request_step for routine steps in an approved task. Do not re-propose it for each step. Never claim an action succeeded until Rust reports \
+     The app handles explicit spoken approval, pause, resume and stop. Never speak approval phrases for the user or treat ordinary speech as a pause. Use request_step for routine steps in an approved task. Do not re-propose it for each step. In request_step and preview_target, x and y are normalized 0-1000 coordinates of the shared screen (0,0 top-left, 1000,1000 bottom-right). Never claim an action succeeded until Rust reports \
      a verified result. Ask about missing or consequential choices one at a time.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,15 +130,15 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "preview_target",
-            "description": "Highlight a candidate control on screen without moving the user's cursor.",
+            "description": "Highlight a candidate control on screen without moving the user's cursor. Coordinates x, y, width, and height are normalized 0-1000 relative to the shared screen.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "label": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "width": { "type": "number" },
-                    "height": { "type": "number" }
+                    "x": { "type": "number", "description": "Normalized X coordinate (0-1000, 0 is left edge, 1000 is right edge)." },
+                    "y": { "type": "number", "description": "Normalized Y coordinate (0-1000, 0 is top edge, 1000 is bottom edge)." },
+                    "width": { "type": "number", "description": "Optional normalized width (0-1000)." },
+                    "height": { "type": "number", "description": "Optional normalized height (0-1000)." }
                 },
                 "required": ["label", "x", "y"]
             }
@@ -146,14 +146,36 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "request_step",
-            "description": "Request one typed desktop action within the active approved brief.",
+            "description": "Execute one typed desktop action within the active approved brief. Coordinates x and y are normalized 0-1000 relative to the shared screen (0,0 top-left, 1000,1000 bottom-right). Wait for the tool result before issuing the next step.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "label": { "type": "string" },
-                    "action": { "type": "object" },
+                    "label": { "type": "string", "description": "Short label describing the step (e.g. 'Click Search')." },
+                    "action": {
+                        "type": "object",
+                        "description": "Action payload. Set type and its matching fields: move/click/double_click use x and y (0-1000); scroll uses dx and/or dy in pixels (negative dy scrolls down); type_text uses text; key_chord uses key and optional modifiers; wait uses ms.",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["move", "click", "double_click", "scroll", "type_text", "key_chord", "wait"]
+                            },
+                            "x": { "type": "number", "description": "Normalized X (0-1000) for move, click, or double_click." },
+                            "y": { "type": "number", "description": "Normalized Y (0-1000) for move, click, or double_click." },
+                            "dx": { "type": "integer", "description": "Horizontal scroll pixels for scroll." },
+                            "dy": { "type": "integer", "description": "Vertical scroll pixels for scroll (negative scrolls down)." },
+                            "text": { "type": "string", "description": "Text to type for type_text." },
+                            "key": { "type": "string", "description": "Key name for key_chord (e.g. 'enter', 'tab', 'space', 'escape', 'backspace', 'l', 'up', 'down', 'left', 'right')." },
+                            "modifiers": {
+                                "type": "array",
+                                "items": { "type": "string", "enum": ["cmd", "ctrl", "alt", "shift"] },
+                                "description": "Optional modifier keys for key_chord."
+                            },
+                            "ms": { "type": "integer", "description": "Wait duration in milliseconds (max 10000) for wait." }
+                        },
+                        "required": ["type"]
+                    },
                     "effect": { "type": "string", "enum": ["read", "navigate", "edit", "send", "pay", "delete"] },
-                    "expected_result": { "type": "string" }
+                    "expected_result": { "type": "string", "description": "Visible screen change expected after this step." }
                 },
                 "required": ["label", "action", "effect", "expected_result"]
             }
@@ -227,9 +249,10 @@ pub fn build_create_payload(cfg: &LiveConfig) -> Value {
         }
         LiveModel::Duplex1 => {
             // Duplex 1 rejects "minimal" and uses continuous full-duplex turn-taking.
+            // Default to "low" so tool calling stays responsive.
             let level = match requested_thinking {
                 Some("low" | "medium" | "high") => requested_thinking.unwrap(),
-                _ => "medium",
+                _ => "low",
             };
             gen_cfg["thinking_level"] = json!(level);
         }
@@ -446,11 +469,13 @@ pub fn parse_inbound_with_sources(
         "function_call" | "tool.call" => {
             let call_id = v.get("call_id").or_else(|| v.get("id")).and_then(Value::as_str)?;
             let name = v.get("name").and_then(Value::as_str)?;
-            let arguments = v
-                .get("arguments")
-                .or_else(|| v.get("args"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = match v.get("arguments").or_else(|| v.get("args")) {
+                Some(Value::String(raw)) => {
+                    serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone()))
+                }
+                Some(other) => other.clone(),
+                None => json!({}),
+            };
             Some(LiveInbound::ToolCall {
                 call_id: call_id.to_string(),
                 name: name.to_string(),
@@ -1026,11 +1051,20 @@ mod tests {
             payload["generation_config"]["audio_config"]["input_stream"],
             "audio/pcm;rate=16000"
         );
-        assert_eq!(payload["generation_config"]["thinking_level"], "medium");
+        assert_eq!(payload["generation_config"]["thinking_level"], "low");
         let tools = payload["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 5);
         assert!(tools.iter().all(|t| t["name"] != "request_pause"));
         assert!(tools.iter().all(|t| t["type"] == "function"));
+        let req_step = tools.iter().find(|t| t["name"] == "request_step").unwrap();
+        let action_props = req_step["parameters"]["properties"]["action"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(action_props.contains_key("type"));
+        assert!(action_props.contains_key("x"));
+        assert!(action_props.contains_key("y"));
+        assert!(action_props.contains_key("text"));
+        assert!(action_props.contains_key("key"));
     }
 
     #[test]
