@@ -1,5 +1,6 @@
 import "./consent.css";
 import markSvg from "@brand/svg/gemdive-mark.svg";
+import { createVoiceTipTracker } from "./voiceTips";
 import { bridge, subscribeSnapshot } from "./bridge";
 import type { ApprovalChannel, ConsentRequest, TaskSnapshot } from "./types";
 
@@ -53,9 +54,12 @@ function clearSheet(): void {
   cropPreview.removeAttribute("src");
 }
 
+const showVoiceTip = createVoiceTipTracker();
+
 function render(snap: TaskSnapshot): void {
   const next = snap.pendingConsent;
   if (!next) {
+    showVoiceTip("");
     clearSheet();
     return;
   }

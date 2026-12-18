@@ -1,4 +1,5 @@
 import "./dock.css";
+import { createVoiceTipTracker } from "./voiceTips";
 import { bridge, subscribeSnapshot } from "./bridge";
 import type { Mode, TaskSnapshot } from "./types";
 
@@ -71,6 +72,8 @@ function voiceExamplesFor(snap: TaskSnapshot): string {
   }
 }
 
+const showVoiceTip = createVoiceTipTracker();
+
 function render(snap: TaskSnapshot): void {
   latest = snap;
   const isPaused = snap.phase === "paused";
@@ -104,9 +107,14 @@ function render(snap: TaskSnapshot): void {
   const canSpeak = !snap.standby && snap.liveConnected && !snap.liveConnecting &&
     snap.apiKeyConfigured && snap.permissions.microphone;
   const examples = canSpeak ? voiceExamplesFor(snap) : "";
-  voiceTip.hidden = !examples;
+  const plan = canSpeak && isReady && snap.mode === "do";
+  const kind = isPaused || isRunning ? snap.phase : snap.mode;
+  const show = plan
+    ? showVoiceTip("plan", `plan-${snap.activeBrief!.revision}`)
+    : showVoiceTip(examples ? kind : "");
+  voiceTip.hidden = !examples || !show;
   if (voiceExamples.textContent !== examples) voiceExamples.textContent = examples;
-  planTip.hidden = !canSpeak;
+  planTip.hidden = !plan || !show;
 
   const caption = !snap.standby && snap.liveConnected && !isReady ? snap.transcript : null;
   captions.hidden = !caption;
