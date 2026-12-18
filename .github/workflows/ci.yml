@@ -3,7 +3,6 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - "docs/**"
       - "site/**"
@@ -28,12 +27,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # CI runs exclusively on GitHub-hosted ubuntu-latest (fast, ephemeral).
+  # macOS-specific workspace checks run locally before PRs and on the self-hosted
+  # Mac mini runner in release.yml when tagging v* releases.
   check-ui:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       cross_rust: ${{ steps.changes.outputs.cross_rust }}
-      macos: ${{ steps.changes.outputs.macos }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -52,7 +53,6 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "cross_rust=true" >> "$GITHUB_OUTPUT"
-            echo "macos=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -60,13 +60,11 @@ jobs:
             case "$HEAD_MSG" in
               "Release v"*)
                 echo "cross_rust=false" >> "$GITHUB_OUTPUT"
-                echo "macos=false" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
             esac
             if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
               echo "cross_rust=true" >> "$GITHUB_OUTPUT"
-              echo "macos=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             DIFF_RANGE="${PUSH_BEFORE}...${PUSH_SHA}"
@@ -80,18 +78,6 @@ jobs:
             echo "cross_rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "cross_rust=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [ "$EVENT_NAME" = "push" ]; then
-            MACOS_RE='^(Cargo\.(toml|lock)|crates/|src-tauri/|assets/|\.github/workflows/(ci|release)\.yml$)'
-          else
-            MACOS_RE='^(Cargo\.(toml|lock)|crates/gemdive-(audio|capture|input)/|src-tauri/|assets/|\.github/workflows/(ci|release)\.yml$)'
-          fi
-
-          if grep -qE "$MACOS_RE" <<< "$CHANGED"; then
-            echo "macos=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "macos=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check workspace and Tauri version match
@@ -137,36 +123,3 @@ jobs:
 
       - name: Test (cross-platform crates)
         run: cargo test --locked -p gemdive-acp -p gemdive-core -p gemdive-gemini
-
-  check-macos:
-    needs: check-ui
-    if: needs.check-ui.outputs.macos == 'true' && github.event.pull_request.draft != true
-    # Keep the self-hosted Mac mini runner strictly for release tags (release.yml).
-    # All PR, main-push, and manual CI runs use ephemeral GitHub-hosted macos-15.
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Build UI (for Tauri frontendDist)
-        run: npm --prefix ui ci --ignore-scripts && npm --prefix ui run build
-
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test --locked --workspace
