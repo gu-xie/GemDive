@@ -2,6 +2,26 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.11]
+
+### Do-mode latency and responsiveness
+- Switched the default Gemini Live 1 thinking depth to **Minimal** (keeping Duplex 1 on **Low**) and added **Minimal** to **Settings → Voice & AI** for substantially faster tool calls on single-step actions.
+- Replaced the full-frame RGBA clone and `DynamicImage` resize with a zero-clone fixed-point bilinear RGBA→RGB8 downscaler, per-frame `OnceLock` JPEG and content-hash caches, zero-clone target cropping, `1024 px` long edge at quality `72`, and a `450 ms` frame reuse TTL. Gated background warm capture (`350 ms`) on an active Live connection.
+- Made routine gestures (`key_chord`, `scroll`, `type_text`, `move`, `wait`) return immediately with an asynchronous background frame refresh instead of blocking on pre/post captures or pausing when a screen edge or blocked tile does not move. Non-consent clicks take a single post-action capture; consent-gated actions and explicit `target` patches keep strict pre/post pixel verification. Moved SQLite checkpoint writes after `ActionVerified`.
+- Split permission checks into single-purpose Accessibility and Screen Recording calls to avoid querying microphone TCC IPC on every step, shortened the single-point Accessibility probe timeout to `80 ms`, tightened visible cursor glide (`60–140 ms`) and click/type delays, set `MOUSE_EVENT_CLICK_STATE` on double-click, attached coordinates to scroll events, and added `home`, `end`, `pageup`, `pagedown`, `forwarddelete`, and punctuation keycodes.
+- Reused a shared HTTP client with `TCP_NODELAY` and enabled `disable_nagle` on the Live WebSocket.
+- Added a **Dispatch** latency card (alongside encode timings in `tool_call` details) under **Settings → Telemetry**.
+
+### Dual-screen awareness and voice mode switching
+- Added multi-display enumeration and capture using Quartz `CGDisplayBounds` (with `screencapture -R` fallback), the `switch_screen` tool, optional `display` parameters on `request_step` and `preview_target`, display lists in `get_status`, and connect-time monitor layout context.
+- Kept the transparent overlay pinned to the active display so macOS *Displays have separate Spaces* no longer clips the cursor or glow on a second monitor, warped the cursor cleanly across display boundaries during glides, added optional `x`/`y` (and auto-centering) to `scroll`, fixed secondary-display crop offsets, and updated Watch mode to follow your pointer when crossing displays.
+- Added the `set_mode` tool and expanded explicit local mode-switch phrases so Talk/Watch/Do switching works reliably by voice, and tinted the active display border purple in Do mode.
+- Tightened silence rules and added `silent: true` to successful tool results so Gem avoids verbal confirmations (`"Going up."`, `"Done."`, `"Okay."`) unless asked a question or blocked.
+
+### Menu bar and onboarding
+- Replaced the collapsible **Advanced** toggle in the macOS menu bar popover with a consistent static layout, removed the hardcoded `512 px` resize on open, and re-synced height on focus.
+- Prevented the onboarding Step 3 voice spotlight card from collapsing vertically and increased the onboarding window height to `600×670`.
+
 ## [0.1.10]
 
 ### Modes, cursor, and voice
