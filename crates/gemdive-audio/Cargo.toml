@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 cpal = "0.15"
-gemdive-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+aec3 = "0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "0.11.3", default-features = false, features = ["audio_unit", "core_audio"] }

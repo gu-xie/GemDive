@@ -12,9 +12,11 @@
           <span class="mono brief-tag" id="briefTag">Review plan</span>
           <div class="brief-actions">
             <button class="brief-cancel" id="briefCancelBtn" type="button">Cancel</button>
-            <button class="brief-approve" id="briefApproveBtn" type="button">Approve &amp; run</button>
+            <button class="brief-approve" id="briefApproveBtn" type="button">Approve once</button>
+            <button class="brief-approve" id="sessionApproveBtn" type="button" hidden>Approve for session</button>
           </div>
         </div>
+        <p class="scope-note" id="sessionNote" hidden><span id="planTip">Say “I approve” or “Approve for this session”. </span>Session approval covers routine tasks in these apps. Sending, paying and deleting still need review.</p>
         <p class="brief-goal" id="briefGoal"></p>
         <dl class="brief-meta">
           <div>
@@ -32,12 +34,19 @@
         </dl>
       </section>
 
+      <div class="captions" id="captions" role="log" aria-label="Live captions" hidden></div>
+
+      <div class="voice-tip" id="voiceTip" role="status" hidden>
+        <strong>Try saying</strong>
+        <span id="voiceExamples"></span>
+      </div>
+
       <form class="typed-bar" id="typedBar" hidden>
         <input
           id="typedInput"
           type="text"
           autocomplete="off"
-          placeholder="Type a command or correction (e.g. scroll down, wait, use TextEdit)…"
+          placeholder="Ask Gem or type a correction…"
           aria-label="Typed command or correction"
         />
         <button class="typed-send" type="submit">Send</button>

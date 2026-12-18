@@ -1,14 +1,16 @@
 //! Audio capture, playback, resampling, and local energy-based VAD for
 //! Gemini Live (`16 kHz` PCM in, `24 kHz` PCM out, `20 ms` frames).
 
+mod echo;
+use echo::{Block, Echo};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use gemdive_core::StopLatch;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -147,7 +149,7 @@ impl EnergyVad {
 
     /// Playback-aware variant that raises the onset threshold proportionally
     /// above `playback_rms` so Gemini's own speaker output does not false-trigger
-    /// `SpeechOnset`, while louder user barge-in still trips the gate.
+    /// local ducking, while louder user speech still lowers playback volume.
     pub fn process_with_echo_floor(&mut self, samples: &[f32], playback_rms: f32) -> bool {
         if samples.is_empty() {
             return false;
@@ -286,17 +288,64 @@ impl PlaybackQueue {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Route {
+    id: Option<u32>,
+    rate: u32,
+    channels: u16,
+    format: SampleFormat,
+}
+
+fn route_changed(previous: &[Option<Route>; 2], current: &[Option<Route>; 2]) -> bool {
+    previous != current
+}
+
+fn default_route(input: bool) -> Option<Route> {
+    let host = cpal::default_host();
+    let cfg = if input {
+        host.default_input_device()?.default_input_config().ok()?
+    } else {
+        host.default_output_device()?.default_output_config().ok()?
+    };
+    #[cfg(target_os = "macos")]
+    let id = coreaudio::audio_unit::macos_helpers::get_default_device_id(input);
+    #[cfg(not(target_os = "macos"))]
+    let id = None;
+    Some(Route {
+        id,
+        rate: cfg.sample_rate().0,
+        channels: cfg.channels(),
+        format: cfg.sample_format(),
+    })
+}
+
 /// Live CoreAudio capture & playback streams. Dropping stops both streams.
 /// Wrapped in a `!Send` holder when kept on the audio thread; `PlaybackQueue`
 /// is freely cloneable and `Send + Sync`.
 pub struct AudioStreams {
+    routes: [Option<Route>; 2],
+    failed: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
     input: Option<Stream>,
     output: Option<Stream>,
     input_desc: String,
     output_desc: String,
 }
 
+impl Drop for AudioStreams {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
 impl AudioStreams {
+    pub fn needs_reopen(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+            || route_changed(&self.routes, &[default_route(true), default_route(false)])
+            || (self.input.is_none() && self.routes[0].is_some())
+            || (self.output.is_none() && self.routes[1].is_some())
+    }
+
     pub fn has_input(&self) -> bool {
         self.input.is_some()
     }
@@ -382,19 +431,60 @@ pub fn play_test_chime(volume: f32) -> Result<String, String> {
 }
 
 /// Opens the default macOS input/output streams if available.
-/// On local speech onset while `latch.is_open()`, immediately trips `latch`
-/// and invokes `on_onset(new_epoch)`.
-pub fn start_streams<F>(
-    latch: StopLatch,
-    mic_tx: mpsc::Sender<Vec<u8>>,
-    playback: PlaybackQueue,
-    on_onset: F,
-) -> AudioStreams
-where
-    F: Fn(u64) + Send + Sync + 'static,
-{
+/// Speaking ducks playback. Only explicit commands can pause a task by voice.
+pub fn start_streams(mic_tx: mpsc::Sender<Vec<u8>>, playback: PlaybackQueue) -> AudioStreams {
     let host = cpal::default_host();
-    let on_onset = Arc::new(on_onset);
+    let (tx, rx) = sync_channel::<Block>(32);
+    let failed = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicBool::new(false));
+    let worker_stop = stopped.clone();
+    let worker_error = failed.clone();
+    let pb = playback.clone();
+    let input_route = default_route(true);
+    playback.set_ducked(false);
+    let worker = std::thread::Builder::new()
+        .name("gemdive-echo".into())
+        .spawn(move || {
+            let mut vad = EnergyVad::default();
+            let mut pending = Vec::with_capacity(INPUT_FRAME_SAMPLES);
+            let mut process = || -> Result<(), String> {
+                let mut echo = Echo::new()?;
+                while let Ok(block) = rx.recv() {
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    echo.process(block, |clean| {
+                        if worker_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if vad.process(clean) {
+                            pb.set_ducked(true);
+                        } else if !vad.is_speaking() {
+                            pb.set_ducked(false);
+                        }
+                        pending.extend_from_slice(clean);
+                        if pending.len() == INPUT_FRAME_SAMPLES {
+                            let pcm = resample_f32_to_pcm16le(
+                                &pending,
+                                INPUT_SAMPLE_RATE,
+                                INPUT_SAMPLE_RATE,
+                            );
+                            let _ = mic_tx.try_send(pcm);
+                            pending.clear();
+                        }
+                    })?;
+                }
+                Ok(())
+            };
+            if let Err(err) = process() {
+                warn!(%err, "echo processing failed");
+                worker_error.store(true, Ordering::Release);
+            }
+        });
+    if worker.is_err() {
+        failed.store(true, Ordering::Release);
+    }
+    let render = tx.clone();
 
     let mut input_desc = "none".to_string();
     let input = host.default_input_device().and_then(|dev| {
@@ -405,32 +495,18 @@ where
         let from_hz = supported.sample_rate().0;
         input_desc = format!("{name} ({fmt:?}, {from_hz}Hz, {channels}ch)");
         let config: StreamConfig = supported.into();
-        let vad = Arc::new(Mutex::new(EnergyVad::default()));
-        let latch_cb = latch.clone();
-        let onset_cb = Arc::clone(&on_onset);
-        let pb_for_in = playback.clone();
-        let tx = mic_tx.clone();
-
-        let err_fn = |err| warn!(%err, "audio input stream error");
+        let input_error = failed.clone();
+        let err_fn = move |err| {
+            input_error.store(true, Ordering::Release);
+            warn!(%err, "audio input stream error");
+        };
         let stream = match fmt {
             SampleFormat::F32 => dev
                 .build_input_stream(
                     &config,
                     move |data: &[f32], _| {
                         let mono: Vec<f32> = data.iter().step_by(channels.max(1)).copied().collect();
-                        let echo_rms = pb_for_in.recent_rms();
-                        if let Ok(mut v) = vad.lock() {
-                            let onset = v.process_with_echo_floor(&mono, echo_rms);
-                            if onset && latch_cb.is_open() {
-                                pb_for_in.set_ducked(true);
-                                let epoch = latch_cb.trip();
-                                onset_cb(epoch);
-                            } else if !v.is_speaking() {
-                                pb_for_in.set_ducked(false);
-                            }
-                        }
-                        let pcm = resample_f32_to_pcm16le(&mono, from_hz, INPUT_SAMPLE_RATE);
-                        let _ = tx.try_send(pcm);
+                        let _ = tx.try_send(Block::Capture(mono, from_hz));
                     },
                     err_fn,
                     None,
@@ -445,19 +521,7 @@ where
                             .step_by(channels.max(1))
                             .map(|&s| s as f32 / i16::MAX as f32)
                             .collect();
-                        let echo_rms = pb_for_in.recent_rms();
-                        if let Ok(mut v) = vad.lock() {
-                            let onset = v.process_with_echo_floor(&mono, echo_rms);
-                            if onset && latch_cb.is_open() {
-                                pb_for_in.set_ducked(true);
-                                let epoch = latch_cb.trip();
-                                onset_cb(epoch);
-                            } else if !v.is_speaking() {
-                                pb_for_in.set_ducked(false);
-                            }
-                        }
-                        let pcm = resample_f32_to_pcm16le(&mono, from_hz, INPUT_SAMPLE_RATE);
-                        let _ = tx.try_send(pcm);
+                        let _ = tx.try_send(Block::Capture(mono, from_hz));
                     },
                     err_fn,
                     None,
@@ -472,8 +536,12 @@ where
         Some(stream)
     });
 
-    let (output, output_desc) = start_output(&playback);
+    let output_route = default_route(false);
+    let (output, output_desc) = start_output(&playback, Some(render), failed.clone());
     AudioStreams {
+        routes: [input_route, output_route],
+        stopped,
+        failed,
         input,
         output,
         input_desc,
@@ -482,7 +550,11 @@ where
 }
 
 // The onboarding check uses the normal speaker path without opening the mic.
-fn start_output(playback: &PlaybackQueue) -> (Option<Stream>, String) {
+fn start_output(
+    playback: &PlaybackQueue,
+    render: Option<SyncSender<Block>>,
+    failed: Arc<AtomicBool>,
+) -> (Option<Stream>, String) {
     let host = cpal::default_host();
     let mut output_desc = "none".to_string();
     let output = host.default_output_device().and_then(|dev| {
@@ -494,26 +566,33 @@ fn start_output(playback: &PlaybackQueue) -> (Option<Stream>, String) {
         output_desc = format!("{name} ({fmt:?}, {to_hz}Hz, {channels}ch)");
         let config: StreamConfig = supported.into();
         let pb = playback.clone();
-        let err_fn = |err| warn!(%err, "audio output stream error");
+        let err_fn = move |err| {
+            failed.store(true, Ordering::Release);
+            warn!(%err, "audio output stream error");
+        };
+        // Feed exactly what reaches the output, including gain, ducking and silence.
+        let fill = move |frames: usize| {
+            let count = (frames * OUTPUT_SAMPLE_RATE as usize).div_ceil(to_hz as usize);
+            let samples = pb.pop_samples(count);
+            let mut mono = resample_i16_to_f32(&samples, OUTPUT_SAMPLE_RATE, to_hz);
+            mono.resize(frames, 0.);
+            let gain = pb.gain();
+            for v in &mut mono {
+                *v *= gain;
+            }
+            if let Some(tx) = &render {
+                let _ = tx.try_send(Block::Render(mono.clone(), to_hz));
+            }
+            mono
+        };
         let stream = match fmt {
             SampleFormat::F32 => dev
                 .build_output_stream(
                     &config,
                     move |data: &mut [f32], _| {
-                        let frames = data.len() / channels.max(1);
-                        let needed_24k =
-                            ((frames as f64) * OUTPUT_SAMPLE_RATE as f64 / to_hz as f64).ceil()
-                                as usize;
-                        let samples = pb.pop_samples(needed_24k);
-                        if samples.is_empty() {
-                            data.fill(0.0);
-                            return;
-                        }
-                        let mono = resample_i16_to_f32(&samples, OUTPUT_SAMPLE_RATE, to_hz);
-                        let gain = pb.gain();
-                        for (i, frame) in data.chunks_mut(channels.max(1)).enumerate() {
-                            let v = mono.get(i).copied().unwrap_or(0.0) * gain;
-                            frame.fill(v);
+                        let mono = fill(data.len() / channels.max(1));
+                        for (frame, sample) in data.chunks_exact_mut(channels.max(1)).zip(mono) {
+                            frame.fill(sample);
                         }
                     },
                     err_fn,
@@ -524,22 +603,9 @@ fn start_output(playback: &PlaybackQueue) -> (Option<Stream>, String) {
                 .build_output_stream(
                     &config,
                     move |data: &mut [i16], _| {
-                        let frames = data.len() / channels.max(1);
-                        let needed_24k =
-                            ((frames as f64) * OUTPUT_SAMPLE_RATE as f64 / to_hz as f64).ceil()
-                                as usize;
-                        let samples = pb.pop_samples(needed_24k);
-                        if samples.is_empty() {
-                            data.fill(0);
-                            return;
-                        }
-                        let mono = resample_i16_to_f32(&samples, OUTPUT_SAMPLE_RATE, to_hz);
-                        let gain = pb.gain();
-                        for (i, frame) in data.chunks_mut(channels.max(1)).enumerate() {
-                            let v = (mono.get(i).copied().unwrap_or(0.0) * gain * i16::MAX as f32)
-                                .clamp(i16::MIN as f32, i16::MAX as f32)
-                                as i16;
-                            frame.fill(v);
+                        let mono = fill(data.len() / channels.max(1));
+                        for (frame, sample) in data.chunks_exact_mut(channels.max(1)).zip(mono) {
+                            frame.fill((sample * i16::MAX as f32) as i16);
                         }
                     },
                     err_fn,
@@ -561,7 +627,7 @@ fn start_output(playback: &PlaybackQueue) -> (Option<Stream>, String) {
 pub fn play_greeting(pcm: &[u8], volume: f32, cancelled: impl Fn() -> bool) -> Result<(), String> {
     let queue = PlaybackQueue::new();
     queue.set_volume(volume);
-    let (stream, desc) = start_output(&queue);
+    let (stream, desc) = start_output(&queue, None, Arc::new(AtomicBool::new(false)));
     let _stream = stream.ok_or_else(|| format!("Cannot open audio output ({desc})"))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     let mut chunks = pcm.chunks(OUTPUT_SAMPLE_RATE as usize * 2).peekable();
@@ -587,6 +653,32 @@ pub fn play_greeting(pcm: &[u8], volume: f32, cancelled: impl Fn() -> bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_headset_handoff_and_bluetooth_profile_changes() {
+        let speaker = Route {
+            id: Some(1),
+            rate: 48000,
+            channels: 2,
+            format: SampleFormat::F32,
+        };
+        let headphones = Route {
+            id: Some(2),
+            ..speaker.clone()
+        };
+        let hands_free = Route {
+            rate: 16000,
+            channels: 1,
+            ..headphones.clone()
+        };
+        let initial = [None, Some(speaker)];
+        let paired = [None, Some(headphones)];
+        let call = [Some(hands_free.clone()), Some(hands_free)];
+        assert!(!route_changed(&paired, &paired));
+        assert!(route_changed(&initial, &paired));
+        assert!(route_changed(&paired, &call));
+        assert!(route_changed(&call, &initial));
+    }
 
     #[test]
     #[ignore = "requires a default audio output device"]

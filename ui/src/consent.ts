@@ -1,5 +1,6 @@
 import "./consent.css";
 import markSvg from "@brand/svg/gemdive-mark.svg";
+import { createVoiceTipTracker } from "./voiceTips";
 import { bridge, subscribeSnapshot } from "./bridge";
 import type { ApprovalChannel, ConsentRequest, TaskSnapshot } from "./types";
 
@@ -53,9 +54,12 @@ function clearSheet(): void {
   cropPreview.removeAttribute("src");
 }
 
+const showVoiceTip = createVoiceTipTracker();
+
 function render(snap: TaskSnapshot): void {
   const next = snap.pendingConsent;
   if (!next) {
+    showVoiceTip("");
     clearSheet();
     return;
   }
@@ -75,9 +79,11 @@ function render(snap: TaskSnapshot): void {
     cropPreview.removeAttribute("src");
   }
   sheetSummary.textContent = next.summary;
-  sheetRule.textContent = next.voiceAllowed
-    ? "Say “Allow” or click · re-checks pixel patch before click"
-    : "Click or ⌘↩ required · voice approval disabled for payments and deletions";
+  const canSpeak = next.voiceAllowed && effect === "send" && snap.liveConnected &&
+    !snap.standby && !snap.liveConnecting && snap.permissions.microphone;
+  sheetRule.textContent = canSpeak
+    ? "Say “Approve send” or click Allow once."
+    : "Click or press ⌘↩ to approve. Voice approval is unavailable.";
 
   const isDanger = effect === "pay" || effect === "delete";
   allowBtn.textContent =

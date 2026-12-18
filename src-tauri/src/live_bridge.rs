@@ -11,7 +11,7 @@ use gemdive_gemini::live::{
     LiveConfig, LiveInbound, LiveModel, LiveOutbound, LiveSession, DEFAULT_SYSTEM_INSTRUCTION,
 };
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -260,9 +260,7 @@ impl LiveRuntime {
         let should_greet = prefs.greet_on_connect && allow_greeting;
         let mut system_instruction = DEFAULT_SYSTEM_INSTRUCTION.to_string();
         if should_greet {
-            system_instruction.push_str(
-                " Immediately greet the user aloud in one short, friendly sentence as soon as the session starts, without waiting for them to speak first.",
-            );
+            system_instruction.push_str(" Immediately say only ‘Hi, I’m Gem.’ Then listen.");
         }
         if !prefs.system_prompt_extra.trim().is_empty() {
             system_instruction.push(' ');
@@ -323,7 +321,7 @@ impl LiveRuntime {
             }
             self.playback.push_chime(true);
             let started_at_ms = now_ms();
-            let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
+            let audio_stop = self.spawn_audio_thread(session.clone(), cancel.clone());
             self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
             slot.active = Some(ActiveSession {
                 session: session.clone(),
@@ -345,10 +343,7 @@ impl LiveRuntime {
         // Live 1 is turn-based and waits for a user turn before speaking.
         if model == LiveModel::Live1 && should_greet {
             let _ = session
-                .send(LiveOutbound::TextTurn(
-                    "Give a brief, friendly one-sentence greeting and let me know you're listening."
-                        .into(),
-                ))
+                .send(LiveOutbound::TextTurn("Say only ‘Hi, I’m Gem.’".into()))
                 .await;
         }
         Ok(session)
@@ -376,7 +371,7 @@ impl LiveRuntime {
         self.clear(&mut slot);
         let cancel = slot.reserve();
         let started_at_ms = now_ms();
-        let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
+        let audio_stop = self.spawn_audio_thread(session.clone(), cancel.clone());
         self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
         self.spawn_inbound_loop(
             model,
@@ -441,47 +436,51 @@ impl LiveRuntime {
 
     fn spawn_audio_thread(
         &self,
-        handle: &TaskHandle,
         session: LiveSession,
         cancel: CancellationToken,
     ) -> Option<std::sync::mpsc::SyncSender<()>> {
         let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<u8>>(64);
         let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let latch = handle.latch().clone();
-        let onset_handle = handle.clone();
         let playback = self.playback.clone();
         let audio_rt = self.clone();
+        let stream_cancel = cancel.clone();
 
         let _ = std::thread::Builder::new()
             .name("gemdive-audio".into())
             .spawn(move || {
-                let streams = start_streams(latch, mic_tx, playback, move |epoch| {
-                    onset_handle.send(Event::Interrupt {
-                        reason: InterruptReason::SpeechOnset,
-                        latch_epoch: Some(epoch),
-                    });
-                });
-                let desc = streams.describe();
-                info!(
-                    has_input = streams.has_input(),
-                    has_output = streams.has_output(),
-                    %desc,
-                    "audio streams initialized"
-                );
-                audio_rt.telemetry.record(
-                    "audio",
-                    format!(
-                        "Audio streams (in={}, out={})",
-                        streams.has_input(),
-                        streams.has_output()
-                    ),
-                    Some(0),
-                    streams.has_input() && streams.has_output(),
-                    Some(desc),
-                );
-                audio_rt.emit_telemetry();
-                let _ = stop_rx.recv();
-                drop(streams);
+                while !stream_cancel.is_cancelled() {
+                    let streams = start_streams(mic_tx.clone(), playback.clone());
+                    let desc = streams.describe();
+                    info!(
+                        has_input = streams.has_input(),
+                        has_output = streams.has_output(),
+                        %desc,
+                        "audio streams initialized"
+                    );
+                    audio_rt.telemetry.record(
+                        "audio",
+                        format!(
+                            "Audio streams (in={}, out={})",
+                            streams.has_input(),
+                            streams.has_output()
+                        ),
+                        Some(0),
+                        streams.has_input() && streams.has_output(),
+                        Some(desc),
+                    );
+                    audio_rt.emit_telemetry();
+                    loop {
+                        match stop_rx.recv_timeout(Duration::from_millis(500)) {
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                if streams.needs_reopen() =>
+                            {
+                                break
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            _ => return,
+                        }
+                    }
+                }
             });
 
         let is_duplex = session.model() == LiveModel::Duplex1;
@@ -581,6 +580,7 @@ impl LiveRuntime {
         tokio::spawn(async move {
             let mut usage_tick = tokio::time::interval(Duration::from_secs(10));
             let mut raw_event_count: usize = 0;
+            let mut voice_target = None;
             loop {
                 tokio::select! {
                     biased;
@@ -609,14 +609,26 @@ impl LiveRuntime {
                             LiveInbound::Interrupted => {
                                 runtime.flush_audio();
                             }
+                            LiveInbound::UserSpeechStarted => {
+                                voice_target = Some(VoiceTarget::from_snapshot(&handle.snapshot()));
+                            }
                             LiveInbound::UserTranscript { text, is_final } => {
+                                let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if cancel.is_cancelled() { break; }
+                                voice_target.get_or_insert_with(|| VoiceTarget::from_snapshot(&handle.snapshot()));
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
                                 if is_final {
                                     runtime.telemetry.mark_turn_start();
+                                    let target = voice_target.take().unwrap_or(VoiceTarget::None);
                                     if let Some(LocalCommand::Interrupt(reason)) =
                                         gemdive_core::parse_local_command(&text)
                                     {
                                         handle.interrupt_now(reason);
+                                    } else if let Some(event) = target.command(&text, now_ms()) {
+                                        if let Event::ConsentDecision { now_ms, .. } = &event {
+                                            runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
+                                        }
+                                        handle.send(event);
                                     }
                                 }
                             }
@@ -628,7 +640,7 @@ impl LiveRuntime {
                                 {
                                     runtime.emit_telemetry();
                                 }
-                                handle.send(Event::SetTranscript(Some(text)));
+                                handle.send(Event::SetTranscript(Some(format!("Gem: {text}"))));
                             }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let t_tool = now_ms();
@@ -647,12 +659,30 @@ impl LiveRuntime {
                                     None,
                                 );
                                 runtime.emit_telemetry();
-                                session.try_send(LiveOutbound::ToolResult {
-                                    call_id,
-                                    name,
-                                    output: out,
-                                    is_error,
-                                });
+                                if let Some(revision) = out["submitted_revision"].as_u64() {
+                                    // Complete the tool call after approval, without blocking audio,
+                                    // transcripts or spoken stop commands while the user reviews.
+                                    let session = session.clone();
+                                    let cancel = cancel.clone();
+                                    let snapshots = handle.subscribe();
+                                    tokio::spawn(async move {
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => (),
+                                            output = approval_result(snapshots, revision) => {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session.send(LiveOutbound::ToolResult {
+                                                        call_id, name, is_error: output.get("error").is_some(), output,
+                                                    }).await;
+                                                }
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    session.try_send(LiveOutbound::ToolResult {
+                                        call_id, name, output: out, is_error,
+                                    });
+                                }
                             }
                             LiveInbound::RequiresReconnection { interaction_id } => {
                                 // Freeze work without restoring execution grants;
@@ -745,7 +775,7 @@ impl LiveRuntime {
 // Send only digital silence to Duplex. No device input, screen capture or
 // desktop tools run during the test. Close before playing the buffered reply.
 async fn fetch_greeting(mut cfg: LiveConfig, owner: &CancellationToken) -> Result<Vec<u8>, String> {
-    cfg.system_instruction = "Immediately say only 'Hello, I am GemDive' aloud, then wait.".into();
+    cfg.system_instruction = "Immediately say only 'Hello, I am Gem' aloud, then wait.".into();
     let model = cfg.model;
     let (session, mut inbound) = tokio::select! {
         _ = owner.cancelled() => return Err("Voice test cancelled".into()),
@@ -795,6 +825,80 @@ async fn fetch_greeting(mut cfg: LiveConfig, owner: &CancellationToken) -> Resul
     })?
 }
 
+// Bind positive commands to what was visible when speech began. The reducer
+// checks the revision, epoch or consent ID again at execution time.
+enum VoiceTarget {
+    Plan(u64),
+    Paused(u64),
+    Send(String),
+    None,
+}
+
+impl VoiceTarget {
+    fn from_snapshot(snap: &gemdive_core::TaskSnapshot) -> Self {
+        if snap.standby {
+            return Self::None;
+        }
+        if let Some(request) = &snap.pending_consent {
+            return if request.voice_allowed && request.proposal.effect == EffectKind::Send {
+                Self::Send(request.id.clone())
+            } else {
+                Self::None
+            };
+        }
+        match snap.phase {
+            TaskPhase::Ready if snap.mode == Mode::Do && snap.active_brief.is_some() => {
+                Self::Plan(snap.revision)
+            }
+            TaskPhase::Paused => Self::Paused(snap.epoch),
+            _ => Self::None,
+        }
+    }
+
+    fn command(self, text: &str, now_ms: u64) -> Option<Event> {
+        use gemdive_core::local_cmd::{voice_control, VoiceControl};
+        match (self, voice_control(text)?) {
+            (Self::Plan(revision), VoiceControl::ApproveOnce) => {
+                Some(Event::ApproveBrief { revision })
+            }
+            (Self::Plan(revision), VoiceControl::ApproveSession) => {
+                Some(Event::ApproveSession { revision })
+            }
+            (Self::Paused(epoch), VoiceControl::Resume) => Some(Event::ResumeAt { epoch }),
+            (Self::Send(request_id), VoiceControl::ApproveSend) => Some(Event::ConsentDecision {
+                request_id,
+                approved: true,
+                channel: gemdive_core::ApprovalChannel::Voice,
+                now_ms,
+            }),
+            _ => None,
+        }
+    }
+}
+
+async fn approval_result(
+    mut snapshots: tokio::sync::watch::Receiver<gemdive_core::TaskSnapshot>,
+    revision: u64,
+) -> Value {
+    let result = snapshots
+        .wait_for(|s| {
+            s.standby
+                || s.phase == TaskPhase::Paused
+                || s.revision > revision
+                || (s.revision == revision && s.phase != TaskPhase::Ready)
+        })
+        .await;
+    match result {
+        Ok(s) if s.revision == revision && s.gate_open && !s.standby => json!({
+            "ok": true, "revision": revision, "session_approved": s.session_approved,
+            "gate_open": true, "next": "Use request_step for the approved task"
+        }),
+        _ => {
+            json!({"ok":false, "error":"Task is no longer active or desktop input is unavailable"})
+        }
+    }
+}
+
 fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
     let snap = handle.snapshot();
     match name {
@@ -805,12 +909,9 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             "epoch": snap.epoch,
             "revision": snap.revision,
             "gate_open": snap.gate_open,
+            "session_approved": snap.session_approved,
             "completed_steps": snap.completed_steps,
         }),
-        "request_pause" => {
-            handle.interrupt_now(InterruptReason::PauseButton);
-            json!({ "ok": true, "paused": true })
-        }
         "preview_target" => {
             let label = args
                 .get("label")
@@ -836,6 +937,13 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             json!({ "ok": true })
         }
         "propose_task" | "revise_task" => {
+            if snap.standby
+                || snap.phase == TaskPhase::Paused
+                || (snap.phase == TaskPhase::Ready && name != "revise_task")
+                || snap.pending_consent.is_some()
+            {
+                return json!({"ok":false,"error":"Wait for the user to resume or finish the current review"});
+            }
             let goal = args
                 .get("goal")
                 .and_then(Value::as_str)
@@ -872,7 +980,7 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             } else {
                 handle.send(Event::ReviseTask { brief });
             }
-            json!({ "ok": true, "awaiting_user_approval": true })
+            json!({ "ok": true, "submitted_revision": snap.revision + 1 })
         }
         "request_step" => {
             let Some(brief) = snap
@@ -932,6 +1040,63 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_controls_require_a_matching_review_or_pause() {
+        assert_eq!(
+            VoiceTarget::Plan(4).command("Gem, I approve.", 0),
+            Some(Event::ApproveBrief { revision: 4 })
+        );
+        assert_eq!(
+            VoiceTarget::Plan(4).command("Approve for this session", 0),
+            Some(Event::ApproveSession { revision: 4 })
+        );
+        assert_eq!(
+            VoiceTarget::Paused(8).command("Hey Gem, resume!", 0),
+            Some(Event::ResumeAt { epoch: 8 })
+        );
+        for phrase in [
+            "I don't approve",
+            "do I approve",
+            "They said I approve",
+            "resume",
+            "yes",
+        ] {
+            assert!(VoiceTarget::Plan(4).command(phrase, 0).is_none());
+        }
+        assert!(VoiceTarget::None.command("I approve", 0).is_none());
+        assert!(VoiceTarget::Send("x".into())
+            .command("I approve", 0)
+            .is_none());
+        assert!(matches!(
+            VoiceTarget::Send("x".into()).command("approve send", 5),
+            Some(Event::ConsentDecision {
+                channel: gemdive_core::ApprovalChannel::Voice,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn task_tool_waits_for_approval_and_rejects_superseded_revisions() {
+        let mut snap = gemdive_core::TaskEngine::default().snapshot();
+        snap.standby = false;
+        snap.phase = TaskPhase::Ready;
+        snap.revision = 1;
+        let (tx, rx) = tokio::sync::watch::channel(snap.clone());
+        let result = tokio::spawn(approval_result(rx.clone(), 1));
+        tokio::task::yield_now().await;
+        assert!(!result.is_finished());
+        snap.phase = TaskPhase::Running;
+        snap.mode = Mode::Do;
+        snap.gate_open = true;
+        snap.session_approved = true;
+        tx.send(snap.clone()).unwrap();
+        assert_eq!(result.await.unwrap()["session_approved"], true);
+        snap.revision = 2;
+        tx.send(snap).unwrap();
+        assert_eq!(approval_result(rx, 1).await["ok"], false);
+    }
 
     #[tokio::test]
     #[ignore = "requires a Gemini key and uses Live quota"]

@@ -110,6 +110,7 @@ export interface TaskSnapshot {
   completedSteps: number;
   devMode: boolean;
   activeBrief: TaskBrief | null;
+  sessionApproved: boolean;
   transcript: string | null;
   liveConnected: boolean;
   liveConnecting: boolean;

@@ -21,7 +21,7 @@ export const bridge = {
   toggleStandby: () => invoke<void>("toggle_standby"),
   pauseRun: () => invoke<void>("pause_run"),
   stopRun: () => invoke<void>("stop_run"),
-  approveBrief: (revision: number) => invoke<void>("approve_brief", { revision }),
+  approveBrief: (revision: number, session = false) => invoke<void>("approve_brief", { revision, session }),
   setDockHeight: (height: number) => invoke<void>("set_dock_height", { height }),
   setDockExpanded: (expanded: boolean) => invoke<void>("set_dock_expanded", { expanded }),
   resumeRun: () => invoke<void>("resume_run"),

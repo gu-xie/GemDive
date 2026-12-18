@@ -28,6 +28,18 @@ body {
   -webkit-backdrop-filter: blur(18px);
 }
 
+.scope-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--gd-dock-muted);
+}
+
+.brief-card {
+  max-height: 190px;
+  overflow-y: auto;
+}
+
 .brief-head {
   display: flex;
   align-items: center;
@@ -368,4 +380,42 @@ body {
   background: var(--gd-ok);
   color: var(--gd-ink);
   border-color: transparent;
+}
+
+.captions {
+  height: 84px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  padding: 10px 16px;
+  border: 1px solid var(--gd-dock-border);
+  border-radius: 14px;
+  color: var(--gd-dock-ink);
+  background: var(--gd-dock-bg);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  font-size: 14px;
+  line-height: 20px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.voice-tip {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid var(--gd-dock-border);
+  border-radius: 999px;
+  background: var(--gd-dock-bg);
+  color: var(--gd-dock-ink);
+  font-size: 13px;
+  white-space: pre;
+}
+
+.voice-tip strong {
+  color: var(--gd-accent);
+  font-size: 12px;
 }
