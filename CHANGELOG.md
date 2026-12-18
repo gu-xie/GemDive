@@ -2,7 +2,7 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
-## [Unreleased]
+## [0.1.10]
 
 ### Modes, cursor, and voice
 - Added explicit deterministic voice and typed mode switching (`talk mode`, `watch mode`, `do mode`, plus `switch to` / `go to` / `enter` / `enable` / `change to` prefixes with optional `Hey Gem` / `please`). Ambiguous sentences are ignored.
