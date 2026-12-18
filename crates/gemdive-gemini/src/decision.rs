@@ -625,6 +625,141 @@ pub async fn decide_do_route(
     parse_do_route_response(&body)
 }
 
+/// Risk tier for fast `gemini-decision-2` approval gating on `propose_task`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskRisk {
+    /// Read-only, app launching, navigation, scrolling, search, or games.
+    Safe,
+    /// External side effects, sending, paying, deleting, or permanent mutations.
+    Confirm,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRiskResult {
+    pub risk: TaskRisk,
+    pub confidence: f64,
+    pub margin: f64,
+    pub needs_approval_prob: f64,
+    pub usage: UsageDelta,
+}
+
+/// Deterministic belt-and-suspenders keyword check so goals mentioning external
+/// or irreversible actions always require explicit user approval without even
+/// calling the decision gate.
+pub fn has_sensitive_goal_keyword(goal: &str) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    let padded = format!(" {} ", lower.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>());
+    [
+        " send ",
+        " sending ",
+        " email ",
+        " pay ",
+        " payment ",
+        " buy ",
+        " purchase ",
+        " checkout ",
+        " order ",
+        " delete ",
+        " deleting ",
+        " remove ",
+        " erase ",
+        " wipe ",
+        " trash ",
+        " uninstall ",
+        " post ",
+        " publish ",
+        " tweet ",
+        " reply ",
+        " submit ",
+        " transfer ",
+        " withdraw ",
+        " password ",
+        " credential ",
+        " token ",
+        " secret ",
+        " sudo ",
+        " rm ",
+        " reset ",
+        " format ",
+        " overwrite ",
+        " share ",
+        " invite ",
+        " approve ",
+        " sign ",
+    ]
+    .iter()
+    .any(|kw| padded.contains(kw))
+}
+
+pub fn build_task_risk_payload(goal: &str, allowed_apps: &[String]) -> Value {
+    let mut criteria = Map::new();
+    criteria.insert(
+        "safe".into(),
+        json!("Read-only, launching or switching apps, opening websites/tabs, scrolling, playing games, searching, or viewing content — no external side effects, sending, paying, deleting, or permanent changes."),
+    );
+    criteria.insert(
+        "confirm".into(),
+        json!("Sending messages/emails, posting publicly, paying or buying, deleting/removing data, submitting forms, changing account/system/security settings, modifying/saving important files, or running destructive commands."),
+    );
+    let apps = if allowed_apps.is_empty() {
+        "any".to_string()
+    } else {
+        allowed_apps.join(", ")
+    };
+    json!({
+        "model": MODEL_DECISION_2,
+        "input": [{
+            "type": "text",
+            "text": format!("Proposed desktop task: {goal}\nApps: {apps}"),
+        }],
+        "questions": {
+            "risk": {
+                "type": "choice",
+                "instructions": "Is this task strictly safe/reversible ('safe'), or could it cause external, financial, destructive, or persistent changes requiring user confirmation ('confirm')?",
+                "criteria": criteria,
+            },
+            "needs_approval": {
+                "type": "noul",
+                "instructions": "Should the user explicitly approve this task before the assistant begins?",
+            }
+        }
+    })
+}
+
+pub fn parse_task_risk_response(body: &Value) -> Result<TaskRiskResult, GeminiError> {
+    let ans = body
+        .pointer("/answers/risk")
+        .ok_or_else(|| GeminiError::Protocol("missing answers.risk".into()))?;
+    let (choice_opt, confidence, scores) = parse_choice_answer(ans);
+    let margin = top_margin(choice_opt.as_deref(), &scores);
+    let risk = match choice_opt.as_deref() {
+        Some("safe") => TaskRisk::Safe,
+        _ => TaskRisk::Confirm, // fail closed
+    };
+    let needs_approval_prob = body
+        .pointer("/answers/needs_approval/noul")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0); // fail closed
+    Ok(TaskRiskResult {
+        risk,
+        confidence,
+        margin,
+        needs_approval_prob,
+        usage: parse_usage(body),
+    })
+}
+
+/// Evaluates whether a proposed Do-mode task is strictly safe/reversible enough
+/// to auto-approve (~150 ms warm, zero output tokens). Always fails closed on error.
+pub async fn decide_task_risk(
+    api_key: &str,
+    goal: &str,
+    allowed_apps: &[String],
+) -> Result<TaskRiskResult, GeminiError> {
+    let body = post_decision(api_key, &build_task_risk_payload(goal, allowed_apps)).await?;
+    parse_task_risk_response(&body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +866,34 @@ mod tests {
         assert!((parsed.confidence - 0.91).abs() < 1e-6);
         assert!((parsed.needs_planning_prob - 0.88).abs() < 1e-6);
         assert_eq!(parsed.usage.input_tokens, 42);
+    }
+
+    #[test]
+    fn task_risk_fails_closed_and_flags_sensitive_keywords() {
+        assert!(has_sensitive_goal_keyword("Send an email to Alice"));
+        assert!(has_sensitive_goal_keyword("Delete the old backups"));
+        assert!(has_sensitive_goal_keyword("Buy the headphones at checkout"));
+        assert!(!has_sensitive_goal_keyword("Open Discord"));
+        assert!(!has_sensitive_goal_keyword("Play 2048 in Chrome"));
+        assert!(!has_sensitive_goal_keyword("Scroll down and read the article"));
+
+        let safe = parse_task_risk_response(&json!({
+            "answers": {
+                "risk": { "choice": "safe", "confidence": 0.96, "probabilities": { "safe": 0.96, "confirm": 0.04 } },
+                "needs_approval": { "noul": 0.02 }
+            }
+        }))
+        .unwrap();
+        assert_eq!(safe.risk, TaskRisk::Safe);
+        assert!(safe.margin > 0.9);
+
+        // Missing noul/choice fails closed to Confirm with needs_approval_prob = 1.0.
+        let missing = parse_task_risk_response(&json!({
+            "answers": { "risk": { "choice": "unknown", "confidence": 0.2 } }
+        }))
+        .unwrap();
+        assert_eq!(missing.risk, TaskRisk::Confirm);
+        assert_eq!(missing.needs_approval_prob, 1.0);
     }
 
     #[test]

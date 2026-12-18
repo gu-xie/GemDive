@@ -392,7 +392,12 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
                 return Some(LocalCommand::SetMode(mode));
             }
             if let Some(rest) = command.strip_prefix("open ") {
-                let app = rest.trim();
+                let mut app = rest.trim();
+                for article in ["up ", "a ", "an ", "the "] {
+                    if let Some(stripped) = app.strip_prefix(article) {
+                        app = stripped.trim();
+                    }
+                }
                 if !app.is_empty() && app.len() <= 40 && app.split_whitespace().count() <= 3 {
                     return Some(LocalCommand::OpenApp(app.to_string()));
                 }
@@ -508,6 +513,14 @@ mod tests {
                 "expected hard stop for {phrase:?}"
             );
         }
+        assert_eq!(
+            parse_local_command("open a browser"),
+            Some(LocalCommand::OpenApp("browser".into()))
+        );
+        assert_eq!(
+            parse_local_command("open up Discord"),
+            Some(LocalCommand::OpenApp("discord".into()))
+        );
         for phrase in [
             "keep going",
             "Gem, continue",

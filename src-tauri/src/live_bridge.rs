@@ -1062,6 +1062,33 @@ impl LiveRuntime {
                                                 break;
                                             }
                                         }
+                                        Some(LocalCommand::OpenApp(app_name)) if !already_dispatched => {
+                                            let app_for_open = app_name.clone();
+                                            let rt = runtime.clone();
+                                            let c = cancel.clone();
+                                            let t_open = Instant::now();
+                                            tokio::spawn(async move {
+                                                let res = tokio::task::spawn_blocking(move || {
+                                                    crate::launch_app(&app_for_open)
+                                                })
+                                                .await;
+                                                if c.is_cancelled() {
+                                                    return;
+                                                }
+                                                if let Ok(Ok(opened)) = res {
+                                                    rt.router_suppress_until_ms
+                                                        .store(now_ms() + 2_500, Ordering::Release);
+                                                    rt.telemetry.record(
+                                                        "local_cmd",
+                                                        format!("Open: {opened}"),
+                                                        Some(t_open.elapsed().as_millis() as u64),
+                                                        true,
+                                                        Some("instant".into()),
+                                                    );
+                                                    rt.emit_telemetry();
+                                                }
+                                            });
+                                        }
                                         Some(LocalCommand::SetMode(mode)) => {
                                             if mode == Mode::Do {
                                                 runtime.set_do_mode_silent(true);
@@ -1225,20 +1252,98 @@ impl LiveRuntime {
                                     )
                                 };
                                 match outcome {
-                                    ToolOutcome::WaitApproval { revision } => {
+                                    ToolOutcome::WaitApproval { revision, auto_gate } => {
                                         // Complete the tool call after approval, without blocking audio,
                                         // transcripts or spoken stop commands while the user reviews.
+                                        // For non-sensitive proposals, also run a ~150 ms Decision 2
+                                        // risk gate in parallel to auto-approve strictly safe tasks.
                                         let session = session.clone();
                                         let cancel = cancel.clone();
                                         let runtime = runtime.clone();
+                                        let handle = handle.clone();
+                                        let key = api_key.clone();
                                         let snapshots = handle.subscribe();
+                                        if let Some((goal, allowed_apps)) = auto_gate {
+                                            let gate_rt = runtime.clone();
+                                            let gate_handle = handle.clone();
+                                            let gate_cancel = cancel.clone();
+                                            tokio::spawn(async move {
+                                                let t_gate = Instant::now();
+                                                let res = tokio::select! {
+                                                    biased;
+                                                    _ = gate_cancel.cancelled() => return,
+                                                    r = gemdive_gemini::decision::decide_task_risk(&key, &goal, &allowed_apps) => r,
+                                                };
+                                                if gate_cancel.is_cancelled() {
+                                                    return;
+                                                }
+                                                let ms = t_gate.elapsed().as_millis() as u64;
+                                                match res {
+                                                    Ok(r) => {
+                                                        let _ = gate_rt.memory.record_usage(&UsageEntry {
+                                                            request_id: format!("d2g-{}", now_ms()),
+                                                            model: gemdive_gemini::MODEL_DECISION_2.into(),
+                                                            duplex_seconds: 0,
+                                                            input_tokens: r.usage.input_tokens,
+                                                            output_tokens: r.usage.output_tokens,
+                                                            recorded_at_ms: now_ms(),
+                                                        });
+                                                        let safe = r.risk == gemdive_gemini::decision::TaskRisk::Safe
+                                                            && r.confidence >= 0.70
+                                                            && r.margin >= 0.35
+                                                            && r.needs_approval_prob <= 0.25;
+                                                        let label = if safe {
+                                                            "Gate → auto-approved"
+                                                        } else {
+                                                            "Gate → ask user"
+                                                        };
+                                                        gate_rt.telemetry.record(
+                                                            "decision2",
+                                                            label,
+                                                            Some(ms),
+                                                            true,
+                                                            Some(format!(
+                                                                "conf={:.2} margin={:.2} risk={:.2}",
+                                                                r.confidence, r.margin, r.needs_approval_prob
+                                                            )),
+                                                        );
+                                                        gate_rt.emit_telemetry();
+                                                        if safe {
+                                                            let cur = gate_handle.snapshot();
+                                                            if !cur.standby
+                                                                && cur.phase == TaskPhase::Ready
+                                                                && cur.revision == revision
+                                                                && cur.permissions.accessibility
+                                                            {
+                                                                gate_rt.set_do_mode_silent(true);
+                                                                gate_handle.send(Event::ApproveBrief { revision });
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        warn!(%err, "Decision 2 approval gate failed; waiting for user");
+                                                        gate_rt.telemetry.record(
+                                                            "decision2",
+                                                            "Gate → ask user (err)",
+                                                            Some(ms),
+                                                            false,
+                                                            Some(err.to_string()),
+                                                        );
+                                                        gate_rt.emit_telemetry();
+                                                    }
+                                                }
+                                            });
+                                        }
                                         tokio::spawn(async move {
                                             tokio::select! {
                                                 biased;
                                                 _ = cancel.cancelled() => (),
-                                                output = approval_result(snapshots, revision) => {
+                                                mut output = approval_result(snapshots, revision) => {
                                                     if !cancel.is_cancelled() {
                                                         let dur = now_ms().saturating_sub(t_tool);
+                                                        if output.get("ok") == Some(&Value::Bool(true)) {
+                                                            output["silent"] = Value::Bool(true);
+                                                        }
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
                                                         runtime.telemetry.record(
@@ -1720,6 +1825,7 @@ enum ToolOutcome {
     },
     WaitApproval {
         revision: u64,
+        auto_gate: Option<(String, Vec<String>)>,
     },
     WaitStep {
         epoch: u64,
@@ -2137,6 +2243,15 @@ fn handle_tool_call(
                 prohibited,
                 success_check,
             };
+            let auto_gate = if name == "propose_task"
+                && snap.permissions.accessibility
+                && !brief.goal.trim().is_empty()
+                && !gemdive_gemini::decision::has_sensitive_goal_keyword(&brief.goal)
+            {
+                Some((brief.goal.clone(), brief.allowed_apps.clone()))
+            } else {
+                None
+            };
             if name == "propose_task" {
                 if snap.mode != Mode::Do {
                     handle.send(Event::SetMode(Mode::Do));
@@ -2145,7 +2260,7 @@ fn handle_tool_call(
             } else {
                 handle.send(Event::ReviseTask { brief });
             }
-            ToolOutcome::WaitApproval { revision }
+            ToolOutcome::WaitApproval { revision, auto_gate }
         }
         "request_step" => {
             if snap.pending_consent.is_some() {
