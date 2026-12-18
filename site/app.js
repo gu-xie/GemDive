@@ -1,5 +1,61 @@
 (() => {
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const systemDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  const themeToggle = document.getElementById("themeToggle");
+  const THEME_STORAGE_KEY = "gemdive-theme";
+
+  function isDarkTheme() {
+    const explicit = document.documentElement.dataset.theme;
+    if (explicit === "dark") return true;
+    if (explicit === "light") return false;
+    return systemDarkQuery.matches;
+  }
+
+  function syncThemeUI() {
+    if (!themeToggle) return;
+    const dark = isDarkTheme();
+    const label = dark ? "Switch to light mode" : "Switch to dark mode";
+    themeToggle.setAttribute("aria-label", label);
+    themeToggle.setAttribute("title", label);
+  }
+
+  function setTheme(next) {
+    const systemTheme = systemDarkQuery.matches ? "dark" : "light";
+    if (next === systemTheme) {
+      delete document.documentElement.dataset.theme;
+      try {
+        localStorage.removeItem(THEME_STORAGE_KEY);
+      } catch {}
+    } else {
+      document.documentElement.dataset.theme = next;
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {}
+    }
+    syncThemeUI();
+    if (typeof drawSignal === "function") drawSignal(lastSignalTime);
+  }
+
+  if (themeToggle) {
+    themeToggle.addEventListener("click", () => {
+      setTheme(isDarkTheme() ? "light" : "dark");
+    });
+  }
+
+  systemDarkQuery.addEventListener("change", () => {
+    const explicit = document.documentElement.dataset.theme;
+    const systemTheme = systemDarkQuery.matches ? "dark" : "light";
+    if (explicit === systemTheme) {
+      delete document.documentElement.dataset.theme;
+      try {
+        localStorage.removeItem(THEME_STORAGE_KEY);
+      } catch {}
+    }
+    syncThemeUI();
+    if (typeof drawSignal === "function") drawSignal(lastSignalTime);
+  });
+
+  syncThemeUI();
 
   /* ==================== Interactive Desktop Stage ==================== */
   const desktop = document.getElementById("desktop");
@@ -409,18 +465,21 @@
   const signal = document.getElementById("signal");
   const ctx = signal.getContext("2d");
   let frame;
+  let lastSignalTime = 0;
   function drawSignal(time) {
+    lastSignalTime = time;
     const w = signal.width;
     const h = signal.height;
     ctx.clearRect(0, 0, w, h);
+    const dark = isDarkTheme();
     const ink = ctx.createLinearGradient(0, 0, w, 0);
     ink.addColorStop(0, "transparent");
-    ink.addColorStop(.32, "#237aff");
-    ink.addColorStop(.55, "#05badf");
-    ink.addColorStop(.8, "#4751ff");
+    ink.addColorStop(.32, dark ? "#3b82f6" : "#237aff");
+    ink.addColorStop(.55, dark ? "#43f0f7" : "#05badf");
+    ink.addColorStop(.8, dark ? "#6366f1" : "#4751ff");
     ink.addColorStop(1, "transparent");
     ctx.strokeStyle = ink;
-    ctx.globalAlpha = .36;
+    ctx.globalAlpha = dark ? .46 : .36;
     ctx.lineWidth = w / 1050;
     for (let i = 0; i < 38; i++) {
       ctx.beginPath();
