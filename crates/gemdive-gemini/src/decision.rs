@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::{GeminiError, UsageDelta, MODEL_DECISION_2};
 
@@ -15,6 +16,45 @@ pub const DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1bet
 pub const DEFAULT_MIN_MARGIN: f64 = 0.25;
 pub const DEFAULT_MIN_CONFIDENCE: f64 = 0.65;
 pub const DEFAULT_BLOCKED_THRESHOLD: f64 = 0.5;
+
+/// Gemini Decisions API enforces 2..=255 options per `choice` question.
+pub const MAX_CHOICE_OPTIONS: usize = 255;
+
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .timeout(Duration::from_millis(2_500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Wraps raw mono 16-bit little-endian PCM bytes in a minimal 44-byte RIFF/WAVE
+/// header so it can be sent directly to `gemini-decision-2` as `audio/wav`.
+pub fn pcm16le_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let data_len = pcm.len().min(u32::MAX as usize - 36) as u32;
+    let riff_len = 36 + data_len;
+    let byte_rate = sample_rate.saturating_mul(2);
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm[..data_len as usize]);
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +96,82 @@ pub enum Verdict {
     Uncertain,
 }
 
+fn top_margin(choice: Option<&str>, scores: &HashMap<String, f64>) -> f64 {
+    let Some(winner) = choice else {
+        return 0.0;
+    };
+    let mut sorted: Vec<(&str, f64)> = scores.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    match sorted.first() {
+        Some((top_id, top_score)) if *top_id == winner => {
+            let second = sorted.get(1).map_or(0.0, |(_, s)| *s);
+            (top_score - second).max(0.0)
+        }
+        Some(_) => 0.0,
+        None => 1.0,
+    }
+}
+
+fn parse_usage(body: &Value) -> UsageDelta {
+    let input_tokens = body
+        .pointer("/usage/total_input_tokens")
+        .or_else(|| body.pointer("/usage/input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = body
+        .pointer("/usage/total_output_tokens")
+        .or_else(|| body.pointer("/usage/output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    UsageDelta {
+        duplex_seconds: 0,
+        input_tokens,
+        output_tokens,
+    }
+}
+
+fn parse_choice_answer(val: &Value) -> (Option<String>, f64, HashMap<String, f64>) {
+    let choice = val
+        .get("choice")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let confidence = val.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+    let mut scores = HashMap::new();
+    if let Some(obj) = val
+        .get("probabilities")
+        .or_else(|| val.get("scores"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in obj {
+            if let Some(f) = v.as_f64() {
+                scores.insert(k.clone(), f);
+            }
+        }
+    }
+    (choice, confidence, scores)
+}
+
+async fn post_decision(api_key: &str, payload: &Value) -> Result<Value, GeminiError> {
+    if api_key.trim().is_empty() {
+        return Err(GeminiError::MissingApiKey);
+    }
+    let resp = shared_http_client()
+        .post(DECISIONS_URL)
+        .header("x-goog-api-key", api_key)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| GeminiError::Http(e.to_string()))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(GeminiError::Http(format!("{status}: {text}")));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| GeminiError::Protocol(e.to_string()))
+}
+
 impl DecisionResult {
     /// Applies winner-margin and blocked-view thresholds. Always fails closed.
     pub fn evaluate(&self, min_confidence: f64, min_margin: f64, blocked_threshold: f64) -> Verdict {
@@ -72,33 +188,31 @@ impl DecisionResult {
         if matches!(winner, "none" | "ambiguous") {
             return Verdict::Uncertain;
         }
-        let mut sorted: Vec<(&str, f64)> = self
-            .scores
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
-            .collect();
-        sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
-        if let Some((top_id, top_score)) = sorted.first() {
-            if *top_id != winner {
-                return Verdict::Uncertain;
-            }
-            let second = sorted.get(1).map_or(0.0, |(_, s)| *s);
-            if top_score - second < min_margin {
-                return Verdict::Uncertain;
-            }
+        if !self.scores.is_empty() && top_margin(Some(winner), &self.scores) < min_margin {
+            return Verdict::Uncertain;
         }
         Verdict::Selected(winner.to_string())
     }
 }
 
 pub fn build_decision_payload(set: &CandidateSet, marked_jpeg: &[u8]) -> Value {
-    let mut options: Vec<String> = set.controls.iter().map(|c| c.id.clone()).collect();
-    options.push("none".into());
-    options.push("ambiguous".into());
+    let mut criteria = Map::new();
+    for c in set.controls.iter().take(MAX_CHOICE_OPTIONS - 2) {
+        criteria.insert(c.id.clone(), json!(format!("{} ({})", c.label, c.context)));
+    }
+    criteria.insert(
+        "none".into(),
+        json!("None of the listed controls matches the goal."),
+    );
+    criteria.insert(
+        "ambiguous".into(),
+        json!("Multiple listed controls equally fit the goal."),
+    );
 
     let catalog = set
         .controls
         .iter()
+        .take(MAX_CHOICE_OPTIONS - 2)
         .map(|c| format!("[{}] {} ({})", c.id, c.label, c.context))
         .collect::<Vec<_>>()
         .join("\n");
@@ -119,8 +233,8 @@ pub fn build_decision_payload(set: &CandidateSet, marked_jpeg: &[u8]) -> Value {
         "questions": {
             "target": {
                 "type": "choice",
-                "instructions": "Select the control ID matching the user's goal, or 'none' if absent, or 'ambiguous' if multiple fit.",
-                "options": options,
+                "instructions": "Select the control ID matching the user's goal, 'none' if absent, or 'ambiguous' if multiple fit.",
+                "criteria": criteria,
             },
             "is_blocked": {
                 "type": "noul",
@@ -130,7 +244,10 @@ pub fn build_decision_payload(set: &CandidateSet, marked_jpeg: &[u8]) -> Value {
     })
 }
 
-pub fn parse_decision_response(set: &CandidateSet, body: &Value) -> Result<DecisionResult, GeminiError> {
+pub fn parse_decision_response(
+    set: &CandidateSet,
+    body: &Value,
+) -> Result<DecisionResult, GeminiError> {
     let target = body
         .pointer("/answers/target")
         .ok_or_else(|| GeminiError::Protocol("missing answers.target".into()))?;
@@ -138,34 +255,7 @@ pub fn parse_decision_response(set: &CandidateSet, body: &Value) -> Result<Decis
         .pointer("/answers/is_blocked/noul")
         .and_then(Value::as_f64)
         .unwrap_or(1.0); // fail closed
-    let choice = target
-        .get("choice")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let confidence = target
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let mut scores = HashMap::new();
-    if let Some(obj) = target
-        .get("probabilities")
-        .or_else(|| target.get("scores"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in obj {
-            if let Some(f) = v.as_f64() {
-                scores.insert(k.clone(), f);
-            }
-        }
-    }
-    let usage = UsageDelta {
-        duplex_seconds: 0,
-        input_tokens: body
-            .pointer("/usage/input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        output_tokens: 0,
-    };
+    let (choice, confidence, scores) = parse_choice_answer(target);
     Ok(DecisionResult {
         frame_id: set.frame_id.clone(),
         epoch: set.epoch,
@@ -174,40 +264,247 @@ pub fn parse_decision_response(set: &CandidateSet, body: &Value) -> Result<Decis
         scores,
         blocked_probability: blocked,
         confidence,
-        usage,
+        usage: parse_usage(body),
     })
 }
 
-/// Calls `POST /v1beta/decisions` with a strict timeout. Fails closed on error.
+/// Calls `POST /v1beta/decisions` with a shared keep-alive client. Fails closed on error.
 pub async fn rank_candidates(
     api_key: &str,
     set: &CandidateSet,
     marked_jpeg: &[u8],
 ) -> Result<DecisionResult, GeminiError> {
-    if api_key.trim().is_empty() {
-        return Err(GeminiError::MissingApiKey);
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(1_500))
-        .build()
-        .map_err(|e| GeminiError::Http(e.to_string()))?;
-    let resp = client
-        .post(DECISIONS_URL)
-        .header("x-goog-api-key", api_key)
-        .json(&build_decision_payload(set, marked_jpeg))
-        .send()
-        .await
-        .map_err(|e| GeminiError::Http(e.to_string()))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(GeminiError::Http(format!("{status}: {text}")));
-    }
-    let body: Value = resp
-        .json()
-        .await
-        .map_err(|e| GeminiError::Protocol(e.to_string()))?;
+    let body = post_decision(api_key, &build_decision_payload(set, marked_jpeg)).await?;
     parse_decision_response(set, &body)
+}
+
+/// Result of direct audio-to-command classification (no ASR, zero output tokens).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioCommandResult {
+    pub choice: String,
+    pub confidence: f64,
+    pub margin: f64,
+    pub is_command_prob: f64,
+    pub usage: UsageDelta,
+}
+
+pub fn build_audio_command_payload(
+    wav_bytes: &[u8],
+    controls: &[CandidateControl],
+    has_multi_display: bool,
+) -> Value {
+    let mut criteria = Map::new();
+    for (k, desc) in [
+        ("key:up", "up / go up / move up / press up arrow"),
+        ("key:down", "down / go down / move down / press down arrow"),
+        ("key:left", "left / go left / move left / press left arrow"),
+        ("key:right", "right / go right / move right / press right arrow"),
+        ("key:space", "space / press space / spacebar"),
+        ("key:enter", "enter / return / press enter"),
+        ("key:tab", "tab / next field"),
+        ("key:backspace", "backspace / delete"),
+        ("scroll:down", "scroll down / page down"),
+        ("scroll:up", "scroll up / page up"),
+        ("scroll:left", "scroll left"),
+        ("scroll:right", "scroll right"),
+        ("key:cmd+t", "new tab"),
+        ("key:cmd+w", "close tab"),
+        ("key:cmd+r", "refresh / reload"),
+        ("key:cmd+z", "undo"),
+        ("key:cmd+c", "copy"),
+        ("key:cmd+v", "paste"),
+        ("key:cmd+[", "go back / back"),
+        ("key:cmd+]", "go forward / forward"),
+        ("mode:talk", "switch to talk mode / talk mode"),
+        ("mode:watch", "switch to watch mode / watch mode"),
+        ("mode:do", "switch to do mode / do mode"),
+        ("stop", "stop / cancel / abort / halt"),
+        ("pause", "pause / wait / hold on"),
+        ("resume", "resume / continue / keep going"),
+        ("none", "none of the above, silence, noise, or general conversation"),
+    ] {
+        criteria.insert(k.into(), json!(desc));
+    }
+    if has_multi_display {
+        criteria.insert(
+            "screen:next".into(),
+            json!("switch screen / other screen / next monitor / other display"),
+        );
+    }
+    let room = MAX_CHOICE_OPTIONS.saturating_sub(criteria.len());
+    let mut catalog = String::new();
+    for c in controls.iter().take(room) {
+        let key = format!("click:{}", c.id);
+        criteria.insert(key.clone(), json!(format!("Click {} ({})", c.label, c.context)));
+        catalog.push_str(&format!("[{key}] {} ({})\n", c.label, c.context));
+    }
+
+    let mut inputs = vec![json!({
+        "type": "audio",
+        "mime_type": "audio/wav",
+        "data": B64.encode(wav_bytes),
+    })];
+    if !catalog.is_empty() {
+        inputs.push(json!({
+            "type": "text",
+            "text": format!("Visible controls in the active window:\n{catalog}"),
+        }));
+    }
+
+    json!({
+        "model": MODEL_DECISION_2,
+        "input": inputs,
+        "questions": {
+            "command": {
+                "type": "choice",
+                "instructions": "Which single desktop or mode command did the speaker explicitly issue? Pick 'none' for silence, noise, hesitation, or conversation.",
+                "criteria": criteria,
+            },
+            "is_command": {
+                "type": "noul",
+                "instructions": "Is the speaker clearly issuing a direct desktop, navigation, or mode command?",
+            }
+        }
+    })
+}
+
+/// Classifies a raw 16 kHz mono WAV utterance directly into a desktop command
+/// or visible AX control click with zero ASR and zero output tokens.
+pub async fn decide_audio_action(
+    api_key: &str,
+    wav_bytes: &[u8],
+    controls: &[CandidateControl],
+    has_multi_display: bool,
+) -> Result<AudioCommandResult, GeminiError> {
+    let payload = build_audio_command_payload(wav_bytes, controls, has_multi_display);
+    let body = post_decision(api_key, &payload).await?;
+    let cmd = body
+        .pointer("/answers/command")
+        .ok_or_else(|| GeminiError::Protocol("missing answers.command".into()))?;
+    let (choice_opt, confidence, scores) = parse_choice_answer(cmd);
+    let margin = top_margin(choice_opt.as_deref(), &scores);
+    let is_command_prob = body
+        .pointer("/answers/is_command/noul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    Ok(AudioCommandResult {
+        choice: choice_opt.unwrap_or_else(|| "none".into()),
+        confidence,
+        margin,
+        is_command_prob,
+        usage: parse_usage(&body),
+    })
+}
+
+/// Single step of a `jevdrive`-style multi-step Decision 2 navigation loop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoalStepResult {
+    pub choice: String,
+    pub confidence: f64,
+    pub margin: f64,
+    pub done_prob: f64,
+    pub blocked_prob: f64,
+    pub usage: UsageDelta,
+}
+
+pub fn build_goal_step_payload(
+    goal: &str,
+    history: &[String],
+    controls: &[CandidateControl],
+    marked_jpeg: Option<&[u8]>,
+) -> Value {
+    let mut criteria = Map::new();
+    let mut catalog = String::new();
+    for c in controls.iter().take(MAX_CHOICE_OPTIONS - 3) {
+        criteria.insert(c.id.clone(), json!(format!("Click {} ({})", c.label, c.context)));
+        catalog.push_str(&format!("[{}] {} ({})\n", c.id, c.label, c.context));
+    }
+    criteria.insert(
+        "scroll:down".into(),
+        json!("Scroll down to reveal more controls or content."),
+    );
+    criteria.insert(
+        "scroll:up".into(),
+        json!("Scroll up to reveal earlier controls or content."),
+    );
+    criteria.insert(
+        "handoff".into(),
+        json!("None of the listed options moves toward the goal, typing is required, or the goal is already reached."),
+    );
+
+    let hist = if history.is_empty() {
+        "(none yet)".to_string()
+    } else {
+        history.join(" -> ")
+    };
+    let mut inputs = Vec::new();
+    if let Some(jpeg) = marked_jpeg {
+        inputs.push(json!({
+            "type": "image",
+            "mime_type": "image/jpeg",
+            "data": B64.encode(jpeg),
+        }));
+    }
+    inputs.push(json!({
+        "type": "text",
+        "text": format!(
+            "Goal: {goal}\nActions taken so far: {hist}\nVisible controls:\n{catalog}"
+        ),
+    }));
+
+    json!({
+        "model": MODEL_DECISION_2,
+        "input": inputs,
+        "questions": {
+            "next": {
+                "type": "choice",
+                "instructions": "Which listed option is the next step toward the goal given the actions already taken and visible controls? Pick 'handoff' if unsure, if typing is needed, or if already done.",
+                "criteria": criteria,
+            },
+            "done": {
+                "type": "noul",
+                "instructions": "Has the user's goal already been reached in the current window?",
+            },
+            "is_blocked": {
+                "type": "noul",
+                "instructions": "Is a modal dialog, permission prompt, or sign-in screen blocking progress?",
+            }
+        }
+    })
+}
+
+/// Evaluates the next navigation step + completion + blocked state in a single
+/// zero-output-token `gemini-decision-2` call (~150 ms text-only).
+pub async fn decide_goal_step(
+    api_key: &str,
+    goal: &str,
+    history: &[String],
+    controls: &[CandidateControl],
+    marked_jpeg: Option<&[u8]>,
+) -> Result<GoalStepResult, GeminiError> {
+    let payload = build_goal_step_payload(goal, history, controls, marked_jpeg);
+    let body = post_decision(api_key, &payload).await?;
+    let next = body
+        .pointer("/answers/next")
+        .ok_or_else(|| GeminiError::Protocol("missing answers.next".into()))?;
+    let (choice_opt, confidence, scores) = parse_choice_answer(next);
+    let margin = top_margin(choice_opt.as_deref(), &scores);
+    let done_prob = body
+        .pointer("/answers/done/noul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let blocked_prob = body
+        .pointer("/answers/is_blocked/noul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    Ok(GoalStepResult {
+        choice: choice_opt.unwrap_or_else(|| "handoff".into()),
+        confidence,
+        margin,
+        done_prob,
+        blocked_prob,
+        usage: parse_usage(&body),
+    })
 }
 
 #[cfg(test)]
@@ -236,6 +533,65 @@ mod tests {
     }
 
     #[test]
+    fn payload_uses_criteria_map_and_parses_total_input_tokens() {
+        let set = sample_set();
+        let payload = build_decision_payload(&set, &[1, 2, 3]);
+        assert!(payload.pointer("/questions/target/options").is_none());
+        let criteria = payload
+            .pointer("/questions/target/criteria")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert!(criteria.contains_key("1"));
+        assert!(criteria.contains_key("2"));
+        assert!(criteria.contains_key("none"));
+        assert!(criteria.contains_key("ambiguous"));
+
+        let parsed = parse_decision_response(
+            &set,
+            &json!({
+                "answers": {
+                    "target": { "choice": "2", "confidence": 0.94, "probabilities": { "1": 0.04, "2": 0.94 } },
+                    "is_blocked": { "noul": 0.01 }
+                },
+                "usage": { "total_input_tokens": 312, "total_output_tokens": 0 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(parsed.usage.input_tokens, 312);
+        assert_eq!(parsed.usage.output_tokens, 0);
+    }
+
+    #[test]
+    fn pcm_to_wav_writes_valid_riff_header() {
+        let wav = pcm16le_to_wav(&[0u8; 640], 16_000);
+        assert_eq!(wav.len(), 684);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 640);
+    }
+
+    #[test]
+    fn audio_command_payload_stays_within_255_options() {
+        let many: Vec<CandidateControl> = (1..=300)
+            .map(|i| CandidateControl {
+                id: i.to_string(),
+                label: format!("Btn {i}"),
+                context: "AXButton".into(),
+            })
+            .collect();
+        let payload = build_audio_command_payload(&[0u8; 44], &many, true);
+        let criteria = payload
+            .pointer("/questions/command/criteria")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert_eq!(criteria.len(), MAX_CHOICE_OPTIONS);
+        assert!(criteria.contains_key("key:up"));
+        assert!(criteria.contains_key("screen:next"));
+        assert!(criteria.contains_key("click:1"));
+    }
+
+    #[test]
     fn evaluates_margin_and_blocked_fail_closed() {
         let set = sample_set();
         let clear = parse_decision_response(
@@ -249,7 +605,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            clear.evaluate(DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_MARGIN, DEFAULT_BLOCKED_THRESHOLD),
+            clear.evaluate(
+                DEFAULT_MIN_CONFIDENCE,
+                DEFAULT_MIN_MARGIN,
+                DEFAULT_BLOCKED_THRESHOLD
+            ),
             Verdict::Selected("2".into())
         );
 
@@ -264,7 +624,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            narrow.evaluate(DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_MARGIN, DEFAULT_BLOCKED_THRESHOLD),
+            narrow.evaluate(
+                DEFAULT_MIN_CONFIDENCE,
+                DEFAULT_MIN_MARGIN,
+                DEFAULT_BLOCKED_THRESHOLD
+            ),
             Verdict::Uncertain
         );
 
@@ -279,8 +643,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            blocked.evaluate(DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_MARGIN, DEFAULT_BLOCKED_THRESHOLD),
+            blocked.evaluate(
+                DEFAULT_MIN_CONFIDENCE,
+                DEFAULT_MIN_MARGIN,
+                DEFAULT_BLOCKED_THRESHOLD
+            ),
             Verdict::Blocked
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires GEMINI_API_KEY and calls live Decisions API"]
+    async fn real_decision2_goal_step_and_audio_action() {
+        let api_key = std::env::var("GEMINI_API_KEY").unwrap();
+        let controls = vec![
+            CandidateControl { id: "1".into(), label: "Wi-Fi".into(), context: "AXRow".into() },
+            CandidateControl { id: "2".into(), label: "Bluetooth".into(), context: "AXRow".into() },
+            CandidateControl { id: "3".into(), label: "Network".into(), context: "AXRow".into() },
+            CandidateControl { id: "4".into(), label: "Sound".into(), context: "AXRow".into() },
+            CandidateControl { id: "5".into(), label: "Displays".into(), context: "AXRow".into() },
+        ];
+        // Warmup + timed goal step
+        let t0 = std::time::Instant::now();
+        let step = decide_goal_step(&api_key, "Open the Bluetooth settings page", &[], &controls, None)
+            .await
+            .unwrap();
+        eprintln!(
+            "decision2 goal_step: {} ms choice={} conf={:.3} margin={:.3} done={:.3} tokens={}",
+            t0.elapsed().as_millis(),
+            step.choice,
+            step.confidence,
+            step.margin,
+            step.done_prob,
+            step.usage.input_tokens
+        );
+        assert_eq!(step.choice, "2");
+        assert!(step.confidence > 0.8);
+        assert!(step.usage.input_tokens > 0);
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = std::env::temp_dir();
+            let aiff = tmp.join("gd-test-up.aiff");
+            let wav = tmp.join("gd-test-up.wav");
+            let _ = std::process::Command::new("say")
+                .args(["-o"])
+                .arg(&aiff)
+                .arg("switch to watch mode")
+                .status();
+            let _ = std::process::Command::new("afconvert")
+                .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+                .arg(&aiff)
+                .arg(&wav)
+                .status();
+            if let Ok(bytes) = std::fs::read(&wav) {
+                let t1 = std::time::Instant::now();
+                let res = decide_audio_action(&api_key, &bytes, &controls, true)
+                    .await
+                    .unwrap();
+                eprintln!(
+                    "decision2 audio('switch to watch mode'): {} ms choice={} conf={:.3} margin={:.3} is_cmd={:.3}",
+                    t1.elapsed().as_millis(),
+                    res.choice,
+                    res.confidence,
+                    res.margin,
+                    res.is_command_prob
+                );
+                assert_eq!(res.choice, "mode:watch");
+            }
+            let _ = std::fs::remove_file(&aiff);
+            let _ = std::fs::remove_file(&wav);
+        }
     }
 }

@@ -135,7 +135,7 @@ export interface VerifyKeyResult {
 }
 
 export type HotkeyMode = "toggle" | "hold";
-export type LiveModelId = "duplex-1" | "live-1";
+export type LiveModelId = "duplex-1" | "live-1" | "decision-2";
 
 export interface AppSettings {
   hotkeyMode: HotkeyMode;

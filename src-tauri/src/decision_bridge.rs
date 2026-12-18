@@ -1,0 +1,652 @@
+//! Swappable **Gemini Decision 2** silent direct-audio engine and `jevdrive`-style
+//! multi-step goal-execution loop (`POST /v1beta/decisions`, zero output tokens).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gemdive_audio::{start_streams, EnergyVad, PlaybackQueue, INPUT_SAMPLE_RATE};
+use gemdive_capture::{list_displays, resolve_display};
+use gemdive_core::{
+    ActionKind, EffectKind, Event, InterruptReason, MemoryStore, Mode, Proposal, TaskHandle,
+    TaskPhase, UsageEntry,
+};
+use gemdive_gemini::decision::{
+    decide_audio_action, decide_goal_step, pcm16le_to_wav, CandidateControl,
+};
+use gemdive_gemini::MODEL_DECISION_2;
+use gemdive_input::{collect_visible_controls, is_secure_event_input_enabled, AxControl};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use crate::telemetry::TelemetryLog;
+use crate::{AppState, TELEMETRY_EVENT};
+
+/// Keep ~200 ms of 16 kHz mono PCM (6,400 bytes) before VAD onset so the first
+/// syllable of short commands like `"up"` is never clipped.
+const PRE_ROLL_BYTES: usize = (INPUT_SAMPLE_RATE as usize) * 2 / 5;
+/// Drop ultra-short transient clicks shorter than ~100 ms of speech.
+const MIN_UTTERANCE_BYTES: usize = (INPUT_SAMPLE_RATE as usize) * 2 / 10;
+/// Cap utterance buffer at 4.0 s (~128 KB PCM) to bound latency and payload size.
+const MAX_UTTERANCE_BYTES: usize = (INPUT_SAMPLE_RATE as usize) * 2 * 4;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DecisionAction {
+    Interrupt(InterruptReason),
+    Resume,
+    SetMode(Mode),
+    NextScreen,
+    Step {
+        label: String,
+        action: ActionKind,
+        effect: EffectKind,
+    },
+}
+
+pub(crate) fn parse_decision_choice(choice: &str, controls: &[AxControl]) -> Option<DecisionAction> {
+    let key = |k: &str, label: &str| {
+        Some(DecisionAction::Step {
+            label: label.into(),
+            action: ActionKind::KeyChord {
+                key: k.into(),
+                modifiers: vec![],
+            },
+            effect: EffectKind::Navigate,
+        })
+    };
+    let cmd_key = |k: &str, label: &str, effect: EffectKind| {
+        Some(DecisionAction::Step {
+            label: label.into(),
+            action: ActionKind::KeyChord {
+                key: k.into(),
+                modifiers: vec!["cmd".into()],
+            },
+            effect,
+        })
+    };
+    match choice {
+        "none" | "" => None,
+        "stop" => Some(DecisionAction::Interrupt(InterruptReason::StopPhrase)),
+        "pause" => Some(DecisionAction::Interrupt(InterruptReason::PauseButton)),
+        "resume" => Some(DecisionAction::Resume),
+        "mode:talk" => Some(DecisionAction::SetMode(Mode::Talk)),
+        "mode:watch" => Some(DecisionAction::SetMode(Mode::Watch)),
+        "mode:do" => Some(DecisionAction::SetMode(Mode::Do)),
+        "screen:next" => Some(DecisionAction::NextScreen),
+        "key:up" => key("up", "Up arrow"),
+        "key:down" => key("down", "Down arrow"),
+        "key:left" => key("left", "Left arrow"),
+        "key:right" => key("right", "Right arrow"),
+        "key:space" => key("space", "Space"),
+        "key:enter" => key("enter", "Enter"),
+        "key:tab" => key("tab", "Tab"),
+        "key:backspace" => key("backspace", "Backspace"),
+        "scroll:down" => Some(DecisionAction::Step {
+            label: "Scroll down".into(),
+            action: ActionKind::Scroll {
+                dx: 0,
+                dy: -420,
+                at: None,
+            },
+            effect: EffectKind::Navigate,
+        }),
+        "scroll:up" => Some(DecisionAction::Step {
+            label: "Scroll up".into(),
+            action: ActionKind::Scroll {
+                dx: 0,
+                dy: 420,
+                at: None,
+            },
+            effect: EffectKind::Navigate,
+        }),
+        "scroll:left" => Some(DecisionAction::Step {
+            label: "Scroll left".into(),
+            action: ActionKind::Scroll {
+                dx: 320,
+                dy: 0,
+                at: None,
+            },
+            effect: EffectKind::Navigate,
+        }),
+        "scroll:right" => Some(DecisionAction::Step {
+            label: "Scroll right".into(),
+            action: ActionKind::Scroll {
+                dx: -320,
+                dy: 0,
+                at: None,
+            },
+            effect: EffectKind::Navigate,
+        }),
+        "key:cmd+t" => cmd_key("t", "New tab (⌘T)", EffectKind::Navigate),
+        "key:cmd+w" => cmd_key("w", "Close tab (⌘W)", EffectKind::Navigate),
+        "key:cmd+r" => cmd_key("r", "Reload (⌘R)", EffectKind::Navigate),
+        "key:cmd+z" => cmd_key("z", "Undo (⌘Z)", EffectKind::Edit),
+        "key:cmd+c" => cmd_key("c", "Copy (⌘C)", EffectKind::Read),
+        "key:cmd+v" => cmd_key("v", "Paste (⌘V)", EffectKind::Edit),
+        "key:cmd+[" => cmd_key("[", "Back (⌘[)", EffectKind::Navigate),
+        "key:cmd+]" => cmd_key("]", "Forward (⌘])", EffectKind::Navigate),
+        other => {
+            let id_str = other.strip_prefix("click:")?;
+            let idx = id_str.parse::<usize>().ok()?.checked_sub(1)?;
+            let ctrl = controls.get(idx)?;
+            let label = if ctrl.title.trim().is_empty() {
+                format!("Click {}", ctrl.role)
+            } else {
+                format!("Click {}", ctrl.title.trim())
+            };
+            Some(DecisionAction::Step {
+                label,
+                action: ActionKind::Click {
+                    at: ctrl.rect.center(),
+                },
+                effect: EffectKind::Navigate,
+            })
+        }
+    }
+}
+
+fn to_candidates(controls: &[AxControl]) -> Vec<CandidateControl> {
+    controls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| CandidateControl {
+            id: (i + 1).to_string(),
+            label: c.title.clone(),
+            context: c.role.clone(),
+        })
+        .collect()
+}
+
+/// Starts a direct-audio **Gemini Decision 2** session using local VAD segmentation.
+/// Returns a handle channel that stops the CoreAudio thread when sent or dropped.
+pub(crate) fn spawn_decision_audio_session(
+    app: AppHandle,
+    api_key: String,
+    handle: TaskHandle,
+    playback: PlaybackQueue,
+    memory: MemoryStore,
+    telemetry: Arc<TelemetryLog>,
+    cancel: CancellationToken,
+) -> std::sync::mpsc::SyncSender<()> {
+    let (mic_tx, mut mic_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let stream_cancel = cancel.clone();
+    let audio_tel = Arc::clone(&telemetry);
+    let audio_app = app.clone();
+    let audio_playback = playback.clone();
+
+    let _ = std::thread::Builder::new()
+        .name("gemdive-d2-audio".into())
+        .spawn(move || {
+            while !stream_cancel.is_cancelled() {
+                let streams = start_streams(mic_tx.clone(), audio_playback.clone());
+                let desc = streams.describe();
+                info!(has_input = streams.has_input(), %desc, "Decision 2 audio initialized");
+                audio_tel.record(
+                    "audio",
+                    format!("Decision 2 audio (in={})", streams.has_input()),
+                    Some(0),
+                    streams.has_input(),
+                    Some(desc),
+                );
+                let _ = audio_app.emit(TELEMETRY_EVENT, &audio_tel.snapshot());
+                loop {
+                    match stop_rx.recv_timeout(Duration::from_millis(500)) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            if streams.needs_reopen() =>
+                        {
+                            break
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        _ => return,
+                    }
+                }
+            }
+        });
+
+    tokio::spawn(async move {
+        // 40 ms onset (2 × 20 ms), 200 ms hangover (10 × 20 ms) for crisp utterance ends.
+        let mut vad = EnergyVad::new(0.022, 2, 10);
+        let mut pre_roll: VecDeque<u8> = VecDeque::with_capacity(PRE_ROLL_BYTES + 1024);
+        let mut utterance: Vec<u8> = Vec::new();
+        let mut was_speaking = false;
+        let mut f32_buf: Vec<f32> = Vec::with_capacity(512);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                maybe_chunk = mic_rx.recv() => {
+                    let Some(chunk) = maybe_chunk else { break; };
+                    f32_buf.clear();
+                    for pair in chunk.as_chunks::<2>().0 {
+                        f32_buf.push(i16::from_le_bytes(*pair) as f32 / 32768.0);
+                    }
+                    let playback_rms = playback.recent_rms();
+                    let _ = vad.process_with_echo_floor(&f32_buf, playback_rms);
+                    let speaking = vad.is_speaking();
+
+                    if speaking && !was_speaking {
+                        utterance.clear();
+                        utterance.extend(pre_roll.iter().copied());
+                        utterance.extend_from_slice(&chunk);
+                    } else if speaking || was_speaking {
+                        utterance.extend_from_slice(&chunk);
+                    } else {
+                        for &b in &chunk {
+                            if pre_roll.len() >= PRE_ROLL_BYTES {
+                                pre_roll.pop_front();
+                            }
+                            pre_roll.push_back(b);
+                        }
+                    }
+
+                    let ended = (was_speaking && !speaking)
+                        || (speaking && utterance.len() >= MAX_UTTERANCE_BYTES);
+                    was_speaking = speaking && utterance.len() < MAX_UTTERANCE_BYTES;
+
+                    if ended {
+                        let pcm = std::mem::take(&mut utterance);
+                        pre_roll.clear();
+                        if pcm.len() < MIN_UTTERANCE_BYTES {
+                            continue;
+                        }
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let wav = pcm16le_to_wav(&pcm, INPUT_SAMPLE_RATE);
+                        let snap = handle.snapshot();
+                        let controls = if snap.mode == Mode::Do {
+                            tokio::task::spawn_blocking(|| collect_visible_controls(40))
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        let candidates = to_candidates(&controls);
+                        let multi_display = list_displays().len() > 1;
+                        let t0 = Instant::now();
+                        match decide_audio_action(&api_key, &wav, &candidates, multi_display).await {
+                            Ok(res) => {
+                                let ms = t0.elapsed().as_millis() as u64;
+                                telemetry.record(
+                                    "decision2",
+                                    format!("Audio → {}", res.choice),
+                                    Some(ms),
+                                    true,
+                                    Some(format!(
+                                        "conf={:.2} margin={:.2} cmd={:.2}",
+                                        res.confidence, res.margin, res.is_command_prob
+                                    )),
+                                );
+                                let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+                                let _ = memory.record_usage(&UsageEntry {
+                                    request_id: format!("d2a-{}", now_ms()),
+                                    model: MODEL_DECISION_2.into(),
+                                    duplex_seconds: 0,
+                                    input_tokens: res.usage.input_tokens,
+                                    output_tokens: res.usage.output_tokens,
+                                    recorded_at_ms: now_ms(),
+                                });
+                                if res.is_command_prob >= 0.55
+                                    && res.confidence >= 0.50
+                                    && res.margin >= 0.15
+                                {
+                                    if let Some(act) = parse_decision_choice(&res.choice, &controls) {
+                                        dispatch_decision_action(&app, &handle, act, ms);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let ms = t0.elapsed().as_millis() as u64;
+                                warn!(%err, "Decision 2 audio classification failed");
+                                telemetry.record(
+                                    "decision2",
+                                    "Audio classification",
+                                    Some(ms),
+                                    false,
+                                    Some(err.to_string()),
+                                );
+                                let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    stop_tx
+}
+
+fn dispatch_decision_action(app: &AppHandle, handle: &TaskHandle, act: DecisionAction, ms: u64) {
+    match act {
+        DecisionAction::Interrupt(reason) => {
+            handle.interrupt_now(reason);
+        }
+        DecisionAction::Resume => handle.send(Event::Resume),
+        DecisionAction::SetMode(mode) => {
+            handle.send(Event::SetMode(mode));
+            handle.send(Event::SetTranscript(Some(format!("You: {mode:?} mode ({ms} ms)"))));
+        }
+        DecisionAction::NextScreen => {
+            let displays = list_displays();
+            if displays.len() > 1 {
+                let active_id = app
+                    .try_state::<AppState>()
+                    .and_then(|s| s.live.active_display_option());
+                let cur = resolve_display(active_id)
+                    .and_then(|d| displays.iter().position(|x| x.id == d.id))
+                    .unwrap_or(0);
+                if let Some(next) = displays.get((cur + 1) % displays.len()) {
+                    crate::select_display(app, next.id);
+                    handle.send(Event::SetTranscript(Some(format!(
+                        "You: Display {} ({ms} ms)",
+                        next.index
+                    ))));
+                }
+            }
+        }
+        DecisionAction::Step {
+            label,
+            action,
+            effect,
+        } => {
+            let snap = handle.snapshot();
+            let Some(brief) = snap.active_brief.as_ref().filter(|_| {
+                !snap.standby
+                    && snap.mode == Mode::Do
+                    && snap.phase == TaskPhase::Running
+                    && snap.gate_open
+                    && snap.pending_consent.is_none()
+                    && snap.permissions.accessibility
+            }) else {
+                handle.send(Event::SetTranscript(Some(format!(
+                    "You: {label} (switch to Do & approve plan)"
+                ))));
+                return;
+            };
+            static D2_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = D2_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts = now_ms();
+            handle.send(Event::SubmitProposal {
+                proposal: Proposal {
+                    task_id: brief.task_id.clone(),
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    step_id: format!("d2-{ts}-{seq}"),
+                    observation_id: format!("d2-obs-{ts}-{seq}"),
+                    label: label.clone(),
+                    target: None,
+                    action,
+                    effect,
+                    expected_result: label.clone(),
+                },
+                now_ms: ts,
+                target_context: "Gemini Decision 2".into(),
+            });
+            handle.send(Event::SetTranscript(Some(format!("You: {label} ({ms} ms)"))));
+        }
+    }
+}
+
+/// Runs a `jevdrive`-style multi-step click/navigation loop using text-only
+/// `gemini-decision-2` calls (~150 ms per step, zero output tokens).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_decision_goal_loop(
+    app: &AppHandle,
+    api_key: &str,
+    handle: &TaskHandle,
+    memory: &MemoryStore,
+    telemetry: &TelemetryLog,
+    goal: &str,
+    max_steps: usize,
+    cancel: &CancellationToken,
+) -> Value {
+    let limit = max_steps.clamp(1, 12);
+    let mut history: Vec<String> = Vec::new();
+    for _step in 0..limit {
+        if cancel.is_cancelled() {
+            return json!({ "ok": false, "status": "cancelled", "steps_taken": history.len(), "history": history });
+        }
+        if is_secure_event_input_enabled() {
+            return json!({ "ok": false, "status": "handoff", "reason": "secure_input", "steps_taken": history.len(), "history": history });
+        }
+        let snap = handle.snapshot();
+        let Some(brief) = snap.active_brief.as_ref().filter(|_| {
+            !snap.standby
+                && snap.mode == Mode::Do
+                && snap.phase == TaskPhase::Running
+                && snap.gate_open
+                && snap.pending_consent.is_none()
+                && snap.permissions.accessibility
+        }) else {
+            return json!({
+                "ok": false,
+                "status": "handoff",
+                "reason": "no_running_do_task",
+                "steps_taken": history.len(),
+                "history": history,
+            });
+        };
+
+        let controls = tokio::task::spawn_blocking(|| collect_visible_controls(60))
+            .await
+            .unwrap_or_default();
+        if controls.is_empty() {
+            return json!({
+                "ok": false,
+                "status": "handoff",
+                "reason": "no_accessible_controls",
+                "steps_taken": history.len(),
+                "history": history,
+            });
+        }
+        let candidates = to_candidates(&controls);
+        let t0 = Instant::now();
+        let res = match decide_goal_step(api_key, goal, &history, &candidates, None).await {
+            Ok(r) => r,
+            Err(err) => {
+                let ms = t0.elapsed().as_millis() as u64;
+                telemetry.record("decision2", "Goal step", Some(ms), false, Some(err.to_string()));
+                let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+                return json!({
+                    "ok": false,
+                    "status": "handoff",
+                    "reason": err.to_string(),
+                    "steps_taken": history.len(),
+                    "history": history,
+                });
+            }
+        };
+        let ms = t0.elapsed().as_millis() as u64;
+        telemetry.record(
+            "decision2",
+            format!("Goal → {}", res.choice),
+            Some(ms),
+            true,
+            Some(format!(
+                "conf={:.2} margin={:.2} done={:.2}",
+                res.confidence, res.margin, res.done_prob
+            )),
+        );
+        let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+        let _ = memory.record_usage(&UsageEntry {
+            request_id: format!("d2g-{}", now_ms()),
+            model: MODEL_DECISION_2.into(),
+            duplex_seconds: 0,
+            input_tokens: res.usage.input_tokens,
+            output_tokens: res.usage.output_tokens,
+            recorded_at_ms: now_ms(),
+        });
+
+        if res.done_prob >= 0.80 {
+            return json!({
+                "ok": true,
+                "status": "done",
+                "silent": true,
+                "steps_taken": history.len(),
+                "history": history,
+            });
+        }
+        if res.blocked_prob >= 0.60 {
+            return json!({
+                "ok": false,
+                "status": "handoff",
+                "reason": "blocked_by_dialog",
+                "steps_taken": history.len(),
+                "history": history,
+            });
+        }
+        if res.choice == "handoff" || res.confidence < 0.55 || res.margin < 0.15 {
+            return json!({
+                "ok": false,
+                "status": "handoff",
+                "reason": "uncertain",
+                "confidence": res.confidence,
+                "steps_taken": history.len(),
+                "history": history,
+            });
+        }
+
+        let (label, action) = match res.choice.as_str() {
+            "scroll:down" => (
+                "Scroll down".to_string(),
+                ActionKind::Scroll { dx: 0, dy: -420, at: None },
+            ),
+            "scroll:up" => (
+                "Scroll up".to_string(),
+                ActionKind::Scroll { dx: 0, dy: 420, at: None },
+            ),
+            id_str => {
+                let Some(ctrl) = id_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| controls.get(i)) else {
+                    return json!({
+                        "ok": false,
+                        "status": "handoff",
+                        "reason": "invalid_control_id",
+                        "steps_taken": history.len(),
+                        "history": history,
+                    });
+                };
+                let lbl = if ctrl.title.trim().is_empty() {
+                    format!("Click {}", ctrl.role)
+                } else {
+                    format!("Click {}", ctrl.title.trim())
+                };
+                (lbl, ActionKind::Click { at: ctrl.rect.center() })
+            }
+        };
+
+        // Guard against repeating the exact same action twice with no progress.
+        if history.len() >= 2
+            && history[history.len() - 1] == label
+            && history[history.len() - 2] == label
+        {
+            return json!({
+                "ok": false,
+                "status": "handoff",
+                "reason": "no_progress",
+                "steps_taken": history.len(),
+                "history": history,
+            });
+        }
+
+        let prev_completed = snap.completed_steps;
+        let epoch = snap.epoch;
+        let snapshots = handle.subscribe();
+        static LOOP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = LOOP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = now_ms();
+        handle.send(Event::SubmitProposal {
+            proposal: Proposal {
+                task_id: brief.task_id.clone(),
+                revision: snap.revision,
+                epoch,
+                step_id: format!("d2l-{ts}-{seq}"),
+                observation_id: format!("d2l-obs-{ts}-{seq}"),
+                label: label.clone(),
+                target: None,
+                action,
+                effect: EffectKind::Navigate,
+                expected_result: label.clone(),
+            },
+            now_ms: ts,
+            target_context: "Decision 2 goal loop".into(),
+        });
+        let step_out = crate::live_bridge::step_result(
+            snapshots,
+            epoch,
+            prev_completed,
+            Duration::from_secs(4),
+        )
+        .await;
+        if step_out.get("ok") != Some(&Value::Bool(true)) {
+            return json!({
+                "ok": false,
+                "status": "handoff",
+                "reason": "step_failed",
+                "step_error": step_out.get("error"),
+                "steps_taken": history.len(),
+                "history": history,
+            });
+        }
+        history.push(label);
+    }
+    json!({
+        "ok": true,
+        "status": "max_steps",
+        "silent": true,
+        "steps_taken": history.len(),
+        "history": history,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gemdive_core::{Point, Rect};
+
+    #[test]
+    fn parses_decision_choices_including_ax_clicks() {
+        let controls = vec![AxControl {
+            role: "AXButton".into(),
+            title: "Bluetooth".into(),
+            rect: Rect {
+                x: 100.0,
+                y: 200.0,
+                width: 80.0,
+                height: 30.0,
+            },
+        }];
+        assert_eq!(parse_decision_choice("none", &controls), None);
+        assert_eq!(
+            parse_decision_choice("mode:do", &controls),
+            Some(DecisionAction::SetMode(Mode::Do))
+        );
+        assert_eq!(
+            parse_decision_choice("screen:next", &controls),
+            Some(DecisionAction::NextScreen)
+        );
+        assert_eq!(
+            parse_decision_choice("click:1", &controls),
+            Some(DecisionAction::Step {
+                label: "Click Bluetooth".into(),
+                action: ActionKind::Click {
+                    at: Point { x: 140.0, y: 215.0 }
+                },
+                effect: EffectKind::Navigate,
+            })
+        );
+        assert_eq!(parse_decision_choice("click:2", &controls), None);
+    }
+}

@@ -241,6 +241,19 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
         }),
         json!({
             "type": "function",
+            "name": "run_goal",
+            "description": "Execute a multi-step click/navigation goal rapidly using Gemini Decision 2 (~150 ms per click, silent, zero output tokens). Prefer this over calling request_step repeatedly when navigating menus, settings, Finder, or clicking a sequence of named controls. Hands back control if typing is needed or it is unsure.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "Desired end state (e.g. 'The Bluetooth page is open in System Settings')." },
+                    "max_steps": { "type": "integer", "description": "Optional max clicks (default 8, max 12)." }
+                },
+                "required": ["goal"]
+            }
+        }),
+        json!({
+            "type": "function",
             "name": "get_status",
             "description": "Read the current verified task status, mode, and attached displays.",
             "parameters": { "type": "object", "properties": {} }
@@ -1094,9 +1107,10 @@ mod tests {
         );
         assert_eq!(payload["generation_config"]["thinking_level"], "low");
         let tools = payload["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         assert!(tools.iter().any(|t| t["name"] == "set_mode"));
         assert!(tools.iter().any(|t| t["name"] == "switch_screen"));
+        assert!(tools.iter().any(|t| t["name"] == "run_goal"));
         assert!(tools.iter().all(|t| t["name"] != "request_pause"));
         assert!(tools.iter().all(|t| t["type"] == "function"));
         let req_step = tools.iter().find(|t| t["name"] == "request_step").unwrap();

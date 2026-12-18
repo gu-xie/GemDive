@@ -192,12 +192,13 @@
           <div class="group">
             <div class="row">
               <div class="copy">
-                <strong>Live model</strong>
-                <small>Live 1 is fastest and most reliable for tool calls and mid-session typing; Duplex 1 adds continuous overlapping speech.</small>
+                <strong>Engine</strong>
+                <small>Live 1 is best for voice &amp; tool calls; Duplex 1 overlaps speech; Decision 2 is silent direct-audio (~215 ms, zero output tokens).</small>
               </div>
-              <div class="seg" role="group" aria-label="Default Live model">
+              <div class="seg" role="group" aria-label="Default engine">
                 <button data-model="duplex-1" type="button" aria-pressed="false">Duplex 1</button>
                 <button data-model="live-1" type="button" aria-pressed="true">Live 1</button>
+                <button data-model="decision-2" type="button" aria-pressed="false">Decision 2</button>
               </div>
             </div>
 
