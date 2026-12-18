@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::Mutex;
-use tracing::warn;
+use tokio::sync::{mpsc, Mutex};
+
+const CANCEL_GRACE_MS: u64 = 2_000;
 
 #[derive(Debug, Error)]
 pub enum AcpError {
@@ -36,6 +38,16 @@ pub struct AcpSessionInfo {
     pub revision: u64,
     pub workspace: String,
     pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpEvent {
+    Progress(String),
+    PermissionRequest { id: String, description: String },
+    Error(String),
+    CancelPending,
+    Cancelled,
+    Exited(Option<i32>),
 }
 
 /// Checks whether the official `agy` binary is available on `PATH`.
@@ -82,6 +94,41 @@ pub fn build_cancel_notification(session_id: &str) -> Value {
     })
 }
 
+/// Parses one JSON-RPC line emitted by `agy acp` stdout into a typed `AcpEvent`.
+pub fn parse_stdout_event(line: &str) -> Option<AcpEvent> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if let Some(msg) = v.pointer("/error/message").and_then(Value::as_str) {
+        return Some(AcpEvent::Error(msg.to_string()));
+    }
+    let method = v.get("method").and_then(Value::as_str)?;
+    match method {
+        "session/request_permission" => {
+            let id = v
+                .get("id")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "0".into());
+            let description = v
+                .pointer("/params/title")
+                .or_else(|| v.pointer("/params/description"))
+                .and_then(Value::as_str)
+                .unwrap_or("Permission requested")
+                .to_string();
+            Some(AcpEvent::PermissionRequest { id, description })
+        }
+        "session/update" => {
+            let text = v
+                .pointer("/params/update/content/text")
+                .or_else(|| v.pointer("/params/update/status"))
+                .or_else(|| v.pointer("/params/update/sessionUpdate"))
+                .and_then(Value::as_str)
+                .unwrap_or("Working…")
+                .to_string();
+            Some(AcpEvent::Progress(text))
+        }
+        _ => None,
+    }
+}
+
 /// Running `agy acp` subprocess bound to a single task revision.
 pub struct AcpSession {
     session_id: String,
@@ -91,12 +138,16 @@ pub struct AcpSession {
     next_id: AtomicU64,
     stdin: Arc<Mutex<ChildStdin>>,
     child: Arc<Mutex<Child>>,
+    events_tx: mpsc::UnboundedSender<AcpEvent>,
 }
 
 impl AcpSession {
     /// Spawns `agy acp` in `workspace`, runs `initialize` + `session/new`, and
-    /// returns the active session handle.
-    pub async fn start(workspace: &Path, revision: u64) -> Result<Self, AcpError> {
+    /// returns the active session handle alongside its typed event stream.
+    pub async fn start(
+        workspace: &Path,
+        revision: u64,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<AcpEvent>), AcpError> {
         let workspace = validate_workspace(workspace)?;
         if !is_agy_installed() {
             return Err(AcpError::Unavailable);
@@ -121,6 +172,7 @@ impl AcpSession {
             .take()
             .ok_or_else(|| AcpError::Io("missing stdout".into()))?;
 
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
         let mut sess = Self {
             session_id: String::new(),
             revision,
@@ -129,6 +181,7 @@ impl AcpSession {
             next_id: AtomicU64::new(1),
             stdin: Arc::new(Mutex::new(stdin)),
             child: Arc::new(Mutex::new(child)),
+            events_tx: events_tx.clone(),
         };
 
         let mut reader = BufReader::new(stdout).lines();
@@ -173,20 +226,27 @@ impl AcpSession {
             .unwrap_or("acp-session")
             .to_string();
 
-        // Drain stdout in background; quarantine output once cancelled.
         let cancelled = Arc::clone(&sess.cancelled);
+        let child_for_exit = Arc::clone(&sess.child);
         tokio::spawn(async move {
             while let Ok(Some(line)) = reader.next_line().await {
+                // Quarantine any late outputs once cancellation has started.
                 if cancelled.load(Ordering::Acquire) {
                     continue;
                 }
-                if line.contains("\"error\"") {
-                    warn!(%line, "ACP stderr/error notification");
+                if let Some(ev) = parse_stdout_event(&line) {
+                    let _ = events_tx.send(ev);
                 }
             }
+            let code = if let Ok(mut guard) = child_for_exit.try_lock() {
+                guard.try_wait().ok().flatten().and_then(|s| s.code())
+            } else {
+                None
+            };
+            let _ = events_tx.send(AcpEvent::Exited(code));
         });
 
-        Ok(sess)
+        Ok((sess, events_rx))
     }
 
     fn alloc_id(&self) -> u64 {
@@ -219,14 +279,21 @@ impl AcpSession {
     }
 
     /// Marks the session cancelled (quarantining late outputs), sends
-    /// `session/cancel`, and terminates the child if it does not exit.
+    /// `session/cancel`, waits up to 2 s for clean exit, then terminates the child.
     pub async fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
+        let _ = self.events_tx.send(AcpEvent::CancelPending);
         let _ = self
             .write_json(&build_cancel_notification(&self.session_id))
             .await;
         let mut child = self.child.lock().await;
-        let _ = child.kill().await;
+        if tokio::time::timeout(Duration::from_millis(CANCEL_GRACE_MS), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let _ = self.events_tx.send(AcpEvent::Cancelled);
     }
 
     pub fn info(&self) -> AcpSessionInfo {
@@ -251,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_jsonrpc_frames() {
+    fn builds_and_parses_jsonrpc_frames() {
         let req = build_rpc_request(7, "session/new", json!({ "cwd": "/tmp" }));
         assert_eq!(req["jsonrpc"], "2.0");
         assert_eq!(req["id"], 7);
@@ -261,5 +328,26 @@ mod tests {
         assert_eq!(cancel["method"], "session/cancel");
         assert_eq!(cancel["params"]["sessionId"], "s-1");
         assert!(cancel.get("id").is_none());
+
+        assert_eq!(
+            parse_stdout_event(&json!({
+                "method": "session/update",
+                "params": { "update": { "status": "Running tests" } }
+            })
+            .to_string()),
+            Some(AcpEvent::Progress("Running tests".into()))
+        );
+        assert_eq!(
+            parse_stdout_event(&json!({
+                "id": 3,
+                "method": "session/request_permission",
+                "params": { "title": "Write parser.rs" }
+            })
+            .to_string()),
+            Some(AcpEvent::PermissionRequest {
+                id: "3".into(),
+                description: "Write parser.rs".into(),
+            })
+        );
     }
 }

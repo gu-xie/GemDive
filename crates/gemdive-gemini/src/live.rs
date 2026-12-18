@@ -88,6 +88,10 @@ pub enum LiveInbound {
     RequiresReconnection {
         interaction_id: Option<String>,
     },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
     Closed {
         reason: String,
     },
@@ -271,6 +275,26 @@ pub fn parse_inbound(raw: &str) -> Option<LiveInbound> {
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             Some(LiveInbound::RequiresReconnection { interaction_id: id })
+        }
+        "usage.update" | "response.done" | "interaction.updated" => {
+            let input_tokens = v
+                .pointer("/usage/input_tokens")
+                .or_else(|| v.pointer("/response/usage/input_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = v
+                .pointer("/usage/output_tokens")
+                .or_else(|| v.pointer("/response/usage/output_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if input_tokens > 0 || output_tokens > 0 {
+                Some(LiveInbound::Usage {
+                    input_tokens,
+                    output_tokens,
+                })
+            } else {
+                None
+            }
         }
         "error" => {
             let msg = v

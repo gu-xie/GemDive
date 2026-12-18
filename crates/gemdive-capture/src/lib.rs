@@ -2,6 +2,7 @@
 //! cache, 1 FPS deduplicated JPEG encoding, and pixel-patch verification.
 
 pub mod annotate;
+pub mod ocr;
 
 use std::collections::VecDeque;
 use std::io::Cursor;
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use annotate::{crop_jpeg, render_marked_copy, MarkedBox};
+pub use ocr::recognize_text;
 
 use gemdive_core::{Point, Rect};
 use image::codecs::jpeg::JpegEncoder;

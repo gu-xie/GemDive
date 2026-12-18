@@ -18,7 +18,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app"],
+    "targets": ["app", "dmg"],
     "icon": [
       "../assets/brand/icons/app-32.png",
       "../assets/brand/icons/app-128.png",

@@ -34,6 +34,10 @@
           <span>Screen Recording</span>
           <button class="perm-badge mono" id="permScreen" type="button">Checking</button>
         </div>
+        <div class="perm-row">
+          <span>Microphone</span>
+          <span class="perm-badge mono" id="permMic">Checking</span>
+        </div>
       </section>
 
       <section class="tools-box">
@@ -44,6 +48,7 @@
         <form class="mini-form" id="acpForm">
           <input id="acpWorkspace" type="text" placeholder="ACP workspace path…" />
           <button type="submit" id="acpBtn">Run</button>
+          <button type="button" id="acpCancelBtn" hidden>Stop</button>
         </form>
         <div class="tool-status mono" id="toolStatus"></div>
       </section>

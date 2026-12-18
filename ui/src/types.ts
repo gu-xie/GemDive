@@ -112,4 +112,6 @@ export interface TaskSnapshot {
   liveConnected: boolean;
   liveModel: string | null;
   liveError: string | null;
+  acpRunning: boolean;
+  acpStatusText: string | null;
 }

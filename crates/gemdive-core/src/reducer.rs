@@ -258,6 +258,8 @@ impl TaskEngine {
             live_connected: false,
             live_model: None,
             live_error: None,
+            acp_running: false,
+            acp_status_text: None,
         }
     }
 }
