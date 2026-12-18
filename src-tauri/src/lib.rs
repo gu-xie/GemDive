@@ -2,15 +2,19 @@ mod keychain;
 mod live_bridge;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use gemdive_acp::{is_agy_installed, AcpSession, AcpSessionInfo};
 use gemdive_capture::{
-    capture_main_display, patch_matches, LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE,
+    capture_main_display, crop_jpeg, patch_matches, render_marked_copy, CaptureWorker, MarkedBox,
+    LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE,
 };
 use gemdive_core::guard::{
-    validate_batch, DEFAULT_PATCH_MAX_DIFF, UNCHANGED_FRAME_RETRY_MS,
+    validate_batch, DEFAULT_PATCH_MAX_DIFF, POST_APPROVAL_PAUSE_MS, UNCHANGED_FRAME_RETRY_MS,
 };
 use gemdive_core::{
     parse_local_command, ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind,
@@ -18,12 +22,16 @@ use gemdive_core::{
     Proposal, StopLatch, TaskBrief, TaskCheckpoint, TaskController, TaskHandle, TaskSnapshot,
     UsageEntry, UsageTotals,
 };
+use gemdive_gemini::decision::{
+    rank_candidates, CandidateControl, CandidateSet, Verdict, DEFAULT_BLOCKED_THRESHOLD,
+    DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_MARGIN,
+};
 use gemdive_gemini::hydrogen::{plan_step, DesktopAction, HydrogenRequest};
 use gemdive_gemini::live::LiveModel;
-use gemdive_gemini::MODEL_HYDROGEN_4;
+use gemdive_gemini::{MODEL_DECISION_2, MODEL_HYDROGEN_4};
 use gemdive_input::{
-    check_permissions, probe_element_at, request_accessibility_prompt, InputDriver, MonitorEvent,
-    TakeoverMonitor,
+    check_permissions, collect_visible_controls, is_secure_event_input_enabled, matches_expected,
+    probe_element_at, request_accessibility_prompt, InputDriver, MonitorEvent, TakeoverMonitor,
 };
 use live_bridge::LiveRuntime;
 use tauri::image::Image;
@@ -44,14 +52,17 @@ struct AppState {
     live: LiveRuntime,
     memory: MemoryStore,
     monitor: Mutex<Option<TakeoverMonitor>>,
+    _capture_worker: CaptureWorker,
     acp: Arc<tokio::sync::Mutex<Option<AcpSession>>>,
     acp_available: bool,
+    last_approved_ms: Arc<AtomicU64>,
 }
 
 struct ShellHandler {
     app: AppHandle,
     driver: InputDriver,
     live: LiveRuntime,
+    last_approved_ms: Arc<AtomicU64>,
 }
 
 impl CommandHandler for ShellHandler {
@@ -63,6 +74,7 @@ impl CommandHandler for ShellHandler {
         let driver = self.driver.clone();
         let app = self.app.clone();
         let frames = self.live.frames();
+        let last_approved = Arc::clone(&self.last_approved_ms);
         tauri::async_runtime::spawn_blocking(move || {
             let epoch = proposal.epoch;
             let step_id = proposal.step_id.clone();
@@ -70,6 +82,28 @@ impl CommandHandler for ShellHandler {
             if let Err(err) = validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision) {
                 warn!(%err, "proposal rejected by guard validator");
                 return;
+            }
+
+            // Never type into macOS Secure Event Input (password fields / sign-in).
+            if matches!(proposal.action, ActionKind::TypeText { .. })
+                && is_secure_event_input_enabled()
+            {
+                warn!(%step_id, "secure event input active; pausing before typing");
+                app.state::<AppState>()
+                    .handle
+                    .interrupt_now(InterruptReason::FocusLost);
+                return;
+            }
+
+            // Enforce 85 ms post-approval settle pause before re-checking pixels.
+            if proposal.effect.requires_consent() {
+                let approved_at = last_approved.load(Ordering::Acquire);
+                let elapsed = now_ms().saturating_sub(approved_at);
+                if elapsed < POST_APPROVAL_PAUSE_MS {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        POST_APPROVAL_PAUSE_MS - elapsed,
+                    ));
+                }
             }
 
             // Pre-action pixel-patch re-check when a target rect & screen access exist.
@@ -100,7 +134,15 @@ impl CommandHandler for ShellHandler {
                         }
                     }
                 }
-                let _ax = probe_element_at(target.center());
+                if let Some(ax) = probe_element_at(target.center()) {
+                    if !matches_expected(&ax, &proposal.label) {
+                        warn!(%step_id, ?ax, label = %proposal.label, "AX identity mismatch; blocking");
+                        app.state::<AppState>()
+                            .handle
+                            .interrupt_now(InterruptReason::TargetShifted);
+                        return;
+                    }
+                }
             }
 
             // Actuate strictly once — never blind retry.
@@ -235,6 +277,23 @@ fn enrich_snapshot(snap: &mut TaskSnapshot, acp_available: bool, live: &LiveRunt
             };
         }
     }
+    if let Some(req) = snap.pending_consent.as_mut() {
+        if req.crop_data_url.is_none() {
+            if let Some(target) = req.proposal.target {
+                if let Some(frame) = live.frames().lock().ok().and_then(|c| c.latest()) {
+                    let scaled = gemdive_core::Rect {
+                        x: target.x * frame.meta.scale,
+                        y: target.y * frame.meta.scale,
+                        width: target.width * frame.meta.scale,
+                        height: target.height * frame.meta.scale,
+                    };
+                    if let Ok(jpeg) = crop_jpeg(&frame, scaled, 24, 80) {
+                        req.crop_data_url = Some(format!("data:image/jpeg;base64,{}", B64.encode(jpeg)));
+                    }
+                }
+            }
+        }
+    }
     if let Some(card) = snap.engines.iter_mut().find(|e| e.id == "agy-acp") {
         if acp_available {
             card.status = EngineStatus::Linked;
@@ -329,11 +388,15 @@ fn decide_consent(
     approved: bool,
     channel: ApprovalChannel,
 ) {
+    let ts = now_ms();
+    if approved {
+        state.last_approved_ms.store(ts, Ordering::Release);
+    }
     state.handle.send(Event::ConsentDecision {
         request_id,
         approved,
         channel,
-        now_ms: now_ms(),
+        now_ms: ts,
     });
 }
 
@@ -433,6 +496,126 @@ fn save_api_key(key: String) -> Result<(), String> {
 #[tauri::command]
 fn delete_api_key() -> Result<(), String> {
     keychain::delete_api_key()
+}
+
+#[tauri::command]
+async fn select_target_with_decision2(
+    state: State<'_, AppState>,
+    goal: String,
+) -> Result<String, String> {
+    let api_key = keychain::load_api_key()
+        .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
+    if !check_permissions().screen_recording {
+        return Err("Grant Screen Recording permission first".into());
+    }
+    if is_secure_event_input_enabled() {
+        return Err("Skipped: secure input field is active".into());
+    }
+    let controls = tauri::async_runtime::spawn_blocking(|| collect_visible_controls(24))
+        .await
+        .map_err(|e| e.to_string())?;
+    if controls.is_empty() {
+        return Ok("uncertain".into());
+    }
+
+    let snap = state.handle.snapshot();
+    let ts = now_ms();
+    let frame_id = format!("d2-{ts}");
+    let cached = state.live.frames().lock().ok().and_then(|c| c.get_fresh(ts));
+    let frame = match cached {
+        Some(f) => f,
+        None => {
+            let fid = frame_id.clone();
+            let f = tauri::async_runtime::spawn_blocking(move || capture_main_display(fid, ts))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            if let Ok(mut guard) = state.live.frames().lock() {
+                guard.push(f)
+            } else {
+                Arc::new(f)
+            }
+        }
+    };
+
+    let boxes: Vec<MarkedBox> = controls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| MarkedBox {
+            id: (i + 1) as u32,
+            rect: gemdive_core::Rect {
+                x: c.rect.x * frame.meta.scale,
+                y: c.rect.y * frame.meta.scale,
+                width: c.rect.width * frame.meta.scale,
+                height: c.rect.height * frame.meta.scale,
+            },
+        })
+        .collect();
+    let marked = render_marked_copy(&frame, &boxes);
+    let jpeg = marked
+        .encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)
+        .map_err(|e| e.to_string())?;
+
+    let set = CandidateSet {
+        task: goal,
+        revision: snap.revision,
+        epoch: snap.epoch,
+        frame_id,
+        controls: controls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| CandidateControl {
+                id: (i + 1).to_string(),
+                label: c.title.clone(),
+                context: c.role.clone(),
+            })
+            .collect(),
+    };
+
+    let result = rank_candidates(&api_key, &set, &jpeg)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = state.memory.record_usage(&UsageEntry {
+        request_id: format!("d2-{ts}"),
+        model: MODEL_DECISION_2.into(),
+        duplex_seconds: 0,
+        input_tokens: result.usage.input_tokens,
+        output_tokens: 0,
+        recorded_at_ms: now_ms(),
+    });
+
+    // Reject if the task epoch/revision moved while waiting for Decision 2.
+    let current = state.handle.snapshot();
+    if current.epoch != result.epoch || current.revision != result.revision {
+        return Ok("stale".into());
+    }
+
+    match result.evaluate(
+        DEFAULT_MIN_CONFIDENCE,
+        DEFAULT_MIN_MARGIN,
+        DEFAULT_BLOCKED_THRESHOLD,
+    ) {
+        Verdict::Selected(id) => {
+            if let Ok(idx) = id.parse::<usize>() {
+                if let Some(ctrl) = controls.get(idx.saturating_sub(1)) {
+                    state.handle.send(Event::PreviewTarget {
+                        epoch: current.epoch,
+                        revision: current.revision,
+                        label: format!("Click “{}”", ctrl.title),
+                        rect: ctrl.rect,
+                        at: ctrl.rect.center(),
+                    });
+                    return Ok(format!("selected:{}", ctrl.title));
+                }
+            }
+            Ok("uncertain".into())
+        }
+        Verdict::Blocked => {
+            state.handle.interrupt_now(InterruptReason::FocusLost);
+            Ok("blocked".into())
+        }
+        Verdict::Uncertain => Ok("uncertain".into()),
+    }
 }
 
 #[tauri::command]
@@ -818,7 +1001,7 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
     // Isolated consent/review window (excluded from capture & automation).
     WebviewWindowBuilder::new(app, "consent", WebviewUrl::App("consent.html".into()))
         .title("GemDive · Review")
-        .inner_size(420.0, 290.0)
+        .inner_size(420.0, 360.0)
         .center()
         .decorations(false)
         .resizable(false)
@@ -914,10 +1097,12 @@ pub fn run() {
             let latch = StopLatch::new();
             let driver = InputDriver::new(latch.clone());
             let live = LiveRuntime::new();
+            let last_approved_ms = Arc::new(AtomicU64::new(0));
             let handler = Arc::new(ShellHandler {
                 app: app.handle().clone(),
                 driver: driver.clone(),
                 live: live.clone(),
+                last_approved_ms: Arc::clone(&last_approved_ms),
             });
             let rt = tauri::async_runtime::handle();
             let handle = TaskController::spawn_on(rt.inner(), DEV_MODE, latch, handler);
@@ -925,6 +1110,14 @@ pub fn run() {
             let perms = check_permissions();
             handle.send(Event::UpdatePermissions(perms));
             let monitor = try_start_monitor(&handle, &live);
+            let cap_handle = handle.clone();
+            let capture_worker = CaptureWorker::start(live.frames(), 150, move || {
+                let s = cap_handle.snapshot();
+                !s.standby
+                    && matches!(s.mode, Mode::Watch | Mode::Do)
+                    && s.permissions.screen_recording
+                    && !is_secure_event_input_enabled()
+            });
 
             let memory = app
                 .path()
@@ -943,8 +1136,10 @@ pub fn run() {
                 live,
                 memory,
                 monitor: Mutex::new(monitor),
+                _capture_worker: capture_worker,
                 acp: Arc::new(tokio::sync::Mutex::new(None)),
                 acp_available,
+                last_approved_ms,
             });
 
             build_windows(app.handle(), !perms.accessibility)?;
@@ -972,6 +1167,7 @@ pub fn run() {
             has_api_key,
             save_api_key,
             delete_api_key,
+            select_target_with_decision2,
             escalate_hydrogen,
             acp_status,
             delegate_coding_task,

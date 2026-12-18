@@ -9,6 +9,7 @@ sheetMark.src = markSvg;
 const effectPill = document.getElementById("effectPill")!;
 const sheetQuestion = document.getElementById("sheetQuestion")!;
 const targetContext = document.getElementById("targetContext")!;
+const cropPreview = document.getElementById("cropPreview") as HTMLImageElement;
 const sheetSummary = document.getElementById("sheetSummary")!;
 const sheetRule = document.getElementById("sheetRule")!;
 const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
@@ -25,6 +26,13 @@ function render(snap: TaskSnapshot): void {
   effectPill.className = `effect-pill mono${effect === "send" ? " send" : ""}`;
   sheetQuestion.textContent = label;
   targetContext.textContent = activeRequest.targetContext;
+  if (activeRequest.cropDataUrl) {
+    cropPreview.src = activeRequest.cropDataUrl;
+    cropPreview.hidden = false;
+  } else {
+    cropPreview.hidden = true;
+    cropPreview.removeAttribute("src");
+  }
   sheetSummary.textContent = activeRequest.summary;
   sheetRule.textContent = activeRequest.voiceAllowed
     ? "Say “Allow” or click · re-checks pixel patch before click"

@@ -6,7 +6,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{GeminiError, MODEL_DECISION_2};
+use crate::{GeminiError, UsageDelta, MODEL_DECISION_2};
 
 pub const DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 
@@ -46,6 +46,7 @@ pub struct DecisionResult {
     pub scores: HashMap<String, f64>,
     pub blocked_probability: f64,
     pub confidence: f64,
+    pub usage: UsageDelta,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +158,14 @@ pub fn parse_decision_response(set: &CandidateSet, body: &Value) -> Result<Decis
             }
         }
     }
+    let usage = UsageDelta {
+        duplex_seconds: 0,
+        input_tokens: body
+            .pointer("/usage/input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        output_tokens: 0,
+    };
     Ok(DecisionResult {
         frame_id: set.frame_id.clone(),
         epoch: set.epoch,
@@ -165,6 +174,7 @@ pub fn parse_decision_response(set: &CandidateSet, body: &Value) -> Result<Decis
         scores,
         blocked_probability: blocked,
         confidence,
+        usage,
     })
 }
 
