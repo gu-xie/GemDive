@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://gemdive.app"><img alt="Website: gemdive.app" src="https://img.shields.io/badge/web-gemdive.app-43F0F7?labelColor=0A1230" /></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-164BFF" /></a>
   <img alt="Rust + Tauri 2" src="https://img.shields.io/badge/stack-Rust%20%2B%20Tauri%202-0A1230" />
   <img alt="Gemini Live Duplex 1" src="https://img.shields.io/badge/AI-Gemini%20Live%20Duplex%201-43F0F7?labelColor=0A1230" />
