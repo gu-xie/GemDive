@@ -9,16 +9,45 @@ brandLogo.src = brandWhite;
 const enginesEl = document.getElementById("engines")!;
 const permAx = document.getElementById("permAx") as HTMLButtonElement;
 const permScreen = document.getElementById("permScreen") as HTMLButtonElement;
+const liveLabel = document.getElementById("liveLabel")!;
+const liveToggleBtn = document.getElementById("liveToggleBtn") as HTMLButtonElement;
+const hydrogenForm = document.getElementById("hydrogenForm") as HTMLFormElement;
+const hydrogenGoal = document.getElementById("hydrogenGoal") as HTMLInputElement;
+const acpForm = document.getElementById("acpForm") as HTMLFormElement;
+const acpWorkspace = document.getElementById("acpWorkspace") as HTMLInputElement;
+const toolStatus = document.getElementById("toolStatus")!;
+const usageText = document.getElementById("usageText")!;
+const clearMemBtn = document.getElementById("clearMemBtn") as HTMLButtonElement;
 const devPanel = document.getElementById("devPanel")!;
 const devStatus = document.getElementById("devStatus")!;
 const modeButtons = Array.from(
   document.querySelectorAll<HTMLButtonElement>(".seg [data-mode]"),
 );
 
+let isConnected = false;
+
+async function refreshUsage(): Promise<void> {
+  try {
+    const u = await bridge.getUsageTotals();
+    usageText.textContent = `${u.duplexSeconds}s · ${u.inputTokens} in / ${u.outputTokens} out`;
+  } catch {
+    usageText.textContent = "Usage unavailable";
+  }
+}
+
 function render(snap: TaskSnapshot): void {
+  isConnected = snap.liveConnected;
   for (const btn of modeButtons) {
     btn.setAttribute("aria-pressed", String(!snap.standby && btn.dataset.mode === snap.mode));
   }
+
+  liveLabel.textContent = snap.liveConnected
+    ? `Live · ${snap.liveModel === "gemini-live-1" ? "Live 1" : "Duplex 1"}`
+    : snap.liveError
+      ? `Live · Error`
+      : "Live · Offline";
+  liveToggleBtn.textContent = snap.liveConnected ? "Disconnect" : "Connect";
+  liveToggleBtn.classList.toggle("connected", snap.liveConnected);
 
   enginesEl.replaceChildren(
     ...snap.engines.map((eng) => {
@@ -42,6 +71,7 @@ function render(snap: TaskSnapshot): void {
   permScreen.classList.toggle("ok", snap.permissions.screenRecording);
 
   devPanel.hidden = !snap.devMode;
+  void refreshUsage();
 }
 
 for (const btn of modeButtons) {
@@ -49,6 +79,55 @@ for (const btn of modeButtons) {
     void bridge.setMode(btn.dataset.mode as Mode);
   });
 }
+
+liveToggleBtn.addEventListener("click", async () => {
+  if (isConnected) {
+    await bridge.disconnectLive();
+    toolStatus.textContent = "Disconnected";
+  } else {
+    toolStatus.textContent = "Connecting to Duplex 1…";
+    try {
+      const id = await bridge.connectLive("duplex-1");
+      toolStatus.textContent = `Connected (${id.slice(0, 12)})`;
+    } catch (err) {
+      toolStatus.textContent = String(err);
+    }
+  }
+});
+
+hydrogenForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const goal = hydrogenGoal.value.trim();
+  if (!goal) return;
+  toolStatus.textContent = "Planning with Hydrogen…";
+  try {
+    const count = await bridge.escalateHydrogen(goal);
+    hydrogenGoal.value = "";
+    toolStatus.textContent = `Queued ${count} Hydrogen step(s)`;
+  } catch (err) {
+    toolStatus.textContent = String(err);
+  }
+});
+
+acpForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const ws = acpWorkspace.value.trim();
+  if (!ws) return;
+  toolStatus.textContent = "Starting agy acp…";
+  try {
+    await bridge.delegateCodingTask(ws, "Inspect workspace and await instructions.");
+    acpWorkspace.value = "";
+    toolStatus.textContent = "ACP session started";
+  } catch (err) {
+    toolStatus.textContent = String(err);
+  }
+});
+
+clearMemBtn.addEventListener("click", async () => {
+  await bridge.clearMemory();
+  await refreshUsage();
+  toolStatus.textContent = "History cleared";
+});
 
 permAx.addEventListener("click", async () => {
   await bridge.requestAccessibility();

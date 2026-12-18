@@ -67,6 +67,8 @@ pub enum Event {
     },
     Resume,
     UpdatePermissions(PermissionsState),
+    SetTranscript(Option<String>),
+    RefreshSnapshot,
     /// Dev-only visual preview trigger for cycling the 6 mockup overlay states.
     SetOverlayPreview(OverlayVisualState),
 }
@@ -99,6 +101,7 @@ pub struct TaskEngine {
     pub permissions: PermissionsState,
     pub completed_steps: usize,
     pub status_override: Option<(String, String)>,
+    pub transcript: Option<String>,
     pub dev_mode: bool,
     seen_step_ids: HashSet<String>,
     consent_seq: u64,
@@ -127,6 +130,7 @@ impl TaskEngine {
             permissions: PermissionsState::default(),
             completed_steps: 0,
             status_override: None,
+            transcript: None,
             dev_mode,
             seen_step_ids: HashSet::new(),
             consent_seq: 0,
@@ -249,6 +253,11 @@ impl TaskEngine {
             ],
             completed_steps: self.completed_steps,
             dev_mode: self.dev_mode,
+            active_brief: self.brief.clone(),
+            transcript: self.transcript.clone(),
+            live_connected: false,
+            live_model: None,
+            live_error: None,
         }
     }
 }
@@ -465,6 +474,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     target_context,
                     expires_at_ms: now_ms.saturating_add(CONSENT_TTL_MS),
                     voice_allowed,
+                    crop_data_url: None,
                 };
                 engine.pending_consent = Some(req.clone());
                 cmds.push(Command::ShowConsent(req));
@@ -666,6 +676,15 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     },
                 );
             }
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::SetTranscript(text) => {
+            engine.transcript = text;
+            cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::RefreshSnapshot => {
             cmds.push(Command::PublishSnapshot);
         }
 

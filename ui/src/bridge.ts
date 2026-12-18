@@ -14,6 +14,8 @@ export const bridge = {
   setMode: (mode: Mode) => invoke<void>("set_mode", { mode }),
   toggleStandby: () => invoke<void>("toggle_standby"),
   stopRun: () => invoke<void>("stop_run"),
+  approveBrief: (revision: number) => invoke<void>("approve_brief", { revision }),
+  setDockExpanded: (expanded: boolean) => invoke<void>("set_dock_expanded", { expanded }),
   resumeRun: () => invoke<void>("resume_run"),
   decideConsent: (requestId: string, approved: boolean, channel: ApprovalChannel) =>
     invoke<void>("decide_consent", { requestId, approved, channel }),

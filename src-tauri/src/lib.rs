@@ -172,7 +172,7 @@ impl CommandHandler for ShellHandler {
     fn on_snapshot(&self, snapshot: &TaskSnapshot) {
         let mut enriched = snapshot.clone();
         if let Some(state) = self.app.try_state::<AppState>() {
-            enrich_snapshot(&mut enriched, state.acp_available);
+            enrich_snapshot(&mut enriched, state.acp_available, &state.live);
         }
         let _ = self.app.emit(SNAPSHOT_EVENT, &enriched);
     }
@@ -184,18 +184,22 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn try_start_monitor(handle: &TaskHandle) -> Option<TakeoverMonitor> {
+fn try_start_monitor(handle: &TaskHandle, live: &LiveRuntime) -> Option<TakeoverMonitor> {
     let latch = handle.latch().clone();
     let cb_handle = handle.clone();
+    let cb_live = live.clone();
     match TakeoverMonitor::start(latch, move |ev| match ev {
         MonitorEvent::Interrupt { reason, epoch } => {
             cb_handle.send(Event::Interrupt {
                 reason,
                 latch_epoch: Some(epoch),
             });
+            cb_live.flush_audio();
         }
         MonitorEvent::ToggleStandby => {
+            let was_standby = cb_handle.snapshot().standby;
             cb_handle.send(Event::ToggleStandby);
+            maybe_autoconnect_live(cb_live.clone(), cb_handle.clone(), !was_standby);
         }
     }) {
         Ok(mon) => {
@@ -209,7 +213,28 @@ fn try_start_monitor(handle: &TaskHandle) -> Option<TakeoverMonitor> {
     }
 }
 
-fn enrich_snapshot(snap: &mut TaskSnapshot, acp_available: bool) {
+fn enrich_snapshot(snap: &mut TaskSnapshot, acp_available: bool, live: &LiveRuntime) {
+    let ls = live.status();
+    snap.live_connected = ls.connected;
+    snap.live_model = ls.model.clone();
+    snap.live_error = ls.error;
+    if let Some(card) = snap.engines.iter_mut().find(|e| e.id == "duplex-1") {
+        if ls.connected {
+            card.status = EngineStatus::Active;
+            card.detail = if snap.mode == Mode::Talk {
+                "Voice".into()
+            } else {
+                "1 FPS".into()
+            };
+        } else {
+            card.status = EngineStatus::Standby;
+            card.detail = if snap.live_error.is_some() {
+                "Error".into()
+            } else {
+                "Idle".into()
+            };
+        }
+    }
     if let Some(card) = snap.engines.iter_mut().find(|e| e.id == "agy-acp") {
         if acp_available {
             card.status = EngineStatus::Linked;
@@ -221,26 +246,75 @@ fn enrich_snapshot(snap: &mut TaskSnapshot, acp_available: bool) {
     }
 }
 
+fn maybe_autoconnect_live(live: LiveRuntime, handle: TaskHandle, entering_standby: bool) {
+    if entering_standby {
+        live.stop();
+        handle.send(Event::RefreshSnapshot);
+        return;
+    }
+    if live.is_connected() {
+        return;
+    }
+    let Some(api_key) = keychain::load_api_key() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = live
+            .connect(LiveModel::Duplex1, api_key, handle.clone(), None)
+            .await
+        {
+            warn!(%err, "auto-connect to Gemini Live failed");
+        }
+        handle.send(Event::RefreshSnapshot);
+    });
+}
+
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> TaskSnapshot {
     let mut snap = state.handle.snapshot();
-    enrich_snapshot(&mut snap, state.acp_available);
+    enrich_snapshot(&mut snap, state.acp_available, &state.live);
     snap
 }
 
 #[tauri::command]
 fn set_mode(state: State<'_, AppState>, mode: Mode) {
     state.handle.send(Event::SetMode(mode));
+    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), false);
 }
 
 #[tauri::command]
 fn toggle_standby(state: State<'_, AppState>) {
+    let was_standby = state.handle.snapshot().standby;
     state.handle.send(Event::ToggleStandby);
+    maybe_autoconnect_live(state.live.clone(), state.handle.clone(), !was_standby);
 }
 
 #[tauri::command]
 fn stop_run(state: State<'_, AppState>) {
     state.handle.interrupt_now(InterruptReason::StopButton);
+    state.live.flush_audio();
+}
+
+#[tauri::command]
+fn approve_brief(state: State<'_, AppState>, revision: u64) {
+    state.handle.send(Event::ApproveBrief { revision });
+}
+
+#[tauri::command]
+fn set_dock_expanded(app: AppHandle, expanded: bool) {
+    if let Some(dock) = app.get_webview_window("dock") {
+        let new_h = if expanded { 112.0 } else { 66.0 };
+        let scale = dock.scale_factor().unwrap_or(2.0);
+        if let (Ok(pos), Ok(size)) = (dock.outer_position(), dock.outer_size()) {
+            let old_h = size.height as f64 / scale;
+            let dy = new_h - old_h;
+            let _ = dock.set_size(LogicalSize::new(600.0, new_h));
+            let _ = dock.set_position(LogicalPosition::new(
+                pos.x as f64 / scale,
+                (pos.y as f64 / scale - dy).max(24.0),
+            ));
+        }
+    }
 }
 
 #[tauri::command]
@@ -270,7 +344,7 @@ fn refresh_permissions(state: State<'_, AppState>) {
     if perms.accessibility {
         let mut guard = state.monitor.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = try_start_monitor(&state.handle);
+            *guard = try_start_monitor(&state.handle, &state.live);
         }
     }
 }
@@ -318,15 +392,18 @@ async fn connect_live(state: State<'_, AppState>, model: Option<LiveModel>) -> R
     let api_key = keychain::load_api_key()
         .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
     let chosen = model.unwrap_or(LiveModel::Duplex1);
-    state
+    let res = state
         .live
         .connect(chosen, api_key, state.handle.clone(), None)
-        .await
+        .await;
+    state.handle.send(Event::RefreshSnapshot);
+    res
 }
 
 #[tauri::command]
 fn disconnect_live(state: State<'_, AppState>) {
     state.live.stop();
+    state.handle.send(Event::RefreshSnapshot);
 }
 
 #[tauri::command]
@@ -696,7 +773,7 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
     let _ = overlay.set_ignore_cursor_events(true);
 
     // Floating dock anchored bottom-center above the macOS Dock.
-    let dock_w = 580.0;
+    let dock_w = 600.0;
     let dock_h = 66.0;
     let log_x = mon_x / scale;
     let log_y = mon_y / scale;
@@ -719,7 +796,7 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
     let _ = dock.set_size(LogicalSize::new(dock_w, dock_h));
 
     // Menu bar popover (hidden until tray click; hides on blur).
-    let tray_h = if DEV_MODE { 470.0 } else { 320.0 };
+    let tray_h = if DEV_MODE { 600.0 } else { 460.0 };
     let tray = WebviewWindowBuilder::new(app, "tray", WebviewUrl::App("tray.html".into()))
         .title("GemDive Menu")
         .inner_size(280.0, tray_h)
@@ -847,7 +924,7 @@ pub fn run() {
 
             let perms = check_permissions();
             handle.send(Event::UpdatePermissions(perms));
-            let monitor = try_start_monitor(&handle);
+            let monitor = try_start_monitor(&handle, &live);
 
             let memory = app
                 .path()
@@ -879,6 +956,8 @@ pub fn run() {
             set_mode,
             toggle_standby,
             stop_run,
+            approve_brief,
+            set_dock_expanded,
             resume_run,
             decide_consent,
             refresh_permissions,

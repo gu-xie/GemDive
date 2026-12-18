@@ -18,6 +18,11 @@
         <button data-mode="do" type="button">Do</button>
       </div>
 
+      <section class="live-row">
+        <span class="live-label" id="liveLabel">Live · Offline</span>
+        <button class="live-btn" id="liveToggleBtn" type="button">Connect</button>
+      </section>
+
       <section class="engines" id="engines"></section>
 
       <section class="perms">
@@ -29,6 +34,23 @@
           <span>Screen Recording</span>
           <button class="perm-badge mono" id="permScreen" type="button">Checking</button>
         </div>
+      </section>
+
+      <section class="tools-box">
+        <form class="mini-form" id="hydrogenForm">
+          <input id="hydrogenGoal" type="text" placeholder="Escalate goal to Hydrogen…" />
+          <button type="submit">Plan</button>
+        </form>
+        <form class="mini-form" id="acpForm">
+          <input id="acpWorkspace" type="text" placeholder="ACP workspace path…" />
+          <button type="submit" id="acpBtn">Run</button>
+        </form>
+        <div class="tool-status mono" id="toolStatus"></div>
+      </section>
+
+      <section class="usage-row mono">
+        <span id="usageText">0s · 0 in / 0 out</span>
+        <button id="clearMemBtn" type="button">Clear</button>
       </section>
 
       <section class="dev-panel" id="devPanel" hidden>

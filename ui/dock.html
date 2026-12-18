@@ -6,20 +6,33 @@
     <title>GemDive Dock</title>
   </head>
   <body>
-    <div class="dock" data-tauri-drag-region>
-      <div class="wave idle" id="wave" aria-hidden="true" data-tauri-drag-region>
-        <i></i><i></i><i></i><i></i>
+    <div class="dock-shell">
+      <form class="typed-bar" id="typedBar" hidden>
+        <input
+          id="typedInput"
+          type="text"
+          autocomplete="off"
+          placeholder="Type a command or correction (e.g. scroll down, wait, use TextEdit)…"
+          aria-label="Typed command or correction"
+        />
+        <button class="typed-send" type="submit">Send</button>
+      </form>
+      <div class="dock" data-tauri-drag-region>
+        <div class="wave idle" id="wave" aria-hidden="true" data-tauri-drag-region>
+          <i></i><i></i><i></i><i></i>
+        </div>
+        <div class="dock-copy" data-tauri-drag-region>
+          <span class="dock-mode" id="modeTitle" data-tauri-drag-region>Standby · ⌃ Space</span>
+          <span class="dock-sub" id="modeSub" data-tauri-drag-region>Press Ctrl + Space to talk</span>
+        </div>
+        <div class="mode-pills" role="group" aria-label="Mode">
+          <button data-mode="talk" type="button">Talk</button>
+          <button data-mode="watch" type="button">Watch</button>
+          <button data-mode="do" type="button">Do</button>
+        </div>
+        <button class="dock-type mono" id="typeToggle" type="button" title="Type command (⌘K)">⌘K</button>
+        <button class="dock-action muted" id="actionBtn" type="button">Ask</button>
       </div>
-      <div class="dock-copy" data-tauri-drag-region>
-        <span class="dock-mode" id="modeTitle" data-tauri-drag-region>Standby · ⌃ Space</span>
-        <span class="dock-sub" id="modeSub" data-tauri-drag-region>Press Ctrl + Space to talk</span>
-      </div>
-      <div class="mode-pills" role="group" aria-label="Mode">
-        <button data-mode="talk" type="button">Talk</button>
-        <button data-mode="watch" type="button">Watch</button>
-        <button data-mode="do" type="button">Do</button>
-      </div>
-      <button class="dock-action muted" id="actionBtn" type="button">Ask</button>
     </div>
     <script type="module" src="/src/dock.ts"></script>
   </body>
