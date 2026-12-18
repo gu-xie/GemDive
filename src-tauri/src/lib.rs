@@ -8,10 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use gemdive_acp::{is_agy_installed, AcpSession, AcpSessionInfo};
+use gemdive_acp::{is_agy_installed, AcpEvent, AcpSession, AcpSessionInfo};
 use gemdive_capture::{
-    capture_main_display, crop_jpeg, patch_matches, render_marked_copy, CaptureWorker, MarkedBox,
-    LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE,
+    capture_main_display, crop_jpeg, patch_matches, recognize_text, render_marked_copy,
+    CaptureWorker, MarkedBox, LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE,
 };
 use gemdive_core::guard::{
     validate_batch, DEFAULT_PATCH_MAX_DIFF, POST_APPROVAL_PAUSE_MS, UNCHANGED_FRAME_RETRY_MS,
@@ -46,6 +46,12 @@ use tracing::{info, warn};
 const SNAPSHOT_EVENT: &str = "gemdive://snapshot";
 const DEV_MODE: bool = cfg!(debug_assertions);
 
+#[derive(Default)]
+struct AcpUiState {
+    running: bool,
+    status_text: Option<String>,
+}
+
 struct AppState {
     handle: TaskHandle,
     driver: InputDriver,
@@ -54,6 +60,7 @@ struct AppState {
     monitor: Mutex<Option<TakeoverMonitor>>,
     _capture_worker: CaptureWorker,
     acp: Arc<tokio::sync::Mutex<Option<AcpSession>>>,
+    acp_ui: Arc<Mutex<AcpUiState>>,
     acp_available: bool,
     last_approved_ms: Arc<AtomicU64>,
 }
@@ -214,7 +221,7 @@ impl CommandHandler for ShellHandler {
     fn on_snapshot(&self, snapshot: &TaskSnapshot) {
         let mut enriched = snapshot.clone();
         if let Some(state) = self.app.try_state::<AppState>() {
-            enrich_snapshot(&mut enriched, state.acp_available, &state.live);
+            enrich_snapshot(&mut enriched, state.acp_available, &state.acp_ui, &state.live);
         }
         let _ = self.app.emit(SNAPSHOT_EVENT, &enriched);
     }
@@ -226,10 +233,39 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn try_start_monitor(handle: &TaskHandle, live: &LiveRuntime) -> Option<TakeoverMonitor> {
+fn spawn_cancel_acp(
+    acp: Arc<tokio::sync::Mutex<Option<AcpSession>>>,
+    acp_ui: Arc<Mutex<AcpUiState>>,
+    handle: TaskHandle,
+) {
+    tauri::async_runtime::spawn(async move {
+        let prev = acp.lock().await.take();
+        if let Some(sess) = prev {
+            if let Ok(mut ui) = acp_ui.lock() {
+                ui.status_text = Some("Cancellation pending…".into());
+            }
+            handle.send(Event::RefreshSnapshot);
+            sess.cancel().await;
+            if let Ok(mut ui) = acp_ui.lock() {
+                ui.running = false;
+                ui.status_text = Some("Cancelled".into());
+            }
+            handle.send(Event::RefreshSnapshot);
+        }
+    });
+}
+
+fn try_start_monitor(
+    handle: &TaskHandle,
+    live: &LiveRuntime,
+    acp: &Arc<tokio::sync::Mutex<Option<AcpSession>>>,
+    acp_ui: &Arc<Mutex<AcpUiState>>,
+) -> Option<TakeoverMonitor> {
     let latch = handle.latch().clone();
     let cb_handle = handle.clone();
     let cb_live = live.clone();
+    let cb_acp = Arc::clone(acp);
+    let cb_acp_ui = Arc::clone(acp_ui);
     match TakeoverMonitor::start(latch, move |ev| match ev {
         MonitorEvent::Interrupt { reason, epoch } => {
             cb_handle.send(Event::Interrupt {
@@ -237,6 +273,13 @@ fn try_start_monitor(handle: &TaskHandle, live: &LiveRuntime) -> Option<Takeover
                 latch_epoch: Some(epoch),
             });
             cb_live.flush_audio();
+            if reason.is_hard_stop() {
+                spawn_cancel_acp(
+                    Arc::clone(&cb_acp),
+                    Arc::clone(&cb_acp_ui),
+                    cb_handle.clone(),
+                );
+            }
         }
         MonitorEvent::ToggleStandby => {
             let was_standby = cb_handle.snapshot().standby;
@@ -255,7 +298,12 @@ fn try_start_monitor(handle: &TaskHandle, live: &LiveRuntime) -> Option<Takeover
     }
 }
 
-fn enrich_snapshot(snap: &mut TaskSnapshot, acp_available: bool, live: &LiveRuntime) {
+fn enrich_snapshot(
+    snap: &mut TaskSnapshot,
+    acp_available: bool,
+    acp_ui: &Arc<Mutex<AcpUiState>>,
+    live: &LiveRuntime,
+) {
     let ls = live.status();
     snap.live_connected = ls.connected;
     snap.live_model = ls.model.clone();
@@ -294,8 +342,15 @@ fn enrich_snapshot(snap: &mut TaskSnapshot, acp_available: bool, live: &LiveRunt
             }
         }
     }
+    if let Ok(ui) = acp_ui.lock() {
+        snap.acp_running = ui.running;
+        snap.acp_status_text = ui.status_text.clone();
+    }
     if let Some(card) = snap.engines.iter_mut().find(|e| e.id == "agy-acp") {
-        if acp_available {
+        if snap.acp_running {
+            card.status = EngineStatus::Active;
+            card.detail = "Running".into();
+        } else if acp_available {
             card.status = EngineStatus::Linked;
             card.detail = "Linked".into();
         } else {
@@ -331,7 +386,7 @@ fn maybe_autoconnect_live(live: LiveRuntime, handle: TaskHandle, entering_standb
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> TaskSnapshot {
     let mut snap = state.handle.snapshot();
-    enrich_snapshot(&mut snap, state.acp_available, &state.live);
+    enrich_snapshot(&mut snap, state.acp_available, &state.acp_ui, &state.live);
     snap
 }
 
@@ -352,6 +407,11 @@ fn toggle_standby(state: State<'_, AppState>) {
 fn stop_run(state: State<'_, AppState>) {
     state.handle.interrupt_now(InterruptReason::StopButton);
     state.live.flush_audio();
+    spawn_cancel_acp(
+        Arc::clone(&state.acp),
+        Arc::clone(&state.acp_ui),
+        state.handle.clone(),
+    );
 }
 
 #[tauri::command]
@@ -407,7 +467,7 @@ fn refresh_permissions(state: State<'_, AppState>) {
     if perms.accessibility {
         let mut guard = state.monitor.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            *guard = try_start_monitor(&state.handle, &state.live);
+            *guard = try_start_monitor(&state.handle, &state.live, &state.acp, &state.acp_ui);
         }
     }
 }
@@ -727,31 +787,107 @@ fn acp_status(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
+async fn ocr_screen_region(
+    state: State<'_, AppState>,
+    region: Option<gemdive_core::Rect>,
+) -> Result<Vec<String>, String> {
+    if !check_permissions().screen_recording {
+        return Err("Grant Screen Recording permission first".into());
+    }
+    let ts = now_ms();
+    let cached = state.live.frames().lock().ok().and_then(|c| c.get_fresh(ts));
+    let frame = match cached {
+        Some(f) => f,
+        None => {
+            let f = tauri::async_runtime::spawn_blocking(move || {
+                capture_main_display(format!("ocr-{ts}"), ts)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            if let Ok(mut guard) = state.live.frames().lock() {
+                guard.push(f)
+            } else {
+                Arc::new(f)
+            }
+        }
+    };
+    let scaled = region.map(|r| gemdive_core::Rect {
+        x: r.x * frame.meta.scale,
+        y: r.y * frame.meta.scale,
+        width: r.width * frame.meta.scale,
+        height: r.height * frame.meta.scale,
+    });
+    tauri::async_runtime::spawn_blocking(move || recognize_text(&frame, scaled))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn delegate_coding_task(
     state: State<'_, AppState>,
     workspace: String,
     prompt: String,
 ) -> Result<AcpSessionInfo, String> {
     let rev = state.handle.snapshot().revision;
-    let sess = AcpSession::start(&PathBuf::from(workspace), rev)
+    let (sess, mut events) = AcpSession::start(&PathBuf::from(workspace), rev)
         .await
         .map_err(|e| e.to_string())?;
     sess.send_prompt(&prompt).await.map_err(|e| e.to_string())?;
     let info = sess.info();
-    let mut guard = state.acp.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.cancel().await;
+    {
+        let mut guard = state.acp.lock().await;
+        if let Some(prev) = guard.take() {
+            prev.cancel().await;
+        }
+        *guard = Some(sess);
     }
-    *guard = Some(sess);
+    if let Ok(mut ui) = state.acp_ui.lock() {
+        ui.running = true;
+        ui.status_text = Some("Running…".into());
+    }
+    state.handle.send(Event::RefreshSnapshot);
+
+    let acp_ui = Arc::clone(&state.acp_ui);
+    let handle = state.handle.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(ev) = events.recv().await {
+            if let Ok(mut ui) = acp_ui.lock() {
+                match ev {
+                    AcpEvent::Progress(msg) => ui.status_text = Some(msg),
+                    AcpEvent::PermissionRequest { description, .. } => {
+                        ui.status_text = Some(format!("Needs permission: {description}"));
+                    }
+                    AcpEvent::Error(err) => ui.status_text = Some(format!("Error: {err}")),
+                    AcpEvent::CancelPending => ui.status_text = Some("Cancellation pending…".into()),
+                    AcpEvent::Cancelled => {
+                        ui.running = false;
+                        ui.status_text = Some("Cancelled".into());
+                    }
+                    AcpEvent::Exited(code) => {
+                        ui.running = false;
+                        ui.status_text = Some(match code {
+                            Some(0) => "Completed".into(),
+                            Some(c) => format!("Exited ({c})"),
+                            None => "Finished".into(),
+                        });
+                    }
+                }
+            }
+            handle.send(Event::RefreshSnapshot);
+        }
+    });
     Ok(info)
 }
 
 #[tauri::command]
 async fn cancel_coding_task(state: State<'_, AppState>) -> Result<(), String> {
-    let mut guard = state.acp.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.cancel().await;
-    }
+    spawn_cancel_acp(
+        Arc::clone(&state.acp),
+        Arc::clone(&state.acp_ui),
+        state.handle.clone(),
+    );
     Ok(())
 }
 
@@ -921,6 +1057,32 @@ async fn dev_input_proof_of_life(state: State<'_, AppState>) -> Result<String, S
     }
 }
 
+fn sync_overlay_bounds(app: &AppHandle) {
+    let Some(overlay) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let monitors = app.available_monitors().unwrap_or_default();
+    if monitors.is_empty() {
+        return;
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for m in monitors {
+        let p = m.position();
+        let s = m.size();
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x + s.width as i32);
+        max_y = max_y.max(p.y + s.height as i32);
+    }
+    let w = (max_x - min_x).max(1) as u32;
+    let h = (max_y - min_y).max(1) as u32;
+    let _ = overlay.set_position(PhysicalPosition::new(min_x, min_y));
+    let _ = overlay.set_size(PhysicalSize::new(w, h));
+}
+
 fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
     let (mon_x, mon_y, mon_w, mon_h, scale) = app
         .primary_monitor()?
@@ -951,9 +1113,14 @@ fn build_windows(app: &AppHandle, show_onboarding: bool) -> tauri::Result<()> {
         .content_protected(true)
         .visible(true)
         .build()?;
-    let _ = overlay.set_position(PhysicalPosition::new(mon_x as i32, mon_y as i32));
-    let _ = overlay.set_size(PhysicalSize::new(mon_w as u32, mon_h as u32));
     let _ = overlay.set_ignore_cursor_events(true);
+    sync_overlay_bounds(app);
+    let app_for_overlay = app.clone();
+    overlay.on_window_event(move |ev| {
+        if matches!(ev, WindowEvent::ScaleFactorChanged { .. }) {
+            sync_overlay_bounds(&app_for_overlay);
+        }
+    });
 
     // Floating dock anchored bottom-center above the macOS Dock.
     let dock_w = 600.0;
@@ -1094,9 +1261,19 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            let memory = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .and_then(|dir| MemoryStore::open(dir.join("gemdive.db")).ok())
+                .unwrap_or_else(|| {
+                    warn!("falling back to in-memory SQLite store");
+                    MemoryStore::open_in_memory().expect("in-memory sqlite")
+                });
+
             let latch = StopLatch::new();
             let driver = InputDriver::new(latch.clone());
-            let live = LiveRuntime::new();
+            let live = LiveRuntime::new(memory.clone());
             let last_approved_ms = Arc::new(AtomicU64::new(0));
             let handler = Arc::new(ShellHandler {
                 app: app.handle().clone(),
@@ -1109,7 +1286,9 @@ pub fn run() {
 
             let perms = check_permissions();
             handle.send(Event::UpdatePermissions(perms));
-            let monitor = try_start_monitor(&handle, &live);
+            let acp = Arc::new(tokio::sync::Mutex::new(None));
+            let acp_ui = Arc::new(Mutex::new(AcpUiState::default()));
+            let monitor = try_start_monitor(&handle, &live, &acp, &acp_ui);
             let cap_handle = handle.clone();
             let capture_worker = CaptureWorker::start(live.frames(), 150, move || {
                 let s = cap_handle.snapshot();
@@ -1119,16 +1298,6 @@ pub fn run() {
                     && !is_secure_event_input_enabled()
             });
 
-            let memory = app
-                .path()
-                .app_data_dir()
-                .ok()
-                .and_then(|dir| MemoryStore::open(dir.join("gemdive.db")).ok())
-                .unwrap_or_else(|| {
-                    warn!("falling back to in-memory SQLite store");
-                    MemoryStore::open_in_memory().expect("in-memory sqlite")
-                });
-
             let acp_available = is_agy_installed();
             app.manage(AppState {
                 handle,
@@ -1137,7 +1306,8 @@ pub fn run() {
                 memory,
                 monitor: Mutex::new(monitor),
                 _capture_worker: capture_worker,
-                acp: Arc::new(tokio::sync::Mutex::new(None)),
+                acp,
+                acp_ui,
                 acp_available,
                 last_approved_ms,
             });
@@ -1168,6 +1338,7 @@ pub fn run() {
             save_api_key,
             delete_api_key,
             select_target_with_decision2,
+            ocr_screen_region,
             escalate_hydrogen,
             acp_status,
             delegate_coding_task,

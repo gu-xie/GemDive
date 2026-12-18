@@ -9,12 +9,14 @@ brandLogo.src = brandWhite;
 const enginesEl = document.getElementById("engines")!;
 const permAx = document.getElementById("permAx") as HTMLButtonElement;
 const permScreen = document.getElementById("permScreen") as HTMLButtonElement;
+const permMic = document.getElementById("permMic")!;
 const liveLabel = document.getElementById("liveLabel")!;
 const liveToggleBtn = document.getElementById("liveToggleBtn") as HTMLButtonElement;
 const hydrogenForm = document.getElementById("hydrogenForm") as HTMLFormElement;
 const hydrogenGoal = document.getElementById("hydrogenGoal") as HTMLInputElement;
 const acpForm = document.getElementById("acpForm") as HTMLFormElement;
 const acpWorkspace = document.getElementById("acpWorkspace") as HTMLInputElement;
+const acpCancelBtn = document.getElementById("acpCancelBtn") as HTMLButtonElement;
 const toolStatus = document.getElementById("toolStatus")!;
 const usageText = document.getElementById("usageText")!;
 const clearMemBtn = document.getElementById("clearMemBtn") as HTMLButtonElement;
@@ -69,6 +71,12 @@ function render(snap: TaskSnapshot): void {
   permAx.classList.toggle("ok", snap.permissions.accessibility);
   permScreen.textContent = snap.permissions.screenRecording ? "Granted" : "Grant";
   permScreen.classList.toggle("ok", snap.permissions.screenRecording);
+  permMic.textContent = snap.permissions.microphone ? "Granted" : "Not set";
+  permMic.classList.toggle("ok", snap.permissions.microphone);
+  acpCancelBtn.hidden = !snap.acpRunning;
+  if (snap.acpStatusText && snap.acpRunning) {
+    toolStatus.textContent = `ACP: ${snap.acpStatusText}`;
+  }
 
   devPanel.hidden = !snap.devMode;
   void refreshUsage();
@@ -121,6 +129,11 @@ acpForm.addEventListener("submit", async (e) => {
   } catch (err) {
     toolStatus.textContent = String(err);
   }
+});
+
+acpCancelBtn.addEventListener("click", async () => {
+  await bridge.cancelCodingTask();
+  toolStatus.textContent = "ACP: Cancellation pending…";
 });
 
 clearMemBtn.addEventListener("click", async () => {

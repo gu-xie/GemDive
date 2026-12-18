@@ -40,6 +40,8 @@ export const bridge = {
   deleteApiKey: () => invoke<void>("delete_api_key"),
   selectTargetWithDecision2: (goal: string) =>
     invoke<string>("select_target_with_decision2", { goal }),
+  ocrScreenRegion: (region?: { x: number; y: number; width: number; height: number }) =>
+    invoke<string[]>("ocr_screen_region", { region }),
   escalateHydrogen: (goal: string, context?: string) =>
     invoke<number>("escalate_hydrogen", { goal, context }),
   acpStatus: () => invoke<boolean>("acp_status"),

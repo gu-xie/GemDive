@@ -1,5 +1,6 @@
 //! macOS Keychain storage for the Gemini API key with `GEMINI_API_KEY` env fallback.
-//! Never logs secret values.
+//! Uses `security-framework` directly so secrets never appear in process arguments
+//! or logs.
 
 #[cfg(target_os = "macos")]
 const SERVICE: &str = "com.guxie.gemdive";
@@ -15,15 +16,12 @@ pub fn load_api_key() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/usr/bin/security")
-            .args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let s = String::from_utf8(out.stdout).ok()?;
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        if let Ok(bytes) = security_framework::passwords::get_generic_password(SERVICE, ACCOUNT) {
+            if let Ok(s) = String::from_utf8(bytes) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
     }
@@ -41,24 +39,8 @@ pub fn save_api_key(key: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                SERVICE,
-                "-a",
-                ACCOUNT,
-                "-w",
-                trimmed,
-            ])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("Failed to save API key to macOS Keychain".into())
-        }
+        security_framework::passwords::set_generic_password(SERVICE, ACCOUNT, trimmed.as_bytes())
+            .map_err(|_| "Failed to save API key to macOS Keychain".to_string())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -69,9 +51,7 @@ pub fn save_api_key(key: &str) -> Result<(), String> {
 pub fn delete_api_key() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-s", SERVICE, "-a", ACCOUNT])
-            .status();
+        let _ = security_framework::passwords::delete_generic_password(SERVICE, ACCOUNT);
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]

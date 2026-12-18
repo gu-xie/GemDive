@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gemdive_audio::{silence_chunk_20ms, start_streams, PlaybackQueue};
 use gemdive_capture::{capture_main_display, FrameCache, LiveFrameGate, LIVE_STREAM_INTERVAL_MS};
 use gemdive_core::{
-    ActionKind, EffectKind, Event, InterruptReason, LocalCommand, Mode, Point, Proposal, Rect,
-    TaskBrief, TaskHandle,
+    ActionKind, EffectKind, Event, InterruptReason, LocalCommand, MemoryStore, Mode, Point,
+    Proposal, Rect, TaskBrief, TaskHandle, UsageEntry,
 };
 use gemdive_gemini::live::{LiveConfig, LiveInbound, LiveModel, LiveOutbound, LiveSession};
 use serde_json::{json, Value};
@@ -32,27 +32,24 @@ pub struct LiveStatus {
 pub struct LiveRuntime {
     playback: PlaybackQueue,
     frames: Arc<Mutex<FrameCache>>,
+    memory: MemoryStore,
     inner: Arc<Mutex<Option<ActiveSession>>>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
 struct ActiveSession {
     session: LiveSession,
+    started_at_ms: u64,
     cancel: CancellationToken,
     audio_stop: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
-impl Default for LiveRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LiveRuntime {
-    pub fn new() -> Self {
+    pub fn new(memory: MemoryStore) -> Self {
         Self {
             playback: PlaybackQueue::new(),
             frames: Arc::new(Mutex::new(FrameCache::new())),
+            memory,
             inner: Arc::new(Mutex::new(None)),
             last_error: Arc::new(Mutex::new(None)),
         }
@@ -89,14 +86,33 @@ impl LiveRuntime {
     }
 
     pub fn stop(&self) {
-        self.playback.flush();
+        self.flush_audio();
         let prev = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(active) = prev {
+            self.record_elapsed(&active.session, active.started_at_ms);
             active.cancel.cancel();
             active.session.close();
             if let Some(tx) = active.audio_stop {
                 let _ = tx.send(());
             }
+        }
+    }
+
+    fn record_elapsed(&self, session: &LiveSession, started_at_ms: u64) {
+        if session.model() != LiveModel::Duplex1 {
+            return;
+        }
+        let now = now_ms();
+        let secs = now.saturating_sub(started_at_ms) / 1_000;
+        if secs > 0 {
+            let _ = self.memory.record_usage(&UsageEntry {
+                request_id: session.interaction_id().to_string(),
+                model: session.model().as_str().to_string(),
+                duplex_seconds: secs,
+                input_tokens: 0,
+                output_tokens: 0,
+                recorded_at_ms: now,
+            });
         }
     }
 
@@ -127,6 +143,7 @@ impl LiveRuntime {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let interaction_id = session.interaction_id().to_string();
 
+        let started_at_ms = now_ms();
         let cancel = CancellationToken::new();
         let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
         self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
@@ -135,12 +152,14 @@ impl LiveRuntime {
             api_key,
             handle,
             session.clone(),
+            started_at_ms,
             inbound,
             cancel.clone(),
         );
 
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSession {
             session,
+            started_at_ms,
             cancel,
             audio_stop,
         });
@@ -159,6 +178,7 @@ impl LiveRuntime {
             .await
             .map_err(|e| e.to_string())?;
         self.stop();
+        let started_at_ms = now_ms();
         let cancel = CancellationToken::new();
         let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
         self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
@@ -167,11 +187,13 @@ impl LiveRuntime {
             api_key,
             handle,
             session.clone(),
+            started_at_ms,
             inbound,
             cancel.clone(),
         );
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSession {
             session,
+            started_at_ms,
             cancel,
             audio_stop,
         });
@@ -317,21 +339,27 @@ impl LiveRuntime {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_inbound_loop(
         &self,
         model: LiveModel,
         api_key: String,
         handle: TaskHandle,
         session: LiveSession,
+        started_at_ms: u64,
         mut inbound: mpsc::UnboundedReceiver<LiveInbound>,
         cancel: CancellationToken,
     ) {
         let playback = self.playback.clone();
         let runtime = self.clone();
         tokio::spawn(async move {
+            let mut usage_tick = tokio::time::interval(Duration::from_secs(10));
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
+                    _ = usage_tick.tick() => {
+                        runtime.record_elapsed(&session, started_at_ms);
+                    }
                     ev = inbound.recv() => {
                         let Some(ev) = ev else { break };
                         match ev {
@@ -373,6 +401,25 @@ impl LiveRuntime {
                                     runtime.stop();
                                 }
                                 break;
+                            }
+                            LiveInbound::Usage {
+                                input_tokens,
+                                output_tokens,
+                            } => {
+                                let now = now_ms();
+                                let secs = if model == LiveModel::Duplex1 {
+                                    now.saturating_sub(started_at_ms) / 1_000
+                                } else {
+                                    0
+                                };
+                                let _ = runtime.memory.record_usage(&UsageEntry {
+                                    request_id: session.interaction_id().to_string(),
+                                    model: model.as_str().to_string(),
+                                    duplex_seconds: secs,
+                                    input_tokens,
+                                    output_tokens,
+                                    recorded_at_ms: now,
+                                });
                             }
                             LiveInbound::Closed { reason } => {
                                 info!(%reason, "live session closed");

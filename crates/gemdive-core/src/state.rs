@@ -279,4 +279,6 @@ pub struct TaskSnapshot {
     pub live_connected: bool,
     pub live_model: Option<String>,
     pub live_error: Option<String>,
+    pub acp_running: bool,
+    pub acp_status_text: Option<String>,
 }
