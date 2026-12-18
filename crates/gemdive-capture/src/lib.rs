@@ -28,6 +28,10 @@ pub const FRAME_CACHE_TTL_MS: u64 = 180;
 /// Maximum continuous Live upload cadence (1 FPS per stream).
 pub const LIVE_STREAM_INTERVAL_MS: u64 = 1_000;
 
+/// Maximum time (ms) to suppress unchanged frames before sending a keepalive
+/// frame so full-duplex Live sessions do not assume screen sharing stopped.
+pub const LIVE_FRAME_KEEPALIVE_MS: u64 = 5_000;
+
 /// Maximum long edge (pixels) for continuous 1 FPS Live JPEG uploads.
 pub const LIVE_MAX_LONG_EDGE: u32 = 1_280;
 
@@ -237,7 +241,10 @@ impl LiveFrameGate {
             }
         }
         let hash = frame.content_hash();
-        if self.last_hash == Some(hash) {
+        let keepalive_due = self
+            .last_sent_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) >= LIVE_FRAME_KEEPALIVE_MS);
+        if self.last_hash == Some(hash) && !keepalive_due {
             return Ok(None);
         }
         let jpeg = frame.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)?;
@@ -549,9 +556,11 @@ mod tests {
         assert!(gate.take_if_changed(&f1, 0).unwrap().is_some());
         // Too soon (< 1000 ms).
         assert!(gate.take_if_changed(&f2, 500).unwrap().is_none());
-        // Elapsed, but unchanged content.
+        // Elapsed, but unchanged content (before keepalive).
         assert!(gate.take_if_changed(&f3, 1200).unwrap().is_none());
+        // Unchanged content after keepalive interval is resent.
+        assert!(gate.take_if_changed(&f3, 5200).unwrap().is_some());
         // Elapsed and changed.
-        assert!(gate.take_if_changed(&f4, 1500).unwrap().is_some());
+        assert!(gate.take_if_changed(&f4, 6500).unwrap().is_some());
     }
 }

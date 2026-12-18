@@ -1055,7 +1055,7 @@ async fn step_result(
     }
 }
 
-const ACTION_FORMAT_HINT: &str = "Expected {\"type\":\"move\"|\"click\"|\"double_click\",\"x\":0..1000,\"y\":0..1000}, {\"type\":\"type_text\",\"text\":\"...\"}, {\"type\":\"key_chord\",\"key\":\"enter\",\"modifiers\":[\"cmd\"]}, {\"type\":\"scroll\",\"dx\":0,\"dy\":-300}, or {\"type\":\"wait\",\"ms\":500}.";
+const ACTION_FORMAT_HINT: &str = "Expected action_type ('move'|'click'|'double_click' with x,y in 0..1000; 'type_text' with text; 'key_chord' with key and optional modifiers; 'scroll' with dx/dy; or 'wait' with ms).";
 
 fn display_crop(frames: &Arc<Mutex<FrameCache>>) -> Option<Rect> {
     frames
@@ -1091,11 +1091,12 @@ fn parse_action(value: &Value, crop: Option<Rect>) -> Result<ActionKind, String>
         .as_object()
         .ok_or_else(|| format!("action must be an object. {ACTION_FORMAT_HINT}"))?;
     let kind = obj
-        .get("type")
+        .get("action_type")
+        .or_else(|| obj.get("type"))
         .or_else(|| obj.get("kind"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
-        .ok_or_else(|| format!("missing action.type. {ACTION_FORMAT_HINT}"))?;
+        .ok_or_else(|| format!("missing action_type. {ACTION_FORMAT_HINT}"))?;
 
     match kind.as_str() {
         "move" | "hover" | "mouse_move" => {
@@ -1332,12 +1333,10 @@ fn handle_tool_call(
                 }));
             };
             let crop = display_crop(frames);
-            let Some(action_val) = args.get("action") else {
-                return immediate(json!({
-                    "ok": false,
-                    "error": format!("missing action object. {ACTION_FORMAT_HINT}")
-                }));
-            };
+            let action_val = args
+                .get("action")
+                .filter(|v| v.is_object())
+                .unwrap_or(args);
             let action = match parse_action(action_val, crop) {
                 Ok(a) => a,
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
@@ -1476,6 +1475,107 @@ mod tests {
             eprintln!("{model:?} received {} ms of greeting audio", pcm.len() / 48);
             assert!(pcm.len() > 4800);
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a Gemini key and uses Live quota"]
+    async fn real_live_request_step_round_trip() {
+        let api_key = std::env::var("GEMINI_API_KEY").unwrap();
+        let crop = Some(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+        let t0 = std::time::Instant::now();
+        let cfg = LiveConfig {
+            model: LiveModel::Live1,
+            api_key,
+            thinking_level: Some("low".into()),
+            system_instruction: format!(
+                "{DEFAULT_SYSTEM_INSTRUCTION} A Do task is already approved and running (gate_open=true). Call request_step when asked to click. After request_step returns ok, say Done."
+            ),
+            ..Default::default()
+        };
+        let (session, mut inbound) = LiveSession::connect(cfg).await.unwrap();
+        eprintln!("Live1 connected in {} ms", t0.elapsed().as_millis());
+        session
+            .send(LiveOutbound::TextTurn(
+                "Click the center of the screen (x=500, y=500) now using request_step.".into(),
+            ))
+            .await
+            .unwrap();
+        let t_prompt = std::time::Instant::now();
+        let mut saw_step = false;
+        let mut reply = String::new();
+        let res = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(ev) = inbound.recv().await {
+                match ev {
+                    LiveInbound::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    } => {
+                        eprintln!(
+                            "Live1 tool_call {name} after {} ms: {arguments}",
+                            t_prompt.elapsed().as_millis()
+                        );
+                        if name == "get_status" {
+                            session
+                                .send(LiveOutbound::ToolResult {
+                                    call_id,
+                                    name,
+                                    is_error: false,
+                                    output: json!({"mode":"do","phase":"running","standby":false,"epoch":2,"revision":1,"gate_open":true,"completed_steps":0}),
+                                })
+                                .await
+                                .unwrap();
+                        } else if name == "request_step" {
+                            let effect: EffectKind = serde_json::from_value(Value::String(
+                                arguments["effect"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase(),
+                            ))
+                            .expect("model emitted valid effect");
+                            let action_val = arguments
+                                .get("action")
+                                .filter(|v| v.is_object())
+                                .unwrap_or(&arguments);
+                            let action = parse_action(action_val, crop)
+                                .expect("model emitted valid request_step action");
+                            eprintln!("Live1 parsed action={action:?} effect={effect:?}");
+                            assert!(matches!(action, ActionKind::Click { .. }));
+                            saw_step = true;
+                            session
+                                .send(LiveOutbound::ToolResult {
+                                    call_id,
+                                    name,
+                                    is_error: false,
+                                    output: json!({"ok":true,"verified":true,"completed_steps":1}),
+                                })
+                                .await
+                                .unwrap();
+                        } else {
+                            panic!("unexpected tool {name}: {arguments}");
+                        }
+                    }
+                    LiveInbound::ModelTranscript { text, .. } if saw_step && !text.trim().is_empty() => {
+                        reply = text.trim().to_string();
+                        eprintln!("Live1 reply after {} ms: {reply}", t_prompt.elapsed().as_millis());
+                        break;
+                    }
+                    LiveInbound::Error { message } => panic!("Live1 error: {message}"),
+                    LiveInbound::Closed { reason } => panic!("Live1 closed: {reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        session.close();
+        assert!(res.is_ok(), "Live1 timed out (saw_step={saw_step})");
+        assert!(saw_step, "Live1 did not call request_step");
+        assert!(!reply.is_empty(), "Live1 returned no post-tool reply");
     }
 
     #[test]
