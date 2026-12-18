@@ -1,8 +1,12 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gemdive_audio::{silence_chunk_100ms, start_streams, PlaybackQueue};
-use gemdive_capture::{capture_main_display, FrameCache, LiveFrameGate, LIVE_STREAM_INTERVAL_MS};
+use gemdive_capture::{
+    capture_main_display, main_display_bounds, FrameCache, LiveFrameGate, LIVE_JPEG_QUALITY,
+    LIVE_MAX_LONG_EDGE, LIVE_STREAM_INTERVAL_MS,
+};
 use gemdive_core::{
     ActionKind, EffectKind, Event, InterruptReason, LocalCommand, MemoryStore, Mode, Point,
     Proposal, Rect, TaskBrief, TaskHandle, TaskPhase, UsageEntry,
@@ -33,7 +37,7 @@ impl Default for VoicePrefs {
         Self {
             voice: "Fola".into(),
             language: "en-US".into(),
-            thinking_level: "medium".into(),
+            thinking_level: "low".into(),
             system_prompt_extra: String::new(),
             greet_on_connect: true,
         }
@@ -541,20 +545,37 @@ impl LiveRuntime {
                         seq += 1;
                         let ts = now_ms();
                         let frame_id = format!("f-{seq}");
-                        let captured = tokio::task::spawn_blocking(move || {
-                            capture_main_display(frame_id, ts)
-                        }).await;
-                        if let Ok(Ok(frame)) = captured {
+                        let cached = frames.lock().ok().and_then(|c| c.get_fresh(ts));
+                        let (next_gate, frame_and_jpeg) = tokio::task::spawn_blocking(move || {
+                            let frame = match cached {
+                                Some(f) => Some((f, false)),
+                                None => capture_main_display(frame_id, ts).ok().map(|f| (Arc::new(f), true)),
+                            };
+                            let out = frame.map(|(f, is_new)| {
+                                let jpeg = gate.take_if_changed(&f, ts).ok().flatten();
+                                (f, is_new, jpeg)
+                            });
+                            (gate, out)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (LiveFrameGate::new(), None));
+                        gate = next_gate;
+                        if let Some((frame, is_new, jpeg)) = frame_and_jpeg {
                             let current = handle.snapshot();
-                            if cancel.is_cancelled() || current.standby || current.mode == Mode::Talk
-                                || !current.permissions.screen_recording || gemdive_input::is_secure_event_input_enabled() {
+                            if cancel.is_cancelled()
+                                || current.standby
+                                || current.mode == Mode::Talk
+                                || !current.permissions.screen_recording
+                                || gemdive_input::is_secure_event_input_enabled()
+                            {
                                 continue;
                             }
-                            let jpeg = gate.take_if_changed(&frame, ts);
-                            if let Ok(mut cache) = frames.lock() {
-                                cache.push(frame);
+                            if is_new {
+                                if let Ok(mut cache) = frames.lock() {
+                                    cache.push((*frame).clone());
+                                }
                             }
-                            if let Ok(Some(bytes)) = jpeg {
+                            if let Some(bytes) = jpeg {
                                 session.try_send(LiveOutbound::VideoFrame(bytes));
                             }
                         }
@@ -644,44 +665,112 @@ impl LiveRuntime {
                             }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let t_tool = now_ms();
-                                let out = {
+                                let outcome = {
                                     let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                     if cancel.is_cancelled() { break; }
-                                    handle_tool_call(&handle, &name, &arguments)
+                                    handle_tool_call(&handle, &runtime.frames, &call_id, &name, &arguments)
                                 };
-                                let dur = now_ms().saturating_sub(t_tool);
-                                let is_error = out.get("error").is_some();
-                                runtime.telemetry.record(
-                                    "tool_call",
-                                    format!("Tool: {name}"),
-                                    Some(dur),
-                                    !is_error,
-                                    None,
-                                );
-                                runtime.emit_telemetry();
-                                if let Some(revision) = out["submitted_revision"].as_u64() {
-                                    // Complete the tool call after approval, without blocking audio,
-                                    // transcripts or spoken stop commands while the user reviews.
-                                    let session = session.clone();
-                                    let cancel = cancel.clone();
-                                    let snapshots = handle.subscribe();
-                                    tokio::spawn(async move {
-                                        tokio::select! {
-                                            biased;
-                                            _ = cancel.cancelled() => (),
-                                            output = approval_result(snapshots, revision) => {
-                                                if !cancel.is_cancelled() {
-                                                    let _ = session.send(LiveOutbound::ToolResult {
-                                                        call_id, name, is_error: output.get("error").is_some(), output,
-                                                    }).await;
+                                match outcome {
+                                    ToolOutcome::WaitApproval { revision } => {
+                                        // Complete the tool call after approval, without blocking audio,
+                                        // transcripts or spoken stop commands while the user reviews.
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let snapshots = handle.subscribe();
+                                        tokio::spawn(async move {
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => (),
+                                                output = approval_result(snapshots, revision) => {
+                                                    if !cancel.is_cancelled() {
+                                                        let dur = now_ms().saturating_sub(t_tool);
+                                                        let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
+                                                        let is_error = err.is_some();
+                                                        runtime.telemetry.record(
+                                                            "tool_call",
+                                                            format!("Tool: {name}"),
+                                                            Some(dur),
+                                                            !is_error,
+                                                            err.or_else(|| Some("approved".into())),
+                                                        );
+                                                        runtime.emit_telemetry();
+                                                        let _ = session.send(LiveOutbound::ToolResult {
+                                                            call_id, name, is_error, output,
+                                                        }).await;
+                                                    }
                                                 }
                                             }
-                                        }
-                                    });
-                                } else {
-                                    session.try_send(LiveOutbound::ToolResult {
-                                        call_id, name, output: out, is_error,
-                                    });
+                                        });
+                                    }
+                                    ToolOutcome::WaitStep { epoch, prev_completed, timeout_ms, detail } => {
+                                        // Wait for dispatch + verification off the inbound loop so audio
+                                        // and stop commands stay instant, then send a fresh frame + result.
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let snapshots = handle.subscribe();
+                                        let frames = Arc::clone(&runtime.frames);
+                                        tokio::spawn(async move {
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => (),
+                                                output = step_result(snapshots, epoch, prev_completed, Duration::from_millis(timeout_ms)) => {
+                                                    if !cancel.is_cancelled() {
+                                                        let dur = now_ms().saturating_sub(t_tool);
+                                                        let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
+                                                        let is_error = err.is_some();
+                                                        if !is_error {
+                                                            if let Some(frame) = frames.lock().ok().and_then(|c| c.latest()) {
+                                                                if let Ok(Ok(jpeg)) = tokio::task::spawn_blocking(move || {
+                                                                    frame.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)
+                                                                }).await {
+                                                                    let _ = session.send(LiveOutbound::VideoFrame(jpeg)).await;
+                                                                }
+                                                            }
+                                                        }
+                                                        runtime.telemetry.record(
+                                                            "tool_call",
+                                                            format!("Tool: {name}"),
+                                                            Some(dur),
+                                                            !is_error,
+                                                            err.or(Some(detail)),
+                                                        );
+                                                        runtime.emit_telemetry();
+                                                        let _ = session.send(LiveOutbound::ToolResult {
+                                                            call_id, name, is_error, output,
+                                                        }).await;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ToolOutcome::Immediate { output, detail } => {
+                                        let dur = now_ms().saturating_sub(t_tool);
+                                        let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
+                                        let is_error = err.is_some();
+                                        runtime.telemetry.record(
+                                            "tool_call",
+                                            format!("Tool: {name}"),
+                                            Some(dur),
+                                            !is_error,
+                                            err.or(detail),
+                                        );
+                                        runtime.emit_telemetry();
+                                        // Use async send in a spawned task so a busy outbound channel
+                                        // never drops a ToolResult or blocks inbound audio/stop handling.
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        tokio::spawn(async move {
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => (),
+                                                _ = session.send(LiveOutbound::ToolResult {
+                                                    call_id, name, output, is_error,
+                                                }) => (),
+                                            }
+                                        });
+                                    }
                                 }
                             }
                             LiveInbound::RequiresReconnection { interaction_id } => {
@@ -899,10 +988,224 @@ async fn approval_result(
     }
 }
 
-fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
+enum ToolOutcome {
+    Immediate {
+        output: Value,
+        detail: Option<String>,
+    },
+    WaitApproval {
+        revision: u64,
+    },
+    WaitStep {
+        epoch: u64,
+        prev_completed: usize,
+        timeout_ms: u64,
+        detail: String,
+    },
+}
+
+fn immediate(output: Value) -> ToolOutcome {
+    ToolOutcome::Immediate {
+        output,
+        detail: None,
+    }
+}
+
+async fn step_result(
+    mut snapshots: tokio::sync::watch::Receiver<gemdive_core::TaskSnapshot>,
+    epoch: u64,
+    prev_completed: usize,
+    timeout: Duration,
+) -> Value {
+    let waited = tokio::time::timeout(
+        timeout,
+        snapshots.wait_for(|s| {
+            s.completed_steps > prev_completed
+                || s.standby
+                || s.epoch != epoch
+                || (!s.gate_open && s.pending_consent.is_none())
+                || matches!(
+                    s.phase,
+                    TaskPhase::Paused | TaskPhase::Stopped | TaskPhase::Verified | TaskPhase::Idle
+                )
+        }),
+    )
+    .await;
+    match waited {
+        Ok(Ok(s)) if s.completed_steps > prev_completed => json!({
+            "ok": true,
+            "verified": true,
+            "completed_steps": s.completed_steps,
+        }),
+        Ok(Ok(s)) => {
+            let reason = s
+                .last_interrupt
+                .map(|r| r.pill_label().to_string())
+                .unwrap_or_else(|| format!("phase={:?}", s.phase));
+            json!({
+                "ok": false,
+                "error": format!("Step did not complete ({reason})"),
+                "phase": s.phase,
+                "gate_open": s.gate_open,
+                "reason": s.last_interrupt,
+            })
+        }
+        Ok(Err(_)) => json!({ "ok": false, "error": "Task controller closed" }),
+        Err(_) => json!({ "ok": false, "error": "Step timed out waiting for verification" }),
+    }
+}
+
+const ACTION_FORMAT_HINT: &str = "Expected action_type ('move'|'click'|'double_click' with x,y in 0..1000; 'type_text' with text; 'key_chord' with key and optional modifiers; 'scroll' with dx/dy; or 'wait' with ms).";
+
+fn display_crop(frames: &Arc<Mutex<FrameCache>>) -> Option<Rect> {
+    frames
+        .lock()
+        .ok()
+        .and_then(|c| c.latest())
+        .map(|f| f.meta.crop)
+        .or_else(main_display_bounds)
+}
+
+fn map_normalized_point(nx: f64, ny: f64, crop: Option<Rect>) -> Point {
+    match crop {
+        Some(c) => Point {
+            x: c.x + c.width * (nx.clamp(0.0, 1000.0) / 1000.0),
+            y: c.y + c.height * (ny.clamp(0.0, 1000.0) / 1000.0),
+        },
+        None => Point { x: nx, y: ny },
+    }
+}
+
+fn extract_point(v: &Value, nested_key: &str, crop: Option<Rect>) -> Option<Point> {
+    let container = v.get(nested_key).filter(|o| o.is_object()).unwrap_or(v);
+    let x = container.get("x").and_then(Value::as_f64)?;
+    let y = container.get("y").and_then(Value::as_f64)?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some(map_normalized_point(x, y, crop))
+}
+
+fn parse_action(value: &Value, crop: Option<Rect>) -> Result<ActionKind, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("action must be an object. {ACTION_FORMAT_HINT}"))?;
+    let kind = obj
+        .get("action_type")
+        .or_else(|| obj.get("type"))
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| format!("missing action_type. {ACTION_FORMAT_HINT}"))?;
+
+    match kind.as_str() {
+        "move" | "hover" | "mouse_move" => {
+            let to = extract_point(value, "to", crop)
+                .ok_or_else(|| format!("move requires numeric x and y (0-1000). {ACTION_FORMAT_HINT}"))?;
+            Ok(ActionKind::Move { to })
+        }
+        "click" | "left_click" => {
+            let at = extract_point(value, "at", crop)
+                .ok_or_else(|| format!("click requires numeric x and y (0-1000). {ACTION_FORMAT_HINT}"))?;
+            Ok(ActionKind::Click { at })
+        }
+        "double_click" => {
+            let at = extract_point(value, "at", crop)
+                .ok_or_else(|| format!("double_click requires numeric x and y (0-1000). {ACTION_FORMAT_HINT}"))?;
+            Ok(ActionKind::DoubleClick { at })
+        }
+        "scroll" => {
+            let dx = obj.get("dx").and_then(Value::as_f64);
+            let dy = obj.get("dy").and_then(Value::as_f64);
+            if dx.is_none() && dy.is_none() {
+                return Err(format!("scroll requires dx and/or dy. {ACTION_FORMAT_HINT}"));
+            }
+            Ok(ActionKind::Scroll {
+                dx: dx.unwrap_or(0.0).round() as i32,
+                dy: dy.unwrap_or(0.0).round() as i32,
+            })
+        }
+        "type_text" | "type" => {
+            let text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("type_text requires non-empty text. {ACTION_FORMAT_HINT}"))?;
+            Ok(ActionKind::TypeText {
+                text: text.to_string(),
+            })
+        }
+        "key_chord" | "hotkey" | "key_combination" | "press" => {
+            if let Some(keys) = obj.get("keys").and_then(Value::as_array) {
+                let list: Vec<String> = keys
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect();
+                if let Some((last, mods)) = list.split_last() {
+                    return Ok(ActionKind::KeyChord {
+                        key: last.clone(),
+                        modifiers: mods.to_vec(),
+                    });
+                }
+            }
+            let key = obj
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("key_chord requires key (e.g. 'enter'). {ACTION_FORMAT_HINT}"))?;
+            let modifiers = obj
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(ActionKind::KeyChord {
+                key: key.to_string(),
+                modifiers,
+            })
+        }
+        "wait" | "sleep" => {
+            let ms = obj
+                .get("ms")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| (v.round() as u64).min(10_000))
+                .ok_or_else(|| format!("wait requires ms (0-10000). {ACTION_FORMAT_HINT}"))?;
+            Ok(ActionKind::Wait { ms })
+        }
+        other => Err(format!("unknown action.type '{other}'. {ACTION_FORMAT_HINT}")),
+    }
+}
+
+fn action_summary(action: &ActionKind) -> String {
+    match action {
+        ActionKind::Move { .. } => "move".into(),
+        ActionKind::Click { .. } => "click".into(),
+        ActionKind::DoubleClick { .. } => "double_click".into(),
+        ActionKind::Scroll { .. } => "scroll".into(),
+        ActionKind::TypeText { .. } => "type_text".into(),
+        ActionKind::KeyChord { key, modifiers } if modifiers.is_empty() => format!("key:{key}"),
+        ActionKind::KeyChord { key, modifiers } => format!("key:{}+{key}", modifiers.join("+")),
+        ActionKind::Wait { ms } => format!("wait:{ms}ms"),
+    }
+}
+
+fn handle_tool_call(
+    handle: &TaskHandle,
+    frames: &Arc<Mutex<FrameCache>>,
+    call_id: &str,
+    name: &str,
+    args: &Value,
+) -> ToolOutcome {
     let snap = handle.snapshot();
     match name {
-        "get_status" => json!({
+        "get_status" => immediate(json!({
             "mode": snap.mode,
             "phase": snap.phase,
             "standby": snap.standby,
@@ -911,30 +1214,39 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             "gate_open": snap.gate_open,
             "session_approved": snap.session_approved,
             "completed_steps": snap.completed_steps,
-        }),
+        })),
         "preview_target" => {
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
                 .unwrap_or("Target")
                 .to_string();
-            let x = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-            let y = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-            let w = args.get("width").and_then(Value::as_f64).unwrap_or(80.0);
-            let h = args.get("height").and_then(Value::as_f64).unwrap_or(28.0);
+            let crop = display_crop(frames);
+            let nx = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let ny = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let nw = args.get("width").and_then(Value::as_f64).unwrap_or(60.0);
+            let nh = args.get("height").and_then(Value::as_f64).unwrap_or(28.0);
+            let at = map_normalized_point(nx, ny, crop);
+            let (w, h) = match crop {
+                Some(c) => (
+                    (c.width * (nw.clamp(1.0, 1000.0) / 1000.0)).max(24.0),
+                    (c.height * (nh.clamp(1.0, 1000.0) / 1000.0)).max(18.0),
+                ),
+                None => (nw, nh),
+            };
             handle.send(Event::PreviewTarget {
                 epoch: snap.epoch,
                 revision: snap.revision,
                 label,
                 rect: Rect {
-                    x: x - w / 2.0,
-                    y: y - h / 2.0,
+                    x: at.x - w / 2.0,
+                    y: at.y - h / 2.0,
                     width: w,
                     height: h,
                 },
-                at: Point { x, y },
+                at,
             });
-            json!({ "ok": true })
+            immediate(json!({ "ok": true }))
         }
         "propose_task" | "revise_task" => {
             if snap.standby
@@ -942,7 +1254,7 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
                 || (snap.phase == TaskPhase::Ready && name != "revise_task")
                 || snap.pending_consent.is_some()
             {
-                return json!({"ok":false,"error":"Wait for the user to resume or finish the current review"});
+                return immediate(json!({"ok":false,"error":"Wait for the user to resume or finish the current review"}));
             }
             let goal = args
                 .get("goal")
@@ -963,13 +1275,14 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
                 list("allowed_apps", prior.map(|b| &b.allowed_apps)),
                 list("prohibited", prior.map(|b| &b.prohibited)),
             ) else {
-                return json!({ "ok": false, "error": "invalid task scope" });
+                return immediate(json!({ "ok": false, "error": "invalid task scope" }));
             };
+            let revision = snap.revision + 1;
             let brief = TaskBrief {
                 task_id: prior
                     .map(|b| b.task_id.clone())
                     .unwrap_or_else(|| format!("task-{}", now_ms())),
-                revision: snap.revision + 1,
+                revision,
                 goal,
                 allowed_apps,
                 prohibited,
@@ -980,15 +1293,24 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             } else {
                 handle.send(Event::ReviseTask { brief });
             }
-            json!({ "ok": true, "submitted_revision": snap.revision + 1 })
+            ToolOutcome::WaitApproval { revision }
         }
         "request_step" => {
+            if snap.pending_consent.is_some() {
+                return immediate(json!({ "ok": false, "error": "wait for the user to decide on the pending confirmation" }));
+            }
+            if !snap.permissions.accessibility {
+                return immediate(json!({ "ok": false, "error": "accessibility permission is required" }));
+            }
             let Some(brief) = snap
                 .active_brief
                 .as_ref()
-                .filter(|_| snap.gate_open && !snap.standby)
+                .filter(|_| snap.mode == Mode::Do && snap.gate_open && !snap.standby && snap.phase == TaskPhase::Running)
             else {
-                return json!({ "ok": false, "error": "no approved, running Do task" });
+                return immediate(json!({
+                    "ok": false,
+                    "error": format!("no approved, running Do task (mode={:?}, phase={:?}, gate_open={})", snap.mode, snap.phase, snap.gate_open)
+                }));
             };
             let label = args
                 .get("label")
@@ -1002,26 +1324,60 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
                 .to_string();
             let Some(effect) = args
                 .get("effect")
-                .and_then(|v| serde_json::from_value::<EffectKind>(v.clone()).ok())
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_value::<EffectKind>(Value::String(s.trim().to_ascii_lowercase())).ok())
             else {
-                return json!({ "ok": false, "error": "missing or invalid action effect" });
+                return immediate(json!({
+                    "ok": false,
+                    "error": "missing or invalid effect; expected one of: read, navigate, edit, send, pay, delete"
+                }));
             };
-            let Some(action) = args
+            let crop = display_crop(frames);
+            let action_val = args
                 .get("action")
-                .and_then(|v| serde_json::from_value::<ActionKind>(v.clone()).ok())
-            else {
-                return json!({ "ok": false, "error": "invalid action payload" });
+                .filter(|v| v.is_object())
+                .unwrap_or(args);
+            let action = match parse_action(action_val, crop) {
+                Ok(a) => a,
+                Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
             };
             let target = args
                 .get("target")
-                .and_then(|v| serde_json::from_value::<Rect>(v.clone()).ok());
+                .and_then(|v| serde_json::from_value::<Rect>(v.clone()).ok())
+                .map(|r| match crop {
+                    Some(c) => {
+                        let tl = map_normalized_point(r.x, r.y, Some(c));
+                        Rect {
+                            x: tl.x,
+                            y: tl.y,
+                            width: c.width * (r.width.clamp(0.0, 1000.0) / 1000.0),
+                            height: c.height * (r.height.clamp(0.0, 1000.0) / 1000.0),
+                        }
+                    }
+                    None => r,
+                });
+            let detail = action_summary(&action);
+            let timeout_ms = if effect.requires_consent() {
+                65_000
+            } else if let ActionKind::Wait { ms } = action {
+                ms.saturating_add(10_000)
+            } else {
+                15_000
+            };
+            static STEP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = STEP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let step_id = if call_id.is_empty() {
+                format!("live-step-{}-{seq}", now_ms())
+            } else {
+                format!("live-{call_id}-{seq}")
+            };
             handle.send(Event::SubmitProposal {
                 proposal: Proposal {
                     task_id: brief.task_id.clone(),
                     revision: snap.revision,
                     epoch: snap.epoch,
-                    step_id: format!("live-step-{}", now_ms()),
-                    observation_id: format!("obs-{}", now_ms()),
+                    step_id,
+                    observation_id: format!("obs-{}-{seq}", now_ms()),
                     label,
                     target,
                     action,
@@ -1031,9 +1387,14 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
                 now_ms: now_ms(),
                 target_context: "Active window".into(),
             });
-            json!({ "ok": true, "queued_for_guard": true })
+            ToolOutcome::WaitStep {
+                epoch: snap.epoch,
+                prev_completed: snap.completed_steps,
+                timeout_ms,
+                detail,
+            }
         }
-        _ => json!({ "ok": false, "error": "unsupported tool" }),
+        _ => immediate(json!({ "ok": false, "error": "unsupported tool" })),
     }
 }
 
@@ -1116,6 +1477,107 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires a Gemini key and uses Live quota"]
+    async fn real_live_request_step_round_trip() {
+        let api_key = std::env::var("GEMINI_API_KEY").unwrap();
+        let crop = Some(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        });
+        let t0 = std::time::Instant::now();
+        let cfg = LiveConfig {
+            model: LiveModel::Live1,
+            api_key,
+            thinking_level: Some("low".into()),
+            system_instruction: format!(
+                "{DEFAULT_SYSTEM_INSTRUCTION} A Do task is already approved and running (gate_open=true). Call request_step when asked to click. After request_step returns ok, say Done."
+            ),
+            ..Default::default()
+        };
+        let (session, mut inbound) = LiveSession::connect(cfg).await.unwrap();
+        eprintln!("Live1 connected in {} ms", t0.elapsed().as_millis());
+        session
+            .send(LiveOutbound::TextTurn(
+                "Click the center of the screen (x=500, y=500) now using request_step.".into(),
+            ))
+            .await
+            .unwrap();
+        let t_prompt = std::time::Instant::now();
+        let mut saw_step = false;
+        let mut reply = String::new();
+        let res = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(ev) = inbound.recv().await {
+                match ev {
+                    LiveInbound::ToolCall {
+                        call_id,
+                        name,
+                        arguments,
+                    } => {
+                        eprintln!(
+                            "Live1 tool_call {name} after {} ms: {arguments}",
+                            t_prompt.elapsed().as_millis()
+                        );
+                        if name == "get_status" {
+                            session
+                                .send(LiveOutbound::ToolResult {
+                                    call_id,
+                                    name,
+                                    is_error: false,
+                                    output: json!({"mode":"do","phase":"running","standby":false,"epoch":2,"revision":1,"gate_open":true,"completed_steps":0}),
+                                })
+                                .await
+                                .unwrap();
+                        } else if name == "request_step" {
+                            let effect: EffectKind = serde_json::from_value(Value::String(
+                                arguments["effect"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase(),
+                            ))
+                            .expect("model emitted valid effect");
+                            let action_val = arguments
+                                .get("action")
+                                .filter(|v| v.is_object())
+                                .unwrap_or(&arguments);
+                            let action = parse_action(action_val, crop)
+                                .expect("model emitted valid request_step action");
+                            eprintln!("Live1 parsed action={action:?} effect={effect:?}");
+                            assert!(matches!(action, ActionKind::Click { .. }));
+                            saw_step = true;
+                            session
+                                .send(LiveOutbound::ToolResult {
+                                    call_id,
+                                    name,
+                                    is_error: false,
+                                    output: json!({"ok":true,"verified":true,"completed_steps":1}),
+                                })
+                                .await
+                                .unwrap();
+                        } else {
+                            panic!("unexpected tool {name}: {arguments}");
+                        }
+                    }
+                    LiveInbound::ModelTranscript { text, .. } if saw_step && !text.trim().is_empty() => {
+                        reply = text.trim().to_string();
+                        eprintln!("Live1 reply after {} ms: {reply}", t_prompt.elapsed().as_millis());
+                        break;
+                    }
+                    LiveInbound::Error { message } => panic!("Live1 error: {message}"),
+                    LiveInbound::Closed { reason } => panic!("Live1 closed: {reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        session.close();
+        assert!(res.is_ok(), "Live1 timed out (saw_step={saw_step})");
+        assert!(saw_step, "Live1 did not call request_step");
+        assert!(!reply.is_empty(), "Live1 returned no post-tool reply");
+    }
+
     #[test]
     fn stop_invalidates_pending_attach_before_a_new_wake() {
         let mut slot = SessionSlot::default();
@@ -1127,5 +1589,111 @@ mod tests {
         slot.invalidate();
         assert!(second.is_cancelled());
         assert!(slot.owner.is_none());
+    }
+
+    #[test]
+    fn parse_action_accepts_flat_nested_aliases_and_normalizes_coords() {
+        let crop = Some(Rect {
+            x: 100.0,
+            y: 50.0,
+            width: 1000.0,
+            height: 800.0,
+        });
+        assert_eq!(
+            parse_action(&json!({"type": "click", "x": 500, "y": 250}), crop).unwrap(),
+            ActionKind::Click {
+                at: Point { x: 600.0, y: 250.0 }
+            }
+        );
+        assert_eq!(
+            parse_action(&json!({"type": "click", "at": {"x": 500, "y": 250}}), crop).unwrap(),
+            ActionKind::Click {
+                at: Point { x: 600.0, y: 250.0 }
+            }
+        );
+        assert_eq!(
+            parse_action(&json!({"type": "mouse_move", "to": {"x": 0, "y": 1000}}), crop).unwrap(),
+            ActionKind::Move {
+                to: Point { x: 100.0, y: 850.0 }
+            }
+        );
+        assert_eq!(
+            parse_action(&json!({"type": "key_chord", "key": "enter"}), crop).unwrap(),
+            ActionKind::KeyChord {
+                key: "enter".into(),
+                modifiers: vec![]
+            }
+        );
+        assert_eq!(
+            parse_action(&json!({"type": "hotkey", "keys": ["cmd", "l"]}), crop).unwrap(),
+            ActionKind::KeyChord {
+                key: "l".into(),
+                modifiers: vec!["cmd".into()]
+            }
+        );
+        assert_eq!(
+            parse_action(&json!({"type": "scroll", "dy": -240}), crop).unwrap(),
+            ActionKind::Scroll { dx: 0, dy: -240 }
+        );
+        let err = parse_action(&json!({"type": "click", "x": 500}), crop).unwrap_err();
+        assert!(err.contains("Expected"));
+    }
+
+    #[tokio::test]
+    async fn step_result_waits_for_verification_or_interrupt() {
+        let mut snap = gemdive_core::TaskEngine::default().snapshot();
+        snap.standby = false;
+        snap.mode = Mode::Do;
+        snap.phase = TaskPhase::Running;
+        snap.epoch = 3;
+        snap.gate_open = true;
+        snap.completed_steps = 1;
+        let (tx, rx) = tokio::sync::watch::channel(snap.clone());
+        let waiter = tokio::spawn(step_result(rx.clone(), 3, 1, Duration::from_secs(2)));
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        // Pending consent closes the gate without finishing the step yet.
+        snap.gate_open = false;
+        snap.pending_consent = Some(gemdive_core::ConsentRequest {
+            id: "c-1".into(),
+            proposal: Proposal {
+                task_id: "t".into(),
+                revision: 1,
+                epoch: 3,
+                step_id: "s".into(),
+                observation_id: "o".into(),
+                label: "Send".into(),
+                target: None,
+                action: ActionKind::Wait { ms: 10 },
+                effect: EffectKind::Send,
+                expected_result: "sent".into(),
+            },
+            target_context: "Mail".into(),
+            summary: "Send".into(),
+            expires_at_ms: 999_999,
+            voice_allowed: true,
+            crop_data_url: None,
+        });
+        tx.send(snap.clone()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        snap.pending_consent = None;
+        snap.gate_open = true;
+        snap.completed_steps = 2;
+        tx.send(snap.clone()).unwrap();
+        let res = waiter.await.unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["completed_steps"], 2);
+
+        // Interruption reports error with reason.
+        snap.phase = TaskPhase::Paused;
+        snap.gate_open = false;
+        snap.last_interrupt = Some(InterruptReason::PhysicalMouse);
+        tx.send(snap).unwrap();
+        let res = step_result(rx, 3, 2, Duration::from_secs(1)).await;
+        assert_eq!(res["ok"], false);
+        assert!(res["error"].as_str().unwrap().contains("Your mouse"));
     }
 }

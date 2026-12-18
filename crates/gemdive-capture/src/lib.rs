@@ -28,6 +28,10 @@ pub const FRAME_CACHE_TTL_MS: u64 = 180;
 /// Maximum continuous Live upload cadence (1 FPS per stream).
 pub const LIVE_STREAM_INTERVAL_MS: u64 = 1_000;
 
+/// Maximum time (ms) to suppress unchanged frames before sending a keepalive
+/// frame so full-duplex Live sessions do not assume screen sharing stopped.
+pub const LIVE_FRAME_KEEPALIVE_MS: u64 = 5_000;
+
 /// Maximum long edge (pixels) for continuous 1 FPS Live JPEG uploads.
 pub const LIVE_MAX_LONG_EDGE: u32 = 1_280;
 
@@ -237,7 +241,10 @@ impl LiveFrameGate {
             }
         }
         let hash = frame.content_hash();
-        if self.last_hash == Some(hash) {
+        let keepalive_due = self
+            .last_sent_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) >= LIVE_FRAME_KEEPALIVE_MS);
+        if self.last_hash == Some(hash) && !keepalive_due {
             return Ok(None);
         }
         let jpeg = frame.encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)?;
@@ -296,6 +303,28 @@ impl Drop for CaptureWorker {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Returns the logical bounds of the primary display in global display points.
+pub fn main_display_bounds() -> Option<Rect> {
+    #[cfg(target_os = "macos")]
+    {
+        let bounds = core_graphics::display::CGDisplay::main().bounds();
+        if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+            Some(Rect {
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+            })
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -391,12 +420,15 @@ mod macos {
         display_id: u32,
         crop: Rect,
     ) -> Result<CapturedFrame, CaptureError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = std::env::temp_dir().join(format!(
-            "gemdive-cap-{}-{now_ms}.png",
+            "gemdive-cap-{}-{now_ms}-{seq}.jpg",
             std::process::id()
         ));
         let status = std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-m", "-t", "png"])
+            .args(["-x", "-m", "-t", "jpg"])
             .arg(&tmp)
             .status()
             .map_err(|_| CaptureError::Unavailable)?;
@@ -524,9 +556,11 @@ mod tests {
         assert!(gate.take_if_changed(&f1, 0).unwrap().is_some());
         // Too soon (< 1000 ms).
         assert!(gate.take_if_changed(&f2, 500).unwrap().is_none());
-        // Elapsed, but unchanged content.
+        // Elapsed, but unchanged content (before keepalive).
         assert!(gate.take_if_changed(&f3, 1200).unwrap().is_none());
+        // Unchanged content after keepalive interval is resent.
+        assert!(gate.take_if_changed(&f3, 5200).unwrap().is_some());
         // Elapsed and changed.
-        assert!(gate.take_if_changed(&f4, 1500).unwrap().is_some());
+        assert!(gate.take_if_changed(&f4, 6500).unwrap().is_some());
     }
 }

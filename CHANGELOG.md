@@ -2,6 +2,20 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [Unreleased]
+
+### Do mode and voice
+- Fixed desktop tool calling by replacing the untyped `request_step` payload with a flat schema using normalized 0–1000 screen coordinates (matching `preview_target`) while continuing to accept nested payloads, common aliases, and case-insensitive effects with clearer error hints.
+- `request_step` now waits off the audio loop for verification, consent, or interruption, sends a fresh post-action screenshot immediately before returning the tool result, and records real durations and content-free details in telemetry.
+- Tool results are delivered with async sends so they are not dropped when the outbound socket queue is busy, and unchanged frames resend every 5 seconds so full-duplex sessions do not treat a static screen as stopped video.
+- Lowered screen capture overhead by switching the macOS `screencapture` fallback to JPEG, reusing fresh cached frames for non-consent checks, moving JPEG encoding off the async runtime, and easing background warm-capture polling to 400 ms.
+- Gem's cursor now appears whenever the Do-mode gate is open (starting at the real pointer), restores after typing, hides during consent prompts, and glides smoothly alongside the macOS pointer while remaining interruptible on every step.
+- Switched the default Live model to **Live 1** with **Low** reasoning depth for faster, more reliable tool calling, and tightened Gem's replies to be brief and avoid narrating routine steps.
+
+### Onboarding
+- Redesigned the onboarding window with a native macOS translucent title bar and background (`UnderWindowBackground`), adaptive light and dark styling, a segmented stepper, and smoother transitions.
+- Added a **Voice** step to onboarding showcasing all 16 Gemini voices with distinct animated color orbs, a live preview spotlight with a 9-bar equalizer, and a Surprise me picker.
+
 ## [0.1.8]
 
 ### The island

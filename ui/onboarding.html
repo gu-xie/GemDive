@@ -6,8 +6,10 @@
     <title>Welcome to GemDive</title>
   </head>
   <body>
-    <div class="wizard">
-      <header class="wiz-head">
+    <div class="wizard" id="wizard">
+      <div class="wizard-aura" aria-hidden="true"></div>
+      <div class="titlebar-drag" data-tauri-drag-region aria-hidden="true"></div>
+      <header class="wiz-head" data-tauri-drag-region>
         <img id="onboardLogo" alt="GemDive" height="24" />
         <nav class="stepper" aria-label="Setup steps">
           <button class="step-dot" data-step="0" type="button" aria-current="step">
@@ -19,14 +21,18 @@
           </button>
           <span class="step-line" aria-hidden="true"></span>
           <button class="step-dot" data-step="2" type="button">
-            <span class="mono">3</span> Ready
+            <span class="mono">3</span> Voice
+          </button>
+          <span class="step-line" aria-hidden="true"></span>
+          <button class="step-dot" data-step="3" type="button">
+            <span class="mono">4</span> Ready
           </button>
         </nav>
       </header>
 
       <!-- Step 1: Gemini API Key -->
       <section class="step-panel" id="step-0">
-        <div class="eyebrow mono">Step 1 of 3 · Your computer, in conversation.</div>
+        <div class="eyebrow mono">Step 1 of 4 · Your computer, in conversation.</div>
         <h1>Connect your Gemini API key</h1>
         <p class="lead">
           Your key is verified directly with Google AI (zero token cost) and stored in your
@@ -96,7 +102,7 @@
 
       <!-- Step 2: macOS Permissions -->
       <section class="step-panel" id="step-1" hidden>
-        <div class="eyebrow mono">Step 2 of 3 · Auto-refreshing</div>
+        <div class="eyebrow mono">Step 2 of 4 · Auto-refreshing</div>
         <h1>Grant macOS permissions</h1>
         <p class="lead">
           Each permission unlocks a specific capability. Toggle them on in System Settings —
@@ -170,9 +176,50 @@
         <div class="perm-summary mono" id="permSummary" role="status" aria-live="polite">Checking permissions…</div>
       </section>
 
-      <!-- Step 3: Ready -->
+      <!-- Step 3: Voice Showcase -->
       <section class="step-panel" id="step-2" hidden>
-        <div class="eyebrow mono">Step 3 of 3</div>
+        <div class="eyebrow mono">Step 3 of 4 · Make Gem yours</div>
+        <h1>Pick Gem’s voice</h1>
+        <p class="lead">
+          Choose a tone that feels right. Preview any voice live or switch anytime in Settings.
+        </p>
+
+        <div class="voice-stage" id="voiceStage">
+          <div class="voice-orb-wrap" aria-hidden="true">
+            <div class="voice-orb-ripple r1"></div>
+            <div class="voice-orb-ripple r2"></div>
+            <div class="voice-orb-ring"></div>
+            <div class="voice-orb" id="voiceOrb"></div>
+          </div>
+          <div class="voice-stage-info">
+            <div class="voice-stage-top">
+              <strong id="voiceStageName">Fola</strong>
+              <span class="voice-trait-pill" id="voiceStageTrait">Default · Natural</span>
+            </div>
+            <p class="voice-stage-tag" id="voiceStageTag">Balanced, clear, and easygoing.</p>
+            <div class="voice-eq" id="voiceEq" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+            </div>
+          </div>
+          <div class="voice-stage-actions">
+            <button class="btn-voice-play" id="previewVoiceBtn" type="button">
+              <span class="spinner" id="previewVoiceSpinner" hidden></span>
+              <span id="previewVoiceLabel">▶ Preview</span>
+            </button>
+            <button class="btn-sm" id="shuffleVoiceBtn" type="button" title="Pick a random voice">
+              ↻ Surprise me
+            </button>
+          </div>
+        </div>
+
+        <div class="voice-grid" id="voiceGrid" role="radiogroup" aria-label="Voice options"></div>
+
+        <div class="feedback" id="voiceFeedback" role="status" hidden></div>
+      </section>
+
+      <!-- Step 4: Ready -->
+      <section class="step-panel" id="step-3" hidden>
+        <div class="eyebrow mono">Step 4 of 4</div>
         <h1 id="readyHeadline">You’re ready to dive in.</h1>
         <p class="lead">
           Meet Gem, your voice assistant in GemDive. You can reopen this setup anytime from

@@ -1,8 +1,17 @@
 import "./overlay.css";
+import { listen } from "@tauri-apps/api/event";
 import cursor32 from "@brand/icons/cursor-32.png";
 import cursor64 from "@brand/icons/cursor-64.png";
 import { bridge, subscribeSnapshot } from "./bridge";
 import type { TaskSnapshot } from "./types";
+
+const CURSOR_EVENT = "gemdive://cursor";
+
+interface CursorUpdate {
+  x: number;
+  y: number;
+  gliding: boolean;
+}
 
 // Approved cursor hotspot is (2, 2) logical pixels from the top left.
 const HOTSPOT_X = 2;
@@ -33,6 +42,26 @@ window.addEventListener("resize", () => void placeEdgeGlow());
 cursorImg.src = cursor32;
 cursorImg.srcset = `${cursor32} 1x, ${cursor64} 2x`;
 
+let liveCursor: CursorUpdate | null = null;
+let originX = 0;
+let originY = 0;
+let cursorArrowVisible = false;
+
+function positionCursor(gx: number, gy: number, hasPill: boolean, gliding: boolean): void {
+  const lx = gx - originX;
+  const ly = gy - originY;
+  const tx = Math.round(lx - (cursorArrowVisible ? HOTSPOT_X : 0));
+  const ty = Math.round(ly - (cursorArrowVisible ? HOTSPOT_Y : 0));
+  cursorWrap.classList.toggle("gliding", gliding);
+  cursorWrap.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+  if (hasPill) {
+    const nearRight = lx + cursorPill.offsetWidth + 44 > window.innerWidth;
+    const nearBottom = ly + 112 > window.innerHeight;
+    cursorWrap.classList.toggle("flip-left", nearRight);
+    cursorWrap.classList.toggle("flip-up", nearBottom);
+  }
+}
+
 function render(snap: TaskSnapshot): void {
   const ov = snap.overlay;
   const sharing = !snap.standby && snap.liveConnected &&
@@ -41,35 +70,34 @@ function render(snap: TaskSnapshot): void {
   edgeGlow.classList.toggle("paused", snap.phase === "paused");
   const showWrap = ov.cursorVisible || Boolean(ov.pill);
 
+  cursorArrowVisible = ov.cursorVisible;
+  originX = ov.originX ?? 0;
+  originY = ov.originY ?? 0;
+
+  if (!ov.cursorVisible || !snap.gateOpen) {
+    liveCursor = null;
+  }
+
   cursorWrap.classList.toggle("hidden", !showWrap);
   cursorWrap.classList.toggle("no-arrow", !ov.cursorVisible);
   cursorImg.hidden = !ov.cursorVisible;
-
-  const ox = ov.originX ?? 0;
-  const oy = ov.originY ?? 0;
-  const lx = ov.x - ox;
-  const ly = ov.y - oy;
-
-  const tx = Math.round(lx - (ov.cursorVisible ? HOTSPOT_X : 0));
-  const ty = Math.round(ly - (ov.cursorVisible ? HOTSPOT_Y : 0));
-  cursorWrap.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
 
   if (ov.pill) {
     cursorPill.hidden = false;
     cursorPill.textContent = ov.pill;
     cursorPill.className = `cursor-pill${ov.pillTone === "cobalt" ? "" : ` ${ov.pillTone}`}`;
-    const nearRight = lx + cursorPill.offsetWidth + 44 > window.innerWidth;
-    const nearBottom = ly + 112 > window.innerHeight;
-    cursorWrap.classList.toggle("flip-left", nearRight);
-    cursorWrap.classList.toggle("flip-up", nearBottom);
   } else {
     cursorPill.hidden = true;
   }
 
+  const gx = liveCursor ? liveCursor.x : ov.x;
+  const gy = liveCursor ? liveCursor.y : ov.y;
+  positionCursor(gx, gy, Boolean(ov.pill), liveCursor?.gliding ?? false);
+
   if (ov.targetRing) {
     targetRing.hidden = false;
-    targetRing.style.left = `${ov.targetRing.x - ox}px`;
-    targetRing.style.top = `${ov.targetRing.y - oy}px`;
+    targetRing.style.left = `${ov.targetRing.x - originX}px`;
+    targetRing.style.top = `${ov.targetRing.y - originY}px`;
     targetRing.style.width = `${ov.targetRing.width}px`;
     targetRing.style.height = `${ov.targetRing.height}px`;
   } else {
@@ -78,11 +106,16 @@ function render(snap: TaskSnapshot): void {
 
   if (ov.typingCaret) {
     typingCaret.hidden = false;
-    typingCaret.style.left = `${ov.typingCaret.x - ox}px`;
-    typingCaret.style.top = `${ov.typingCaret.y - oy - 9}px`;
+    typingCaret.style.left = `${ov.typingCaret.x - originX}px`;
+    typingCaret.style.top = `${ov.typingCaret.y - originY - 9}px`;
   } else {
     typingCaret.hidden = true;
   }
 }
+
+void listen<CursorUpdate>(CURSOR_EVENT, (event) => {
+  liveCursor = event.payload;
+  positionCursor(event.payload.x, event.payload.y, !cursorPill.hidden, event.payload.gliding);
+});
 
 void subscribeSnapshot(render);

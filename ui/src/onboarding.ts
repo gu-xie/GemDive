@@ -1,20 +1,30 @@
 import "./onboarding.css";
+import brandInk from "@brand/svg/gemdive-ink.svg";
 import brandWhite from "@brand/svg/gemdive-white.svg";
 import appIconPng from "@brand/icons/app-128.png";
 import { bridge, subscribeSnapshot } from "./bridge";
-import type { ApiKeyStatus, TaskSnapshot } from "./types";
+import { findVoice, VOICE_PRESETS, type VoicePreset } from "./voices";
+import type { ApiKeyStatus, AppSettings, TaskSnapshot } from "./types";
 
 const AI_STUDIO_URL = "https://aistudio.google.com/apikey";
 const ULTRA_BENEFITS_URL = "https://developers.google.com/profile/help/benefits";
 
+const wizard = document.getElementById("wizard")!;
 const logo = document.getElementById("onboardLogo") as HTMLImageElement;
-logo.src = brandWhite;
+const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
+function syncThemeLogo(): void {
+  logo.src = darkScheme.matches ? brandWhite : brandInk;
+}
+syncThemeLogo();
+darkScheme.addEventListener("change", syncThemeLogo);
 
 const panels = [
   document.getElementById("step-0")!,
   document.getElementById("step-1")!,
   document.getElementById("step-2")!,
+  document.getElementById("step-3")!,
 ];
+const LAST_STEP = panels.length - 1;
 const stepDots = Array.from(document.querySelectorAll<HTMLButtonElement>(".step-dot"));
 const backBtn = document.getElementById("backBtn") as HTMLButtonElement;
 const skipBtn = document.getElementById("skipBtn") as HTMLButtonElement;
@@ -55,7 +65,20 @@ const permSummary = document.getElementById("permSummary")!;
 
 dragHelperIcon.src = appIconPng;
 
-// Step 3 elements
+// Step 3 elements (Voice Showcase)
+const voiceStage = document.getElementById("voiceStage")!;
+const voiceOrb = document.getElementById("voiceOrb")!;
+const voiceStageName = document.getElementById("voiceStageName")!;
+const voiceStageTrait = document.getElementById("voiceStageTrait")!;
+const voiceStageTag = document.getElementById("voiceStageTag")!;
+const previewVoiceBtn = document.getElementById("previewVoiceBtn") as HTMLButtonElement;
+const previewVoiceSpinner = document.getElementById("previewVoiceSpinner")!;
+const previewVoiceLabel = document.getElementById("previewVoiceLabel")!;
+const shuffleVoiceBtn = document.getElementById("shuffleVoiceBtn") as HTMLButtonElement;
+const voiceGrid = document.getElementById("voiceGrid")!;
+const voiceFeedback = document.getElementById("voiceFeedback")!;
+
+// Step 4 elements (Ready)
 const summaryGrid = document.getElementById("summaryGrid")!;
 const readyHeadline = document.getElementById("readyHeadline")!;
 const readyFeedback = document.getElementById("readyFeedback")!;
@@ -67,6 +90,11 @@ let keyVerified = false;
 let editingKey = false;
 let latestSnap: TaskSnapshot | null = null;
 let pendingOfflineKey = "";
+let appSettings: AppSettings | null = null;
+let selectedVoice: VoicePreset = VOICE_PRESETS[0];
+let previewingVoice = false;
+let voiceSaveQueue: Promise<void> = Promise.resolve();
+const voiceButtons = new Map<string, HTMLButtonElement>();
 
 function setFeedback(el: HTMLElement, kind: "ok" | "err" | "warn" | null, text = ""): void {
   if (!kind) {
@@ -101,7 +129,8 @@ function renderKeyStatus(): void {
     keyForm.hidden = false;
   }
   updateStepper();
-  if (currentStep === 2) renderSummary();
+  if (currentStep === 2) updateVoicePreviewAvailability();
+  if (currentStep === LAST_STEP) renderSummary();
 }
 
 function renderPermissions(): void {
@@ -132,7 +161,115 @@ function renderPermissions(): void {
       : `${count} of 3 granted — you can grant the rest anytime from the menu bar.`;
 
   updateStepper();
-  if (currentStep === 2) renderSummary();
+  if (currentStep === LAST_STEP) renderSummary();
+}
+
+function applyVoiceVars(el: HTMLElement, voice: VoicePreset): void {
+  el.style.setProperty("--v-a", voice.colorA);
+  el.style.setProperty("--v-b", voice.colorB);
+  el.style.setProperty("--v-glow", voice.glow);
+}
+
+function updateVoicePreviewAvailability(): void {
+  if (previewingVoice) return;
+  previewVoiceBtn.disabled = false;
+  previewVoiceLabel.textContent = "▶ Preview";
+  previewVoiceSpinner.hidden = true;
+}
+
+function renderVoiceStage(animate = false): void {
+  applyVoiceVars(voiceStage, selectedVoice);
+  applyVoiceVars(wizard, selectedVoice);
+  voiceStageName.textContent = selectedVoice.name;
+  voiceStageTrait.textContent = selectedVoice.trait;
+  voiceStageTag.textContent = selectedVoice.tagline;
+  if (animate) {
+    voiceOrb.classList.remove("pop");
+    void voiceOrb.offsetWidth;
+    voiceOrb.classList.add("pop");
+  }
+  for (const [name, btn] of voiceButtons) {
+    const active = name === selectedVoice.name;
+    btn.setAttribute("aria-checked", String(active));
+    btn.tabIndex = active ? 0 : -1;
+  }
+}
+
+function persistSelectedVoice(name: string): Promise<void> {
+  voiceSaveQueue = voiceSaveQueue.then(async () => {
+    const base = appSettings ?? (await bridge.getSettings().catch(() => null));
+    if (!base) return;
+    if (base.voiceName === name) return;
+    appSettings = await bridge.updateSettings({ ...base, voiceName: name }).catch(() => ({
+      ...base,
+      voiceName: name,
+    }));
+  });
+  return voiceSaveQueue;
+}
+
+function selectVoice(voice: VoicePreset, focusCard = false): void {
+  const changed = voice.name !== selectedVoice.name;
+  selectedVoice = voice;
+  renderVoiceStage(changed);
+  setFeedback(voiceFeedback, null);
+  void persistSelectedVoice(voice.name);
+  if (focusCard) {
+    voiceButtons.get(voice.name)?.focus();
+  }
+  if (currentStep === LAST_STEP) renderSummary();
+}
+
+function buildVoiceGrid(): void {
+  const cards = VOICE_PRESETS.map((voice, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "voice-card";
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", String(voice.name === selectedVoice.name));
+    btn.tabIndex = voice.name === selectedVoice.name ? 0 : -1;
+    applyVoiceVars(btn, voice);
+
+    const top = document.createElement("div");
+    top.className = "voice-card-top";
+    const gem = document.createElement("span");
+    gem.className = "voice-gem";
+    gem.setAttribute("aria-hidden", "true");
+    const eq = document.createElement("span");
+    eq.className = "voice-mini-eq";
+    eq.setAttribute("aria-hidden", "true");
+    eq.append(
+      document.createElement("span"),
+      document.createElement("span"),
+      document.createElement("span"),
+    );
+    top.append(gem, eq);
+
+    const name = document.createElement("span");
+    name.className = "voice-card-name";
+    name.textContent = voice.name;
+
+    const trait = document.createElement("span");
+    trait.className = "voice-card-trait";
+    trait.textContent = voice.trait.replace("Default · ", "");
+
+    btn.append(top, name, trait);
+    btn.addEventListener("click", () => selectVoice(voice));
+    btn.addEventListener("keydown", (e) => {
+      let nextIdx: number | null = null;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % VOICE_PRESETS.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + VOICE_PRESETS.length) % VOICE_PRESETS.length;
+      else if (e.key === "ArrowDown") nextIdx = (idx + 4) % VOICE_PRESETS.length;
+      else if (e.key === "ArrowUp") nextIdx = (idx - 4 + VOICE_PRESETS.length) % VOICE_PRESETS.length;
+      if (nextIdx !== null) {
+        e.preventDefault();
+        selectVoice(VOICE_PRESETS[nextIdx], true);
+      }
+    });
+    voiceButtons.set(voice.name, btn);
+    return btn;
+  });
+  voiceGrid.replaceChildren(...cards);
 }
 
 function renderSummary(): void {
@@ -149,6 +286,18 @@ function renderSummary(): void {
     ["Microphone", Boolean(perms?.microphone), "✓ Granted", "Not set"],
   ];
 
+  const voiceTile = document.createElement("div");
+  voiceTile.className = "sum-tile span-2";
+  const vLabel = document.createElement("span");
+  vLabel.textContent = "Gem’s Voice";
+  const vBadge = document.createElement("span");
+  vBadge.className = "sum-voice-badge";
+  const vDot = document.createElement("span");
+  vDot.className = "sum-voice-dot";
+  vDot.style.background = `linear-gradient(135deg, ${selectedVoice.colorA}, ${selectedVoice.colorB})`;
+  vBadge.append(vDot, document.createTextNode(`${selectedVoice.name} · ${selectedVoice.trait.replace("Default · ", "")}`));
+  voiceTile.append(vLabel, vBadge);
+
   summaryGrid.replaceChildren(
     ...items.map(([name, ok, okTxt, badTxt]) => {
       const tile = document.createElement("div");
@@ -161,6 +310,7 @@ function renderSummary(): void {
       tile.append(label, badge);
       return tile;
     }),
+    voiceTile,
   );
 
   const allGood = items.every(([, ok]) => ok);
@@ -179,7 +329,7 @@ function updateStepper(): void {
       latestSnap?.permissions.screenRecording &&
       latestSnap?.permissions.microphone,
   );
-  const doneFlags = [keyStatus.configured, permsDone, keyStatus.configured && permsDone];
+  const doneFlags = [keyStatus.configured, permsDone, Boolean(appSettings?.voiceName), keyStatus.configured && permsDone];
 
   stepDots.forEach((dot, i) => {
     if (i === currentStep) {
@@ -191,10 +341,16 @@ function updateStepper(): void {
   });
 
   backBtn.hidden = currentStep === 0;
-  skipBtn.hidden = currentStep === 2;
-  testLiveBtn.hidden = currentStep !== 2 || !keyStatus.configured;
+  skipBtn.hidden = currentStep === LAST_STEP;
+  testLiveBtn.hidden = currentStep !== LAST_STEP || !keyStatus.configured;
   nextBtn.textContent =
-    currentStep === 2 ? "Start using GemDive →" : currentStep === 0 ? "Continue to permissions →" : "Continue →";
+    currentStep === LAST_STEP
+      ? "Start using GemDive →"
+      : currentStep === 0
+        ? "Continue to permissions →"
+        : currentStep === 1
+          ? "Pick Gem’s voice →"
+          : "Continue →";
 }
 
 function startPermPolling(): void {
@@ -213,15 +369,25 @@ function stopPermPolling(): void {
 }
 
 function goToStep(step: number): void {
-  currentStep = Math.max(0, Math.min(2, step));
+  currentStep = Math.max(0, Math.min(LAST_STEP, step));
+  wizard.classList.toggle("voice-tinted", currentStep === 2);
   panels.forEach((p, i) => {
-    p.hidden = i !== currentStep;
+    const active = i === currentStep;
+    p.hidden = !active;
+    if (active) {
+      p.classList.remove("entering");
+      void p.offsetWidth;
+      p.classList.add("entering");
+    }
   });
 
   stopPermPolling();
   if (currentStep === 1 && !document.hidden) {
     startPermPolling();
   } else if (currentStep === 2) {
+    renderVoiceStage();
+    updateVoicePreviewAvailability();
+  } else if (currentStep === LAST_STEP) {
     setFeedback(readyFeedback, null);
     renderSummary();
   }
@@ -238,7 +404,7 @@ stepDots.forEach((dot, i) => dot.addEventListener("click", () => goToStep(i)));
 backBtn.addEventListener("click", () => goToStep(currentStep - 1));
 skipBtn.addEventListener("click", () => void bridge.hideOnboarding());
 nextBtn.addEventListener("click", () => {
-  if (currentStep < 2) {
+  if (currentStep < LAST_STEP) {
     goToStep(currentStep + 1);
   } else {
     void bridge.hideOnboarding();
@@ -386,7 +552,49 @@ micSettingsBtn.addEventListener("click", () => {
   void bridge.openPrivacySettings("microphone");
 });
 
-// Step 3 quick Live test
+// Step 3 voice showcase handlers
+previewVoiceBtn.addEventListener("click", async () => {
+  if (previewingVoice) return;
+  if (!keyStatus.configured) {
+    setFeedback(
+      voiceFeedback,
+      "warn",
+      "Add your Gemini API key on Step 1 to hear a live preview — you can still pick a voice now.",
+    );
+    return;
+  }
+  const voiceName = selectedVoice.name;
+  previewingVoice = true;
+  previewVoiceBtn.disabled = true;
+  previewVoiceSpinner.hidden = false;
+  previewVoiceLabel.textContent = "Playing…";
+  voiceStage.classList.add("playing");
+  setFeedback(voiceFeedback, null);
+  try {
+    await persistSelectedVoice(voiceName);
+    await bridge.testLiveVoice();
+    setFeedback(
+      voiceFeedback,
+      "ok",
+      `${voiceName} said hello. Pick another to compare or click Continue.`,
+    );
+  } catch (err) {
+    setFeedback(voiceFeedback, "err", `Voice preview failed: ${String(err)}`);
+  } finally {
+    previewingVoice = false;
+    voiceStage.classList.remove("playing");
+    updateVoicePreviewAvailability();
+  }
+});
+
+shuffleVoiceBtn.addEventListener("click", () => {
+  const pool = VOICE_PRESETS.filter((v) => v.name !== selectedVoice.name);
+  const pick = pool[Math.floor(Math.random() * pool.length)] ?? VOICE_PRESETS[0];
+  selectVoice(pick);
+  voiceButtons.get(pick.name)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+});
+
+// Step 4 quick Live test
 testLiveBtn.addEventListener("click", async () => {
   testLiveBtn.disabled = true;
   testLiveBtn.textContent = "Testing…";
@@ -421,7 +629,16 @@ window.addEventListener("focus", () => {
 window.addEventListener("beforeunload", stopPermPolling);
 
 void (async () => {
-  await refreshKey();
+  buildVoiceGrid();
+  const [, settings] = await Promise.all([
+    refreshKey(),
+    bridge.getSettings().catch(() => null),
+  ]);
+  if (settings) {
+    appSettings = settings;
+    selectedVoice = findVoice(settings.voiceName);
+  }
+  renderVoiceStage();
   await subscribeSnapshot((snap) => {
     latestSnap = snap;
     renderPermissions();

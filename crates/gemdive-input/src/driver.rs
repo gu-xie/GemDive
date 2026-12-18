@@ -33,6 +33,46 @@ struct HeldInput {
     keycodes: Vec<u16>,
 }
 
+/// Returns the current global OS cursor position in logical display points.
+pub fn current_cursor_location() -> Option<Point> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::current_cursor_location()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Computes cubic ease-out glide waypoints from `start` to `to` and the delay
+/// between consecutive steps. Very short moves (< 4 pt) complete in one step.
+pub(crate) fn glide_waypoints(start: Point, to: Point) -> (Vec<Point>, Duration) {
+    let dx = to.x - start.x;
+    let dy = to.y - start.y;
+    let dist = dx.hypot(dy);
+    if !dist.is_finite() || dist < 4.0 {
+        return (vec![to], Duration::ZERO);
+    }
+    let total_ms = (dist * 0.25).clamp(110.0, 260.0);
+    let steps = ((total_ms / 16.0).round() as usize).max(2);
+    let mut pts = Vec::with_capacity(steps);
+    for i in 1..=steps {
+        if i == steps {
+            pts.push(to);
+        } else {
+            let t = i as f64 / steps as f64;
+            let eased = 1.0 - (1.0 - t).powi(3);
+            pts.push(Point {
+                x: start.x + dx * eased,
+                y: start.y + dy * eased,
+            });
+        }
+    }
+    let step_ms = (total_ms / steps as f64).round().max(8.0) as u64;
+    (pts, Duration::from_millis(step_ms))
+}
+
 /// Sole local OS input authority. Every emitted event is tagged with
 /// `AGENT_EVENT_TAG` and gated on `StopLatch::allows(epoch)`.
 #[derive(Clone)]
@@ -62,17 +102,31 @@ impl InputDriver {
 
     /// Executes a single `ActionKind` strictly under `epoch`.
     pub fn execute(&self, epoch: u64, action: &ActionKind) -> Result<(), InputError> {
+        self.execute_with_cursor(epoch, action, |_| {})
+    }
+
+    /// Executes a single `ActionKind` strictly under `epoch`, invoking
+    /// `on_cursor` for each interpolated pointer coordinate during movement.
+    pub fn execute_with_cursor<F>(
+        &self,
+        epoch: u64,
+        action: &ActionKind,
+        mut on_cursor: F,
+    ) -> Result<(), InputError>
+    where
+        F: FnMut(Point),
+    {
         self.ensure_open(epoch)?;
         if !crate::check_permissions().accessibility {
             return Err(InputError::PermissionDenied);
         }
         match action {
-            ActionKind::Move { to } => self.move_to(epoch, *to),
-            ActionKind::Click { at } => self.click(epoch, *at),
+            ActionKind::Move { to } => self.move_to_with_cursor(epoch, *to, &mut on_cursor),
+            ActionKind::Click { at } => self.click_with_cursor(epoch, *at, &mut on_cursor),
             ActionKind::DoubleClick { at } => {
-                self.click(epoch, *at)?;
+                self.click_with_cursor(epoch, *at, &mut on_cursor)?;
                 std::thread::sleep(Duration::from_millis(45));
-                self.click(epoch, *at)
+                self.click_with_cursor(epoch, *at, &mut on_cursor)
             }
             ActionKind::Scroll { dx, dy } => self.scroll(epoch, *dx, *dy),
             ActionKind::TypeText { text } => self.type_text(epoch, text),
@@ -119,20 +173,55 @@ impl InputDriver {
     }
 
     pub fn move_to(&self, epoch: u64, to: Point) -> Result<(), InputError> {
+        self.move_to_with_cursor(epoch, to, |_| {})
+    }
+
+    pub fn move_to_with_cursor<F>(
+        &self,
+        epoch: u64,
+        to: Point,
+        mut on_cursor: F,
+    ) -> Result<(), InputError>
+    where
+        F: FnMut(Point),
+    {
         self.ensure_open(epoch)?;
         #[cfg(target_os = "macos")]
         {
-            macos::post_mouse(core_graphics::event::CGEventType::MouseMoved, to)
+            let start = macos::current_cursor_location().unwrap_or(to);
+            let (waypoints, step_delay) = glide_waypoints(start, to);
+            let last = waypoints.len().saturating_sub(1);
+            for (idx, pt) in waypoints.into_iter().enumerate() {
+                self.ensure_open(epoch)?;
+                macos::post_mouse(core_graphics::event::CGEventType::MouseMoved, pt)?;
+                on_cursor(pt);
+                if idx < last && !step_delay.is_zero() {
+                    std::thread::sleep(step_delay);
+                }
+            }
+            Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = to;
+            let _ = (to, on_cursor);
             Err(InputError::Unsupported("macOS only in Milestone 1"))
         }
     }
 
     pub fn click(&self, epoch: u64, at: Point) -> Result<(), InputError> {
-        self.move_to(epoch, at)?;
+        self.click_with_cursor(epoch, at, |_| {})
+    }
+
+    fn click_with_cursor<F>(
+        &self,
+        epoch: u64,
+        at: Point,
+        on_cursor: F,
+    ) -> Result<(), InputError>
+    where
+        F: FnMut(Point),
+    {
+        self.move_to_with_cursor(epoch, at, on_cursor)?;
         // Brief hover settle (15 ms, matching Opensky pointer borrow) then re-check latch.
         std::thread::sleep(Duration::from_millis(15));
         self.ensure_open(epoch)?;
@@ -380,5 +469,21 @@ mod tests {
             driver.execute(1, &act),
             Err(InputError::GateClosed { expected: 1 })
         ));
+    }
+
+    #[test]
+    fn glide_waypoints_eases_and_lands_on_target() {
+        let start = Point { x: 100.0, y: 100.0 };
+        let near = Point { x: 102.0, y: 101.0 };
+        let (pts, delay) = glide_waypoints(start, near);
+        assert_eq!(pts, vec![near]);
+        assert_eq!(delay, Duration::ZERO);
+
+        let far = Point { x: 700.0, y: 400.0 };
+        let (pts, delay) = glide_waypoints(start, far);
+        assert!(pts.len() >= 6);
+        assert!(delay >= Duration::from_millis(8));
+        assert_eq!(*pts.last().unwrap(), far);
+        assert!(pts[0].x > start.x && pts[0].x < far.x);
     }
 }
