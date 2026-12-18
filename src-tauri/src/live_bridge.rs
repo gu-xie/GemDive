@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -65,15 +64,36 @@ pub struct LiveRuntime {
     memory: MemoryStore,
     telemetry: Arc<TelemetryLog>,
     voice_prefs: Arc<Mutex<VoicePrefs>>,
-    inner: Arc<Mutex<Option<ActiveSession>>>,
-    connecting: Arc<AtomicBool>,
-    last_error: Arc<Mutex<Option<String>>>,
+    inner: Arc<Mutex<SessionSlot>>,
+}
+
+// A reservation spans the HTTP request, socket handshake and active workers.
+// Replacing it invalidates all three, including work queued but not yet polled.
+#[derive(Default)]
+struct SessionSlot {
+    active: Option<ActiveSession>,
+    owner: Option<CancellationToken>,
+    error: Option<String>,
+}
+
+impl SessionSlot {
+    fn invalidate(&mut self) -> Option<ActiveSession> {
+        if let Some(owner) = self.owner.take() {
+            owner.cancel();
+        }
+        self.active.take()
+    }
+
+    fn reserve(&mut self) -> CancellationToken {
+        debug_assert!(self.owner.is_none());
+        self.error = None;
+        self.owner.insert(CancellationToken::new()).clone()
+    }
 }
 
 struct ActiveSession {
     session: LiveSession,
     started_at_ms: u64,
-    cancel: CancellationToken,
     audio_stop: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
@@ -86,9 +106,7 @@ impl LiveRuntime {
             memory,
             telemetry,
             voice_prefs: Arc::new(Mutex::new(VoicePrefs::default())),
-            inner: Arc::new(Mutex::new(None)),
-            connecting: Arc::new(AtomicBool::new(false)),
-            last_error: Arc::new(Mutex::new(None)),
+            inner: Arc::default(),
         }
     }
 
@@ -107,9 +125,9 @@ impl LiveRuntime {
 
     pub fn status(&self) -> LiveStatus {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let connecting = self.connecting.load(Ordering::Acquire);
-        match guard.as_ref() {
+        let error = guard.error.clone();
+        let connecting = guard.owner.is_some();
+        match guard.active.as_ref() {
             Some(active) => LiveStatus {
                 connected: true,
                 connecting: false,
@@ -125,10 +143,6 @@ impl LiveRuntime {
         }
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-    }
-
     pub fn flush_audio(&self) {
         self.playback.flush();
         self.playback.set_ducked(false);
@@ -139,16 +153,19 @@ impl LiveRuntime {
     }
 
     pub fn stop(&self) {
-        self.connecting.store(false, Ordering::Release);
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear(&mut slot);
+    }
+
+    fn clear(&self, slot: &mut SessionSlot) {
+        let prev = slot.invalidate();
         self.flush_audio();
-        let prev = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(active) = prev {
-            self.record_elapsed(&active.session, active.started_at_ms);
-            active.cancel.cancel();
             active.session.close();
             if let Some(tx) = active.audio_stop {
                 let _ = tx.send(());
             }
+            self.record_elapsed(&active.session, active.started_at_ms);
         }
     }
 
@@ -170,16 +187,35 @@ impl LiveRuntime {
         }
     }
 
+    pub fn reserve_idle(&self) -> Option<CancellationToken> {
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.owner.is_some() {
+            return None;
+        }
+        Some(slot.reserve())
+    }
+
+    fn finish(&self, owner: &CancellationToken, handle: &TaskHandle, error: Option<String>) {
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if owner.is_cancelled() {
+            return;
+        }
+        self.clear(&mut slot);
+        slot.error = error;
+        handle.send(Event::EnterStandby);
+        handle.send(Event::RefreshSnapshot);
+    }
+
     pub async fn connect(
         &self,
         model: LiveModel,
         api_key: String,
         handle: TaskHandle,
-        seed_context: Option<String>,
+        owner: CancellationToken,
     ) -> Result<String, String> {
-        let allow_greeting = seed_context.is_none();
-        self.connect_inner(model, api_key, handle, seed_context, allow_greeting)
+        self.connect_inner(model, api_key, handle, None, true, owner)
             .await
+            .map(|session| session.interaction_id().to_string())
     }
 
     async fn connect_inner(
@@ -189,9 +225,8 @@ impl LiveRuntime {
         handle: TaskHandle,
         seed_context: Option<String>,
         allow_greeting: bool,
-    ) -> Result<String, String> {
-        self.stop();
-        self.connecting.store(true, Ordering::Release);
+        cancel: CancellationToken,
+    ) -> Result<LiveSession, String> {
         handle.send(Event::RefreshSnapshot);
 
         let prefs = self
@@ -221,7 +256,15 @@ impl LiveRuntime {
             seed_context,
         };
         let t0 = now_ms();
-        let (session, inbound) = match LiveSession::connect(cfg).await {
+        self.telemetry.mark_turn_start();
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Connection cancelled".into()),
+            result = tokio::time::timeout(Duration::from_secs(25), LiveSession::connect(cfg)) =>
+                result.map_err(|_| "Gemini Live connection timed out".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string())),
+        };
+        let (session, inbound) = match result {
             Ok(pair) => {
                 let dur = now_ms().saturating_sub(t0);
                 self.telemetry.record(
@@ -231,13 +274,11 @@ impl LiveRuntime {
                     true,
                     None,
                 );
-                self.telemetry.mark_turn_start();
                 self.emit_telemetry();
                 pair
             }
             Err(e) => {
                 let dur = now_ms().saturating_sub(t0);
-                self.connecting.store(false, Ordering::Release);
                 let msg = e.to_string();
                 self.telemetry.record(
                     "live_connect",
@@ -247,50 +288,47 @@ impl LiveRuntime {
                     Some(msg.clone()),
                 );
                 self.emit_telemetry();
-                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
-                handle.send(Event::RefreshSnapshot);
+                self.finish(&cancel, &handle, Some(msg.clone()));
                 return Err(msg);
             }
         };
-        self.connecting.store(false, Ordering::Release);
-        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let interaction_id = session.interaction_id().to_string();
-
-        let started_at_ms = now_ms();
-        let cancel = CancellationToken::new();
-        self.playback.push_chime(true);
-        let refresh_handle = handle.clone();
-        let greet_session = session.clone();
-        let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
-        self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
-        self.spawn_inbound_loop(
-            model,
-            api_key,
-            handle,
-            session.clone(),
-            started_at_ms,
-            inbound,
-            cancel.clone(),
-        );
-
-        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSession {
-            session,
-            started_at_ms,
-            cancel,
-            audio_stop,
-        });
-        refresh_handle.send(Event::RefreshSnapshot);
+        {
+            let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel.is_cancelled() {
+                session.close();
+                return Err("Connection cancelled".into());
+            }
+            self.playback.push_chime(true);
+            let started_at_ms = now_ms();
+            let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
+            self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
+            slot.active = Some(ActiveSession {
+                session: session.clone(),
+                started_at_ms,
+                audio_stop,
+            });
+            self.spawn_inbound_loop(
+                model,
+                api_key,
+                handle.clone(),
+                session.clone(),
+                started_at_ms,
+                inbound,
+                cancel,
+            );
+            handle.send(Event::RefreshSnapshot);
+        }
 
         // Live 1 is turn-based and waits for a user turn before speaking.
         if model == LiveModel::Live1 && should_greet {
-            let _ = greet_session
+            let _ = session
                 .send(LiveOutbound::TextTurn(
                     "Give a brief, friendly one-sentence greeting and let me know you're listening."
                         .into(),
                 ))
                 .await;
         }
-        Ok(interaction_id)
+        Ok(session)
     }
 
     async fn reconnect_in_place(
@@ -299,13 +337,22 @@ impl LiveRuntime {
         api_key: String,
         interaction_id: String,
         handle: TaskHandle,
+        previous: &CancellationToken,
     ) -> Result<(), String> {
-        let (session, inbound) = LiveSession::reconnect(model, &api_key, interaction_id.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        self.stop();
+        let (session, inbound) = tokio::select! {
+            biased;
+            _ = previous.cancelled() => return Err("Reconnect cancelled".into()),
+            result = tokio::time::timeout(Duration::from_secs(20), LiveSession::reconnect(model, &api_key, interaction_id.clone())) =>
+                result.map_err(|_| "Gemini Live reconnect timed out".to_string())?.map_err(|e| e.to_string())?,
+        };
+        let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if previous.is_cancelled() {
+            session.close();
+            return Err("Reconnect cancelled".into());
+        }
+        self.clear(&mut slot);
+        let cancel = slot.reserve();
         let started_at_ms = now_ms();
-        let cancel = CancellationToken::new();
         let audio_stop = self.spawn_audio_thread(&handle, session.clone(), cancel.clone());
         self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
         self.spawn_inbound_loop(
@@ -317,10 +364,9 @@ impl LiveRuntime {
             inbound,
             cancel.clone(),
         );
-        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveSession {
+        slot.active = Some(ActiveSession {
             session,
             started_at_ms,
-            cancel,
             audio_stop,
         });
         info!(%interaction_id, "Gemini Live session reconnected (grants remain revoked)");
@@ -335,59 +381,39 @@ impl LiveRuntime {
         api_key: String,
         handle: TaskHandle,
     ) -> Result<(), String> {
-        let current = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|a| a.session.clone())
-        };
-
-        match current {
-            Some(sess) if sess.model() == LiveModel::Live1 => {
-                self.telemetry.mark_turn_start();
-                sess.send(LiveOutbound::TextTurn(text))
-                    .await
-                    .map_err(|e| e.to_string())
+        let existing = {
+            let mut slot = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.active.as_ref() {
+                Some(a) if a.session.model() == LiveModel::Live1 => Ok(a.session.clone()),
+                active => {
+                    let handoff = active.is_some();
+                    self.clear(&mut slot);
+                    let owner = slot.reserve();
+                    handle.send(Event::Wake);
+                    Err((owner, handoff))
+                }
             }
-            Some(_) => {
+        };
+        let session = match existing {
+            Ok(session) => session,
+            Err((owner, handoff)) => {
                 let snap = handle.snapshot();
                 if snap.phase == TaskPhase::Running {
                     handle.interrupt_now(InterruptReason::PauseButton);
                 }
-                let seed = format!(
+                let seed = handoff.then(|| format!(
                     "Handoff from Duplex 1 (mode={:?}, phase={:?}, rev={}, completed_steps={}). Continue assisting the user with their next typed message.",
                     snap.mode, snap.phase, snap.revision, snap.completed_steps
-                );
-                self.connect_inner(LiveModel::Live1, api_key, handle, Some(seed), false)
-                    .await?;
-                let next_sess = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|a| a.session.clone())
-                    .ok_or_else(|| "Live 1 session closed immediately after handoff".to_string())?;
-                self.telemetry.mark_turn_start();
-                next_sess
-                    .send(LiveOutbound::TextTurn(text))
-                    .await
-                    .map_err(|e| e.to_string())
+                ));
+                self.connect_inner(LiveModel::Live1, api_key, handle, seed, false, owner)
+                    .await?
             }
-            None => {
-                self.connect_inner(LiveModel::Live1, api_key, handle, None, false)
-                    .await?;
-                let next_sess = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .map(|a| a.session.clone())
-                    .ok_or_else(|| "Live 1 session closed immediately after connect".to_string())?;
-                self.telemetry.mark_turn_start();
-                next_sess
-                    .send(LiveOutbound::TextTurn(text))
-                    .await
-                    .map_err(|e| e.to_string())
-            }
-        }
+        };
+        self.telemetry.mark_turn_start();
+        session
+            .send(LiveOutbound::TextTurn(text))
+            .await
+            .map_err(|e| e.to_string())
     }
 
     fn spawn_audio_thread(
@@ -442,6 +468,7 @@ impl LiveRuntime {
             let mut saw_mic = false;
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     maybe_chunk = mic_rx.recv() => {
                         match maybe_chunk {
@@ -478,6 +505,7 @@ impl LiveRuntime {
             let mut tick = tokio::time::interval(Duration::from_millis(LIVE_STREAM_INTERVAL_MS));
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {
                         let snap = handle.snapshot();
@@ -495,6 +523,11 @@ impl LiveRuntime {
                             capture_main_display(frame_id, ts)
                         }).await;
                         if let Ok(Ok(frame)) = captured {
+                            let current = handle.snapshot();
+                            if cancel.is_cancelled() || current.standby || current.mode == Mode::Talk
+                                || !current.permissions.screen_recording || gemdive_input::is_secure_event_input_enabled() {
+                                continue;
+                            }
                             let jpeg = gate.take_if_changed(&frame, ts);
                             if let Ok(mut cache) = frames.lock() {
                                 cache.push(frame);
@@ -527,12 +560,17 @@ impl LiveRuntime {
             let mut raw_event_count: usize = 0;
             loop {
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     _ = usage_tick.tick() => {
                         runtime.record_elapsed(&session, started_at_ms);
                     }
                     ev = inbound.recv() => {
-                        let Some(ev) = ev else { break };
+                        let Some(ev) = ev else {
+                            runtime.finish(&cancel, &handle, Some("Live socket ended unexpectedly".into()));
+                            break;
+                        };
+                        if cancel.is_cancelled() { break; }
                         match ev {
                             LiveInbound::SessionReady { .. } => {
                                 handle.send(Event::RefreshSnapshot);
@@ -541,6 +579,8 @@ impl LiveRuntime {
                                 if runtime.telemetry.record_first_audio_if_pending().is_some() {
                                     runtime.emit_telemetry();
                                 }
+                                let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if cancel.is_cancelled() { break; }
                                 playback.push_pcm24k_le(&pcm24k_le);
                             }
                             LiveInbound::Interrupted => {
@@ -560,7 +600,7 @@ impl LiveRuntime {
                             LiveInbound::ModelTranscript { text, .. } => {
                                 if runtime
                                     .telemetry
-                                    .record_first_transcript_if_pending(&text)
+                                    .record_first_transcript_if_pending()
                                     .is_some()
                                 {
                                     runtime.emit_telemetry();
@@ -569,7 +609,11 @@ impl LiveRuntime {
                             }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let t_tool = now_ms();
-                                let out = handle_tool_call(&handle, &name, &arguments);
+                                let out = {
+                                    let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    if cancel.is_cancelled() { break; }
+                                    handle_tool_call(&handle, &name, &arguments)
+                                };
                                 let dur = now_ms().saturating_sub(t_tool);
                                 let is_error = out.get("error").is_some();
                                 runtime.telemetry.record(
@@ -595,11 +639,11 @@ impl LiveRuntime {
                                     .unwrap_or_else(|| session.interaction_id().to_string());
                                 warn!(%id, "live session requires reconnection; freezing work");
                                 if let Err(err) = runtime
-                                    .reconnect_in_place(model, api_key.clone(), id, handle.clone())
+                                    .reconnect_in_place(model, api_key.clone(), id, handle.clone(), &cancel)
                                     .await
                                 {
                                     warn!(%err, "reconnect failed; session closed");
-                                    runtime.stop();
+                                    runtime.finish(&cancel, &handle, Some(err));
                                 }
                                 break;
                             }
@@ -632,8 +676,7 @@ impl LiveRuntime {
                                     Some(reason),
                                 );
                                 runtime.emit_telemetry();
-                                runtime.stop();
-                                handle.send(Event::RefreshSnapshot);
+                                runtime.finish(&cancel, &handle, None);
                                 break;
                             }
                             LiveInbound::Error { message } => {
@@ -646,15 +689,11 @@ impl LiveRuntime {
                                     Some(message.clone()),
                                 );
                                 runtime.emit_telemetry();
-                                *runtime.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(message);
-                                runtime.stop();
-                                handle.send(Event::RefreshSnapshot);
+                                runtime.finish(&cancel, &handle, Some(message));
                                 break;
                             }
                             LiveInbound::ServerEvent {
                                 event_type,
-                                preview,
                             } => {
                                 if raw_event_count < 12
                                     && !event_type.starts_with("step.")
@@ -666,8 +705,8 @@ impl LiveRuntime {
                                         "live_event",
                                         format!("WS: {event_type}"),
                                         None,
-                                        event_type != "attach.timeout",
-                                        Some(preview),
+                                        true,
+                                        None,
                                     );
                                     runtime.emit_telemetry();
                                 }
@@ -731,12 +770,25 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
                 .and_then(Value::as_str)
                 .unwrap_or("Visible confirmation")
                 .to_string();
+            let prior = snap.active_brief.as_ref().filter(|_| name == "revise_task");
+            let list = |key: &str, previous: Option<&Vec<String>>| match args.get(key) {
+                Some(value) => serde_json::from_value::<Vec<String>>(value.clone()).ok(),
+                None => Some(previous.cloned().unwrap_or_default()),
+            };
+            let (Some(allowed_apps), Some(prohibited)) = (
+                list("allowed_apps", prior.map(|b| &b.allowed_apps)),
+                list("prohibited", prior.map(|b| &b.prohibited)),
+            ) else {
+                return json!({ "ok": false, "error": "invalid task scope" });
+            };
             let brief = TaskBrief {
-                task_id: format!("task-{}", now_ms()),
+                task_id: prior
+                    .map(|b| b.task_id.clone())
+                    .unwrap_or_else(|| format!("task-{}", now_ms())),
                 revision: snap.revision + 1,
                 goal,
-                allowed_apps: vec![],
-                prohibited: vec![],
+                allowed_apps,
+                prohibited,
                 success_check,
             };
             if name == "propose_task" {
@@ -747,6 +799,13 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             json!({ "ok": true, "awaiting_user_approval": true })
         }
         "request_step" => {
+            let Some(brief) = snap
+                .active_brief
+                .as_ref()
+                .filter(|_| snap.gate_open && !snap.standby)
+            else {
+                return json!({ "ok": false, "error": "no approved, running Do task" });
+            };
             let label = args
                 .get("label")
                 .and_then(Value::as_str)
@@ -757,10 +816,12 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
                 .and_then(Value::as_str)
                 .unwrap_or("Updated screen")
                 .to_string();
-            let effect: EffectKind = args
+            let Some(effect) = args
                 .get("effect")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or(EffectKind::Edit);
+                .and_then(|v| serde_json::from_value::<EffectKind>(v.clone()).ok())
+            else {
+                return json!({ "ok": false, "error": "missing or invalid action effect" });
+            };
             let Some(action) = args
                 .get("action")
                 .and_then(|v| serde_json::from_value::<ActionKind>(v.clone()).ok())
@@ -772,7 +833,7 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
                 .and_then(|v| serde_json::from_value::<Rect>(v.clone()).ok());
             handle.send(Event::SubmitProposal {
                 proposal: Proposal {
-                    task_id: format!("task-rev-{}", snap.revision),
+                    task_id: brief.task_id.clone(),
                     revision: snap.revision,
                     epoch: snap.epoch,
                     step_id: format!("live-step-{}", now_ms()),
@@ -789,5 +850,23 @@ fn handle_tool_call(handle: &TaskHandle, name: &str, args: &Value) -> Value {
             json!({ "ok": true, "queued_for_guard": true })
         }
         _ => json!({ "ok": false, "error": "unsupported tool" }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_invalidates_pending_attach_before_a_new_wake() {
+        let mut slot = SessionSlot::default();
+        let first = slot.reserve();
+        slot.invalidate();
+        let second = slot.reserve();
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        slot.invalidate();
+        assert!(second.is_cancelled());
+        assert!(slot.owner.is_none());
     }
 }

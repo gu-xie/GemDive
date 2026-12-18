@@ -14,6 +14,10 @@ pub const CONSENT_TTL_MS: u64 = 60_000;
 pub enum Event {
     SetMode(Mode),
     ToggleStandby,
+    BeginHold,
+    EndHold,
+    Wake,
+    EnterStandby,
     StartTask {
         brief: TaskBrief,
     },
@@ -76,6 +80,8 @@ pub enum Event {
 /// Side effects emitted by the pure reducer for the controller to execute.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    StartLive,
+    StopLive,
     CloseInputGate { epoch: u64, release_held_input: bool },
     OpenInputGate { epoch: u64 },
     DispatchAction(Proposal),
@@ -105,6 +111,7 @@ pub struct TaskEngine {
     pub dev_mode: bool,
     seen_step_ids: HashSet<String>,
     consent_seq: u64,
+    hold_started_session: bool,
 }
 
 impl Default for TaskEngine {
@@ -134,6 +141,7 @@ impl TaskEngine {
             dev_mode,
             seen_step_ids: HashSet::new(),
             consent_seq: 0,
+            hold_started_session: false,
         }
     }
 
@@ -275,7 +283,17 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
     match event {
         Event::SetMode(mode) => {
             engine.standby = false;
+            if engine.phase == TaskPhase::Stopped {
+                engine.phase = TaskPhase::Idle;
+            }
             let leaving_do = engine.mode == Mode::Do && mode != Mode::Do;
+            if mode == Mode::Do
+                && engine.mode != Mode::Do
+                && engine.brief.is_some()
+                && matches!(engine.phase, TaskPhase::Running | TaskPhase::Paused)
+            {
+                engine.phase = TaskPhase::Ready;
+            }
             engine.mode = mode;
 
             if leaving_do {
@@ -321,11 +339,22 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     ..OverlayState::default()
                 },
             };
+            cmds.push(Command::StartLive);
             cmds.push(Command::PublishSnapshot);
         }
 
-        Event::ToggleStandby => {
+        Event::BeginHold if !engine.standby => return cmds,
+        Event::EndHold if !engine.hold_started_session || engine.standby => return cmds,
+        Event::Wake if !engine.standby => return cmds,
+        Event::EnterStandby if engine.standby => return cmds,
+        Event::BeginHold
+        | Event::EndHold
+        | Event::Wake
+        | Event::EnterStandby
+        | Event::ToggleStandby => {
+            engine.hold_started_session = matches!(event, Event::BeginHold);
             if engine.standby {
+                engine.transcript = None;
                 engine.standby = false;
                 if engine.phase == TaskPhase::Stopped || engine.phase == TaskPhase::Verified {
                     engine.phase = TaskPhase::Idle;
@@ -366,12 +395,27 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     flush_audio: true,
                 });
             }
+            // Explicit connects and socket closures already own their transport.
+            if matches!(
+                event,
+                Event::ToggleStandby | Event::BeginHold | Event::EndHold
+            ) {
+                cmds.push(if engine.standby {
+                    Command::StopLive
+                } else {
+                    Command::StartLive
+                });
+            }
             cmds.push(Command::PublishSnapshot);
         }
 
         Event::StartTask { brief } => {
             engine.standby = false;
             engine.revision = brief.revision.max(engine.revision + 1);
+            let brief = TaskBrief {
+                revision: engine.revision,
+                ..brief
+            };
             engine.brief = Some(brief);
             engine.phase = TaskPhase::Ready;
             engine.last_interrupt = None;
@@ -391,6 +435,10 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
 
         Event::ReviseTask { brief } => {
             engine.revision = brief.revision.max(engine.revision + 1);
+            let brief = TaskBrief {
+                revision: engine.revision,
+                ..brief
+            };
             engine.brief = Some(brief);
             engine.phase = TaskPhase::Ready;
             let epoch = engine.bump_epoch(None);
@@ -406,7 +454,11 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
         }
 
         Event::ApproveBrief { revision } => {
-            if revision != engine.revision || engine.brief.is_none() {
+            if engine.standby
+                || engine.phase != TaskPhase::Ready
+                || revision != engine.revision
+                || engine.brief.is_none()
+            {
                 return cmds;
             }
             if engine.mode == Mode::Do && !engine.permissions.accessibility {
@@ -611,6 +663,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 return cmds;
             }
             engine.phase = TaskPhase::Verified;
+            engine.brief = None;
             engine.close_gate(false, &mut cmds);
             engine.overlay = OverlayState::default();
             cmds.push(Command::PublishSnapshot);
@@ -628,9 +681,19 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             }
 
             if reason.is_hard_stop() {
+                engine.standby = true;
+                engine.hold_started_session = false;
+                engine.brief = None;
+                engine.transcript = None;
                 engine.phase = TaskPhase::Stopped;
+                cmds.push(Command::StopLive);
                 engine.overlay = OverlayState::default();
-            } else {
+            } else if !engine.standby
+                && !matches!(
+                    engine.phase,
+                    TaskPhase::Ready | TaskPhase::Stopped | TaskPhase::Verified
+                )
+            {
                 engine.phase = TaskPhase::Paused;
                 engine.overlay = paused_overlay(&engine.overlay, reason.pill_label());
             }
@@ -644,7 +707,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
 
         Event::Resume => {
             // Stopped runs cannot be resumed; they require a fresh brief/approval.
-            if engine.phase != TaskPhase::Paused {
+            if engine.standby || engine.phase != TaskPhase::Paused {
                 return cmds;
             }
             if engine.brief.is_none() {
@@ -947,6 +1010,105 @@ mod tests {
 
     fn has_dispatch(cmds: &[Command]) -> bool {
         cmds.iter().any(|c| matches!(c, Command::DispatchAction(_)))
+    }
+
+    #[test]
+    fn pause_cannot_approve_a_revision_or_revive_a_stopped_run() {
+        let mut e = armed_engine();
+        reduce(
+            &mut e,
+            Event::ReviseTask {
+                brief: sample_brief(1),
+            },
+        );
+        let revision = e.revision;
+        assert_eq!(e.brief.as_ref().unwrap().revision, revision);
+        let pause = || Event::Interrupt {
+            reason: InterruptReason::PauseButton,
+            latch_epoch: None,
+        };
+        reduce(&mut e, pause());
+        reduce(&mut e, Event::Resume);
+        assert_eq!(e.phase, TaskPhase::Ready);
+        assert!(!e.gate_open);
+        reduce(&mut e, Event::ApproveBrief { revision });
+        assert!(e.gate_open);
+        reduce(
+            &mut e,
+            Event::Interrupt {
+                reason: InterruptReason::StopButton,
+                latch_epoch: None,
+            },
+        );
+        reduce(&mut e, pause());
+        reduce(&mut e, Event::ApproveBrief { revision });
+        assert!(e.standby && !e.gate_open);
+        reduce(&mut e, Event::ToggleStandby);
+        assert_eq!(e.phase, TaskPhase::Idle);
+        assert!(e.brief.is_none());
+    }
+
+    #[test]
+    fn rapid_hotkeys_emit_ordered_transport_changes_without_snapshot_reads() {
+        let mut e = TaskEngine::default();
+        for (event, expected) in [
+            (Event::BeginHold, Command::StartLive),
+            (Event::EndHold, Command::StopLive),
+            (Event::ToggleStandby, Command::StartLive),
+            (Event::ToggleStandby, Command::StopLive),
+        ] {
+            assert!(reduce(&mut e, event).contains(&expected));
+        }
+        assert!(reduce(&mut e, Event::EndHold).is_empty());
+        assert!(e.standby);
+        assert!(!reduce(&mut e, Event::Wake).contains(&Command::StartLive));
+        assert!(reduce(&mut e, Event::BeginHold).is_empty());
+        assert!(reduce(&mut e, Event::EndHold).is_empty());
+        assert!(!e.standby);
+        assert!(reduce(
+            &mut e,
+            Event::Interrupt {
+                reason: InterruptReason::StopPhrase,
+                latch_epoch: None,
+            }
+        )
+        .contains(&Command::StopLive));
+        reduce(&mut e, Event::SetMode(Mode::Talk));
+        assert_eq!(e.phase, TaskPhase::Idle);
+    }
+
+    #[test]
+    fn standby_is_idempotent_and_blocks_resume_and_approval() {
+        let mut e = armed_engine();
+        reduce(&mut e, Event::EnterStandby);
+        reduce(&mut e, Event::EnterStandby);
+        reduce(&mut e, Event::Resume);
+        reduce(&mut e, Event::ApproveBrief { revision: 1 });
+        assert!(e.standby && !e.gate_open);
+        reduce(&mut e, Event::Wake);
+        reduce(&mut e, Event::Wake);
+        assert!(!e.standby && !e.gate_open);
+        reduce(&mut e, Event::SetMode(Mode::Talk));
+        reduce(&mut e, Event::SetMode(Mode::Do));
+        reduce(&mut e, Event::Resume);
+        assert_eq!(e.phase, TaskPhase::Ready);
+        assert!(!e.gate_open);
+    }
+
+    #[test]
+    fn completed_task_cannot_be_rearmed_by_wake_pause_resume() {
+        let mut e = armed_engine();
+        let epoch = e.epoch;
+        reduce(&mut e, Event::TaskCompleted { epoch });
+        reduce(&mut e, Event::EnterStandby);
+        reduce(&mut e, Event::Wake);
+        reduce(&mut e, Event::Interrupt {
+            reason: InterruptReason::PauseButton,
+            latch_epoch: None,
+        });
+        reduce(&mut e, Event::Resume);
+        assert!(!e.gate_open);
+        assert_eq!(e.phase, TaskPhase::Idle);
     }
 
     #[test]

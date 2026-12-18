@@ -14,6 +14,8 @@ pub trait CommandHandler: Send + Sync + 'static {
     fn on_show_consent(&self, request: ConsentRequest);
     fn on_dismiss_consent(&self);
     fn on_flush_audio(&self);
+    fn on_start_live(&self);
+    fn on_stop_live(&self);
     fn on_snapshot(&self, snapshot: &TaskSnapshot);
 }
 
@@ -109,6 +111,8 @@ impl TaskController {
             let cmds = reduce(&mut self.engine, event);
             for cmd in cmds {
                 match cmd {
+                    Command::StartLive => self.handler.on_start_live(),
+                    Command::StopLive => self.handler.on_stop_live(),
                     Command::CloseInputGate {
                         epoch,
                         release_held_input,
