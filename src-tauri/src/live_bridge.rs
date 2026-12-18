@@ -19,6 +19,13 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LiveStatus {
+    pub connected: bool,
+    pub model: Option<String>,
+    pub error: Option<String>,
+}
+
 /// Manages the active Gemini Live session (Duplex 1 or Live 1), 1 FPS capture
 /// feeder, and CoreAudio capture/playback worker thread.
 #[derive(Clone)]
@@ -26,6 +33,7 @@ pub struct LiveRuntime {
     playback: PlaybackQueue,
     frames: Arc<Mutex<FrameCache>>,
     inner: Arc<Mutex<Option<ActiveSession>>>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 struct ActiveSession {
@@ -46,7 +54,29 @@ impl LiveRuntime {
             playback: PlaybackQueue::new(),
             frames: Arc::new(Mutex::new(FrameCache::new())),
             inner: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn status(&self) -> LiveStatus {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match guard.as_ref() {
+            Some(active) => LiveStatus {
+                connected: true,
+                model: Some(active.session.model().as_str().to_string()),
+                error: None,
+            },
+            None => LiveStatus {
+                connected: false,
+                model: None,
+                error,
+            },
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     pub fn flush_audio(&self) {
@@ -84,7 +114,16 @@ impl LiveRuntime {
             seed_context,
             ..LiveConfig::default()
         };
-        let (session, inbound) = LiveSession::connect(cfg).await.map_err(|e| e.to_string())?;
+        let (session, inbound) = match LiveSession::connect(cfg).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let msg = e.to_string();
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                handle.send(Event::RefreshSnapshot);
+                return Err(msg);
+            }
+        };
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let interaction_id = session.interaction_id().to_string();
 
         let cancel = CancellationToken::new();
@@ -104,8 +143,7 @@ impl LiveRuntime {
             cancel,
             audio_stop,
         });
-
-        info!(%interaction_id, ?model, "Gemini Live session connected");
+        // Trigger snapshot refresh after storing active session.
         Ok(interaction_id)
     }
 
@@ -295,11 +333,14 @@ impl LiveRuntime {
                     ev = inbound.recv() => {
                         let Some(ev) = ev else { break };
                         match ev {
-                            LiveInbound::SessionReady { .. } => {}
+                            LiveInbound::SessionReady { .. } => {
+                                handle.send(Event::RefreshSnapshot);
+                            }
                             LiveInbound::AudioDelta { pcm24k_le } => {
                                 playback.push_pcm24k_le(&pcm24k_le);
                             }
                             LiveInbound::UserTranscript { text, is_final } => {
+                                handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
                                 if is_final {
                                     if let Some(LocalCommand::Interrupt(reason)) =
                                         gemdive_core::parse_local_command(&text)
@@ -308,7 +349,9 @@ impl LiveRuntime {
                                     }
                                 }
                             }
-                            LiveInbound::ModelTranscript { .. } => {}
+                            LiveInbound::ModelTranscript { text, .. } => {
+                                handle.send(Event::SetTranscript(Some(text)));
+                            }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let out = handle_tool_call(&handle, &name, &arguments);
                                 session.try_send(LiveOutbound::ToolResult { call_id, output: out });
@@ -332,11 +375,15 @@ impl LiveRuntime {
                             LiveInbound::Closed { reason } => {
                                 info!(%reason, "live session closed");
                                 runtime.stop();
+                                handle.send(Event::RefreshSnapshot);
                                 break;
                             }
                             LiveInbound::Error { message } => {
                                 warn!(%message, "live session error");
+                                *runtime.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(message);
                                 runtime.stop();
+                                handle.send(Event::RefreshSnapshot);
                                 break;
                             }
                         }

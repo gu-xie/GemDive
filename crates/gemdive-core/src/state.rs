@@ -161,6 +161,8 @@ pub struct ConsentRequest {
     pub summary: String,
     pub expires_at_ms: u64,
     pub voice_allowed: bool,
+    #[serde(default)]
+    pub crop_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,4 +274,9 @@ pub struct TaskSnapshot {
     pub engines: Vec<EngineCard>,
     pub completed_steps: usize,
     pub dev_mode: bool,
+    pub active_brief: Option<TaskBrief>,
+    pub transcript: Option<String>,
+    pub live_connected: bool,
+    pub live_model: Option<String>,
+    pub live_error: Option<String>,
 }

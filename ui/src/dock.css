@@ -2,10 +2,71 @@
 
 body {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: center;
   height: 100vh;
   padding: 6px;
+}
+
+.dock-shell {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.typed-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 999px;
+  background: var(--gd-dock-bg);
+  border: 1px solid rgba(67, 240, 247, 0.35);
+  box-shadow: 0 8px 22px rgba(4, 9, 28, 0.38);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.typed-bar[hidden] {
+  display: none;
+}
+
+.typed-bar input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--gd-dock-ink);
+  font: 12px var(--gd-font-sans);
+}
+
+.typed-bar input::placeholder {
+  color: var(--gd-dock-muted);
+}
+
+.typed-send {
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--gd-primary);
+  color: var(--gd-primary-ink);
+}
+
+.dock-type {
+  padding: 5px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--gd-dock-muted);
+  background: rgba(241, 247, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.dock-type[aria-pressed="true"] {
+  color: var(--gd-accent);
+  background: rgba(67, 240, 247, 0.14);
 }
 
 .dock {
@@ -145,6 +206,12 @@ body {
 
 .dock-action.resume {
   background: var(--gd-warn);
+  color: var(--gd-ink);
+  border-color: transparent;
+}
+
+.dock-action.approve {
+  background: var(--gd-ok);
   color: var(--gd-ink);
   border-color: transparent;
 }

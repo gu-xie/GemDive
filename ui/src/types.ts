@@ -79,6 +79,16 @@ export interface ConsentRequest {
   summary: string;
   expiresAtMs: number;
   voiceAllowed: boolean;
+  cropDataUrl?: string | null;
+}
+
+export interface TaskBrief {
+  taskId: string;
+  revision: number;
+  goal: string;
+  allowedApps: string[];
+  prohibited: string[];
+  successCheck: string;
 }
 
 export interface TaskSnapshot {
@@ -97,4 +107,9 @@ export interface TaskSnapshot {
   engines: EngineCard[];
   completedSteps: number;
   devMode: boolean;
+  activeBrief: TaskBrief | null;
+  transcript: string | null;
+  liveConnected: boolean;
+  liveModel: string | null;
+  liveError: string | null;
 }
