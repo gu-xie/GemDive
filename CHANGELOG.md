@@ -2,6 +2,14 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.13]
+
+### Gemini Decision 2 engine and goal loop
+- Added **Decision 2** as a selectable silent direct-audio engine alongside **Live 1** and **Duplex 1** in **Settings → Voice & AI**. It segments speech locally with `EnergyVad` (`40 ms` onset, `200 ms` hangover, `200 ms` pre-roll) and sends raw 16 kHz WAV audio directly to `gemini-decision-2` with visible Accessibility controls — no WebSocket, no ASR, zero output tokens, and silent by construction.
+- Added the `run_goal` tool for **Live 1** and **Duplex 1** (and direct typed-turn execution when **Decision 2** is selected) to run multi-step Accessibility click/scroll loops using batched text-only `gemini-decision-2` calls (`next` + `done` + `is_blocked`), handing back control when `done`, blocked by a dialog, stuck repeating an action, or uncertain.
+- Fixed the `POST /v1beta/decisions` request/response schema (`criteria` map instead of `options`, `/usage/total_input_tokens` instead of `/usage/input_tokens`) and switched to a shared keep-alive HTTP client with `TCP_NODELAY`.
+- Updated the menu bar popover and engine card to display **Decision 2** (`Silent · VAD`) when active.
+
 ## [0.1.12]
 
 ### Capture and Do-mode latency
