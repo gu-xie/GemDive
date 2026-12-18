@@ -1206,6 +1206,7 @@ dependencies = [
  "gemdive-gemini",
  "gemdive-input",
  "security-framework",
+ "serde",
  "serde_json",
  "tauri",
  "tauri-build",
@@ -1280,6 +1281,7 @@ dependencies = [
 name = "gemdive-input"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "core-foundation",
  "core-graphics",
  "gemdive-core",
