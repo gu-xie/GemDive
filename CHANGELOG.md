@@ -2,6 +2,21 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.14]
+
+### Dual-screen overlay interactivity
+- Enforced strict macOS `NSWindowLevel` tiers (`Overlay < Dock < Popover < Consent`), enabled Space-joining and full-screen auxiliary behavior (`CanJoinAllSpaces | IgnoresCycle | FullScreenAuxiliary`), switched `overlay`/`dock` presentation to non-focus-stealing `orderFrontRegardless`, and re-asserted click-through mouse ignoring after display moves and `ScaleFactorChanged`.
+- Enabled `accept_first_mouse` on `dock`, `tray`, `consent`, and `perm-helper` so approval and control buttons respond on the first click while another app is active, and enabled `visible_on_all_workspaces` on `consent`.
+- Moved the floating dock onto the active display on screen switches and when a task plan enters review (preserving manual placement if already on that display), centered consent and focused windows on the active display, clamped expanding dock sizes inside the containing display seam, and moved/resized frames atomically with AppKit `setFrame:display:`.
+- Paused Watch-mode pointer display-switching while a plan or consent review is open, and updated `propose_task` rejection errors to report specific reasons (non-Do mode, cancellation, or superseded revision).
+
+### Silent Do mode, Decision 2 routing, and Settings
+- Hard-silenced **Do** mode in code: dropped model audio deltas and `Gem:` dock captions while in Do mode, skipped connect chimes and greetings, and flushed playback / cleared leftover `Gem:` captions on entering Do mode.
+- Added **Decision 2** Do-mode intent routing (`execute`, `goal`, `plan`, `ignore`) using `gemini-decision-2` so longer spoken or typed instructions route complex tasks to Gemini 4 Hydrogen, navigation sequences to `run_decision_goal_loop`, and simple actions directly to Live (with concurrent tool-call deduplication).
+- Fixed false "issue while making that switch" messages in `set_mode` by accepting trailing `" mode"` suffixes and waiting up to `250 ms` for the reducer snapshot to commit before replying `ok: true`.
+- Increased the default **Settings & Telemetry** window size from `640×580` to `760×780` (min `640×560`, clamped to usable work area).
+- Also includes the **Decision 2** direct-audio engine and `run_goal` loop from `v0.1.13` (whose CI build timed out waiting for a hosted macOS arm64 runner).
+
 ## [0.1.13]
 
 ### Gemini Decision 2 engine and goal loop
