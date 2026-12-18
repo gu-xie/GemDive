@@ -13,9 +13,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use gemdive_acp::{is_agy_installed, AcpEvent, AcpSession, AcpSessionInfo};
 use gemdive_capture::{
-    capture_display, crop_jpeg, display_bounds, display_containing_point, patch_matches,
-    recognize_text, render_marked_copy, CaptureWorker, FrameCache, MarkedBox, LIVE_JPEG_QUALITY,
-    LIVE_MAX_LONG_EDGE,
+    capture_display, crop_jpeg, display_bounds, display_containing_point, main_display_bounds,
+    patch_matches, recognize_text, render_marked_copy, CaptureWorker, FrameCache, MarkedBox,
+    LIVE_JPEG_QUALITY, LIVE_MAX_LONG_EDGE,
 };
 use gemdive_core::guard::{
     validate_batch, DEFAULT_PATCH_MAX_DIFF, POST_APPROVAL_PAUSE_MS, UNCHANGED_FRAME_RETRY_MS,
@@ -295,11 +295,16 @@ fn sync_dock_and_overlay_visibility(
                 || snap.overlay.target_ring.is_some()
                 || snap.overlay.typing_caret.is_some());
         if overlay.is_visible().ok() != Some(show_overlay) {
-            if show_overlay {
-                let _ = overlay.show();
-            } else {
-                let _ = overlay.hide();
-            }
+            let app_clone = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(ov) = app_clone.get_webview_window("overlay") {
+                    if show_overlay {
+                        show_floating_window(&ov, FloatingTier::Overlay);
+                    } else {
+                        let _ = ov.hide();
+                    }
+                }
+            });
         }
     }
 
@@ -322,7 +327,12 @@ fn sync_dock_and_overlay_visibility(
         hide_gen.fetch_add(1, Ordering::AcqRel);
         if let Some(dock) = app.get_webview_window("dock") {
             if !dock.is_visible().unwrap_or(false) {
-                let _ = dock.show();
+                let app_clone = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(d) = app_clone.get_webview_window("dock") {
+                        show_floating_window(&d, FloatingTier::Dock);
+                    }
+                });
             }
         }
         return;
@@ -399,6 +409,8 @@ struct ShellHandler {
     live: LiveRuntime,
     last_approved_ms: Arc<AtomicU64>,
     was_gate_open: AtomicBool,
+    was_review_ready: AtomicBool,
+    was_do_mode: AtomicBool,
 }
 
 // Event taps must never wait for a main-thread window query.
@@ -725,11 +737,28 @@ impl CommandHandler for ShellHandler {
     }
 
     fn on_show_consent(&self, _request: ConsentRequest) {
-        if let Some(win) = self.app.get_webview_window("consent") {
-            let _ = win.center();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+        let app_handle = self.app.clone();
+        let active_display = self
+            .app
+            .try_state::<AppState>()
+            .and_then(|s| s.live.active_display_option());
+        let bounds = resolve_display_rect(&self.app, active_display);
+        let _ = self.app.run_on_main_thread(move || {
+            if let Some(win) = app_handle.get_webview_window("consent") {
+                if let Some(b) = bounds {
+                    let (w, h) = window_logical_rect(&win)
+                        .map(|r| (r.width, r.height))
+                        .unwrap_or((460.0, 460.0));
+                    let (x, y) = centered_origin_for_display(b, w, h);
+                    let _ = win.set_position(LogicalPosition::new(x, y));
+                } else {
+                    let _ = win.center();
+                }
+                apply_floating_tier(&win, FloatingTier::Consent);
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        });
     }
 
     fn on_dismiss_consent(&self) {
@@ -779,6 +808,27 @@ impl CommandHandler for ShellHandler {
                 &state.hide_dock_gen,
                 &state.dock_pinned,
             );
+            let is_do = !enriched.standby && enriched.mode == Mode::Do;
+            let prev_do = self.was_do_mode.swap(is_do, Ordering::AcqRel);
+            self.live.set_do_mode_silent(is_do);
+            if !prev_do && is_do {
+                self.live.flush_audio();
+                if enriched
+                    .transcript
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Gem:"))
+                {
+                    enriched.transcript = None;
+                    state.handle.send(Event::SetTranscript(None));
+                }
+            }
+            let is_ready = !enriched.standby
+                && enriched.phase == TaskPhase::Ready
+                && enriched.active_brief.is_some();
+            let prev_ready = self.was_review_ready.swap(is_ready, Ordering::AcqRel);
+            if !prev_ready && is_ready {
+                move_dock_to_display(&self.app, state.live.active_display_option());
+            }
         }
         if let Some(tray) = self.app.tray_by_id("gemdive-tray") {
             let label = if enriched.standby {
@@ -1115,25 +1165,44 @@ fn set_tray_height(app: AppHandle, height: f64) {
 
 #[tauri::command]
 fn set_dock_size(app: AppHandle, width: f64, height: f64) {
-    if let Some(dock) = app.get_webview_window("dock") {
-        let new_w = width.clamp(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH).round();
-        let new_h = height.clamp(DOCK_BASE_HEIGHT, DOCK_MAX_HEIGHT).round();
-        let scale = dock.scale_factor().unwrap_or(2.0);
-        if let (Ok(pos), Ok(size)) = (dock.outer_position(), dock.outer_size()) {
-            let old_w = size.width as f64 / scale;
-            let old_h = size.height as f64 / scale;
-            if (old_w - new_w).abs() < 0.5 && (old_h - new_h).abs() < 0.5 {
-                return;
+    let new_w = width.clamp(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH).round();
+    let new_h = height.clamp(DOCK_BASE_HEIGHT, DOCK_MAX_HEIGHT).round();
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(dock) = app_handle.get_webview_window("dock") {
+            if let Some(cur) = window_logical_rect(&dock) {
+                if (cur.width - new_w).abs() < 0.5 && (cur.height - new_h).abs() < 0.5 {
+                    return;
+                }
+                // Keep the top edge fixed and the horizontal centre where it was,
+                // clamped inside the containing display so expanding (e.g. plan card)
+                // never crosses a monitor seam or clips under separate Spaces.
+                let centre_x = cur.x + cur.width / 2.0;
+                let raw_x = centre_x - new_w / 2.0;
+                let raw_y = cur.y;
+                let bounds = display_containing_point(gemdive_core::Point {
+                    x: centre_x,
+                    y: cur.y + cur.height / 2.0,
+                })
+                .map(|d| d.bounds)
+                .or_else(|| resolve_display_rect(&app_handle, None));
+                let (x, y) = match bounds {
+                    Some(b) => clamp_dock_origin(raw_x, raw_y, new_w, new_h, b),
+                    None => (raw_x, raw_y),
+                };
+                set_window_frame_quartz(
+                    &dock,
+                    gemdive_core::Rect {
+                        x,
+                        y,
+                        width: new_w,
+                        height: new_h,
+                    },
+                );
+                apply_floating_tier(&dock, FloatingTier::Dock);
             }
-            // Keep the top edge fixed and the horizontal centre where it was.
-            let centre_x = pos.x as f64 / scale + old_w / 2.0;
-            let _ = dock.set_size(LogicalSize::new(new_w, new_h));
-            let _ = dock.set_position(LogicalPosition::new(
-                centre_x - new_w / 2.0,
-                pos.y as f64 / scale,
-            ));
         }
-    }
+    });
 }
 
 /// The active captured display (the one Watch and Do capture) in overlay-local
@@ -1963,13 +2032,12 @@ async fn select_target_with_decision2(
     }
 }
 
-#[tauri::command]
-async fn escalate_hydrogen(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub(crate) async fn run_hydrogen_plan(
+    app: &AppHandle,
     goal: String,
     context: Option<String>,
 ) -> Result<usize, String> {
+    let state = app.state::<AppState>();
     let api_key = keychain::load_api_key()
         .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
     if !check_permissions().screen_recording {
@@ -1983,9 +2051,9 @@ async fn escalate_hydrogen(
     let frame = tauri::async_runtime::spawn_blocking(move || {
         capture_display(active_display, obs_clone, ts)
     })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     let meta = frame.meta.clone();
     let jpeg = frame
         .encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)
@@ -2009,7 +2077,7 @@ async fn escalate_hydrogen(
         Err(e) => {
             let msg = e.to_string();
             record_telemetry(
-                &app,
+                app,
                 &state.telemetry,
                 "hydrogen",
                 "Hydrogen escalation",
@@ -2021,7 +2089,7 @@ async fn escalate_hydrogen(
         }
     };
     record_telemetry(
-        &app,
+        app,
         &state.telemetry,
         "hydrogen",
         format!("Hydrogen ({} actions)", resp.actions.len()),
@@ -2096,6 +2164,15 @@ async fn escalate_hydrogen(
         queued += 1;
     }
     Ok(queued)
+}
+
+#[tauri::command]
+async fn escalate_hydrogen(
+    app: AppHandle,
+    goal: String,
+    context: Option<String>,
+) -> Result<usize, String> {
+    run_hydrogen_plan(&app, goal, context).await
 }
 
 #[tauri::command]
@@ -2393,6 +2470,239 @@ async fn dev_input_proof_of_life(state: State<'_, AppState>) -> Result<String, S
     }
 }
 
+const DOCK_EDGE_MARGIN: f64 = 8.0;
+
+#[derive(Clone, Copy)]
+enum FloatingTier {
+    /// Click-through full-screen glow/cursor layer (`NSFloatingWindowLevel` = 3).
+    Overlay,
+    /// Interactive floating island; strictly above `Overlay` so approvals stay clickable.
+    Dock,
+    /// Menu bar popover and drag helper; strictly above `Dock`.
+    Popover,
+    /// Explicit review/consent sheet (`NSModalPanelWindowLevel` = 8); highest in GemDive.
+    Consent,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn quartz_rect_to_appkit(rect: gemdive_core::Rect, main_height: f64) -> (f64, f64, f64, f64) {
+    let w = rect.width.max(1.0);
+    let h = rect.height.max(1.0);
+    (rect.x, main_height - (rect.y + h), w, h)
+}
+
+fn dock_origin_for_display(bounds: gemdive_core::Rect, work_top: f64, dock_w: f64) -> (f64, f64) {
+    let min_x = bounds.x + DOCK_EDGE_MARGIN;
+    let max_x = (bounds.x + bounds.width - dock_w - DOCK_EDGE_MARGIN).max(min_x);
+    let x = (bounds.x + (bounds.width - dock_w) / 2.0).clamp(min_x, max_x);
+    let y = work_top.max(bounds.y) + DOCK_TOP_GAP;
+    (x, y)
+}
+
+fn clamp_dock_origin(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    bounds: gemdive_core::Rect,
+) -> (f64, f64) {
+    let min_x = bounds.x + DOCK_EDGE_MARGIN;
+    let max_x = (bounds.x + bounds.width - w - DOCK_EDGE_MARGIN).max(min_x);
+    let min_y = bounds.y;
+    let max_y = (bounds.y + bounds.height - h).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+fn centered_origin_for_display(bounds: gemdive_core::Rect, win_w: f64, win_h: f64) -> (f64, f64) {
+    let max_x = (bounds.x + bounds.width - win_w).max(bounds.x);
+    let max_y = (bounds.y + bounds.height - win_h).max(bounds.y);
+    let x = (bounds.x + (bounds.width - win_w) / 2.0).clamp(bounds.x, max_x);
+    let y = (bounds.y + (bounds.height - win_h) / 2.0).clamp(bounds.y, max_y);
+    (x, y)
+}
+
+fn resolve_display_rect(app: &AppHandle, display_id: Option<u32>) -> Option<gemdive_core::Rect> {
+    display_bounds(display_id).or_else(|| {
+        let m = app.primary_monitor().ok().flatten()?;
+        let s = m.scale_factor().max(1.0);
+        Some(gemdive_core::Rect {
+            x: m.position().x as f64 / s,
+            y: m.position().y as f64 / s,
+            width: m.size().width as f64 / s,
+            height: m.size().height as f64 / s,
+        })
+    })
+}
+
+fn display_work_top(app: &AppHandle, bounds: gemdive_core::Rect) -> f64 {
+    app.available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|m| {
+            let s = m.scale_factor().max(1.0);
+            let mx = m.position().x as f64 / s;
+            let my = m.position().y as f64 / s;
+            if (mx - bounds.x).abs() <= 2.0 && (my - bounds.y).abs() <= 2.0 {
+                let wy = m.work_area().position.y as f64 / s;
+                Some(wy.max(bounds.y))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(bounds.y + 25.0)
+}
+
+fn window_logical_rect(win: &tauri::WebviewWindow) -> Option<gemdive_core::Rect> {
+    let scale = win.scale_factor().ok()?.max(1.0);
+    let pos = win.outer_position().ok()?;
+    let size = win.outer_size().ok()?;
+    Some(gemdive_core::Rect {
+        x: pos.x as f64 / scale,
+        y: pos.y as f64 / scale,
+        width: size.width as f64 / scale,
+        height: size.height as f64 / scale,
+    })
+}
+
+/// Applies strict macOS `NSWindowLevel`, Space-joining behavior, and (for the
+/// overlay) click-through mouse ignoring. Must be called on the main thread.
+fn apply_floating_tier(win: &tauri::WebviewWindow, tier: FloatingTier) {
+    if matches!(tier, FloatingTier::Overlay) {
+        let _ = win.set_ignore_cursor_events(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(raw) = win.ns_window() {
+            let ns_window = raw as *mut objc2::runtime::AnyObject;
+            if !ns_window.is_null() {
+                let level: isize = match tier {
+                    FloatingTier::Overlay => 3, // NSFloatingWindowLevel
+                    FloatingTier::Dock => 4,    // NSFloatingWindowLevel + 1
+                    FloatingTier::Popover => 5, // NSFloatingWindowLevel + 2
+                    FloatingTier::Consent => 8, // NSModalPanelWindowLevel
+                };
+                // CanJoinAllSpaces (1<<0) | IgnoresCycle (1<<6) | FullScreenAuxiliary (1<<8)
+                // (+ Stationary (1<<4) for the non-interactive overlay).
+                let behavior: usize = (1 << 0)
+                    | (1 << 6)
+                    | (1 << 8)
+                    | if matches!(tier, FloatingTier::Overlay) {
+                        1 << 4
+                    } else {
+                        0
+                    };
+                unsafe {
+                    let _: () = objc2::msg_send![ns_window, setLevel: level];
+                    let _: () = objc2::msg_send![ns_window, setCollectionBehavior: behavior];
+                    if matches!(tier, FloatingTier::Overlay) {
+                        let _: () = objc2::msg_send![
+                            ns_window,
+                            setIgnoresMouseEvents: objc2::runtime::Bool::YES
+                        ];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shows a floating window without calling `makeKeyAndOrderFront:` on macOS,
+/// so it appears on the active Space of its display at its assigned tier without
+/// stealing keyboard focus from the user's app. Must be called on the main thread.
+fn show_floating_window(win: &tauri::WebviewWindow, tier: FloatingTier) {
+    apply_floating_tier(win, tier);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(raw) = win.ns_window() {
+            let ns_window = raw as *mut objc2::runtime::AnyObject;
+            if !ns_window.is_null() {
+                unsafe {
+                    let _: () = objc2::msg_send![ns_window, orderFrontRegardless];
+                }
+                return;
+            }
+        }
+    }
+    let _ = win.show();
+}
+
+/// Sets a window's frame in global Quartz logical coordinates. On macOS this
+/// applies `setFrame:display:` atomically so moving between displays of
+/// different heights never shifts the top-left corner via `setContentSize:`.
+/// Must be called on the main thread.
+fn set_window_frame_quartz(win: &tauri::WebviewWindow, rect: gemdive_core::Rect) {
+    #[cfg(target_os = "macos")]
+    {
+        if let (Some(main), Ok(raw)) = (main_display_bounds(), win.ns_window()) {
+            let ns_window = raw as *mut objc2::runtime::AnyObject;
+            if !ns_window.is_null() {
+                let (x, y, w, h) = quartz_rect_to_appkit(rect, main.height);
+                let frame = objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(x, y),
+                    objc2_core_foundation::CGSize::new(w, h),
+                );
+                unsafe {
+                    let _: () = objc2::msg_send![
+                        ns_window,
+                        setFrame: frame,
+                        display: objc2::runtime::Bool::YES
+                    ];
+                }
+                return;
+            }
+        }
+    }
+    let _ = win.set_size(LogicalSize::new(rect.width.max(1.0), rect.height.max(1.0)));
+    let _ = win.set_position(LogicalPosition::new(rect.x, rect.y));
+}
+
+/// Keeps the floating dock on `display_id` so approvals and controls follow
+/// screen switches (preserving manual placement if the dock is already on that
+/// display, while clamping it away from monitor seams).
+fn move_dock_to_display(app: &AppHandle, display_id: Option<u32>) {
+    let Some(bounds) = resolve_display_rect(app, display_id) else {
+        return;
+    };
+    let work_top = display_work_top(app, bounds);
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(dock) = app_handle.get_webview_window("dock") else {
+            return;
+        };
+        let cur = window_logical_rect(&dock).unwrap_or(gemdive_core::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: DOCK_INITIAL_WIDTH,
+            height: DOCK_BASE_HEIGHT,
+        });
+        let center = gemdive_core::Point {
+            x: cur.x + cur.width / 2.0,
+            y: cur.y + cur.height / 2.0,
+        };
+        let (target_x, target_y) = if bounds.contains(center) {
+            clamp_dock_origin(cur.x, cur.y, cur.width, cur.height, bounds)
+        } else {
+            dock_origin_for_display(bounds, work_top, cur.width)
+        };
+        if (target_x - cur.x).abs() > 0.5 || (target_y - cur.y).abs() > 0.5 {
+            set_window_frame_quartz(
+                &dock,
+                gemdive_core::Rect {
+                    x: target_x,
+                    y: target_y,
+                    width: cur.width,
+                    height: cur.height,
+                },
+            );
+        }
+        if dock.is_visible().unwrap_or(false) {
+            show_floating_window(&dock, FloatingTier::Dock);
+        } else {
+            apply_floating_tier(&dock, FloatingTier::Dock);
+        }
+    });
+}
+
 /// Positions the transparent overlay window on `display_id` (or the main display)
 /// using exact global Quartz logical points (`CGDisplayBounds` on macOS).
 ///
@@ -2405,19 +2715,10 @@ fn sync_overlay_bounds(
     overlay_bounds: &Arc<Mutex<gemdive_core::Rect>>,
     display_id: Option<u32>,
 ) {
-    let Some(overlay) = app.get_webview_window("overlay") else {
+    if app.get_webview_window("overlay").is_none() {
         return;
-    };
-    let Some(bounds) = display_bounds(display_id).or_else(|| {
-        let m = app.primary_monitor().ok().flatten()?;
-        let s = m.scale_factor().max(1.0);
-        Some(gemdive_core::Rect {
-            x: m.position().x as f64 / s,
-            y: m.position().y as f64 / s,
-            width: m.size().width as f64 / s,
-            height: m.size().height as f64 / s,
-        })
-    }) else {
+    }
+    let Some(bounds) = resolve_display_rect(app, display_id) else {
         return;
     };
     let changed = overlay_bounds
@@ -2437,8 +2738,16 @@ fn sync_overlay_bounds(
         *guard = (bounds.x, bounds.y);
     }
     if changed {
-        let _ = overlay.set_position(LogicalPosition::new(bounds.x, bounds.y));
-        let _ = overlay.set_size(LogicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)));
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(overlay) = app_handle.get_webview_window("overlay") {
+                set_window_frame_quartz(&overlay, bounds);
+                apply_floating_tier(&overlay, FloatingTier::Overlay);
+            }
+            if let Some(dock) = app_handle.get_webview_window("dock") {
+                apply_floating_tier(&dock, FloatingTier::Dock);
+            }
+        });
     }
     let _ = app.emit_to(
         "overlay",
@@ -2454,8 +2763,8 @@ fn sync_overlay_bounds(
     );
 }
 
-/// Switches the active captured display, moves the overlay onto it, and refreshes
-/// snapshots so the UI and capture loop update immediately.
+/// Switches the active captured display, moves the overlay and dock onto it,
+/// and refreshes snapshots so the UI and capture loop update immediately.
 pub(crate) fn select_display(app: &AppHandle, display_id: u32) {
     if let Some(state) = app.try_state::<AppState>() {
         state.live.set_active_display(display_id);
@@ -2465,6 +2774,7 @@ pub(crate) fn select_display(app: &AppHandle, display_id: u32) {
             &state.overlay_bounds,
             Some(display_id),
         );
+        move_dock_to_display(app, Some(display_id));
         state.handle.send(Event::RefreshSnapshot);
     }
 }
@@ -2518,7 +2828,18 @@ fn activate_and_focus(app: &AppHandle, label: &str, center: bool) {
         }
         if let Some(win) = app_handle.get_webview_window(&label) {
             if center {
-                let _ = win.center();
+                let active_display = app_handle
+                    .try_state::<AppState>()
+                    .and_then(|s| s.live.active_display_option());
+                if let (Some(b), Some(r)) = (
+                    resolve_display_rect(&app_handle, active_display),
+                    window_logical_rect(&win),
+                ) {
+                    let (x, y) = centered_origin_for_display(b, r.width, r.height);
+                    let _ = win.set_position(LogicalPosition::new(x, y));
+                } else {
+                    let _ = win.center();
+                }
             }
             let _ = win.show();
             let _ = win.set_focus();
@@ -2563,7 +2884,7 @@ fn build_windows(
         .content_protected(true)
         .visible(true)
         .build()?;
-    let _ = overlay.set_ignore_cursor_events(true);
+    apply_floating_tier(&overlay, FloatingTier::Overlay);
     let initial_display = app
         .try_state::<AppState>()
         .and_then(|s| s.live.active_display_option());
@@ -2577,6 +2898,12 @@ fn build_windows(
                 .try_state::<AppState>()
                 .and_then(|s| s.live.active_display_option());
             sync_overlay_bounds(&app_for_overlay, &origin_for_overlay, &bounds_for_overlay, active);
+            let app_tier = app_for_overlay.clone();
+            let _ = app_for_overlay.run_on_main_thread(move || {
+                if let Some(ov) = app_tier.get_webview_window("overlay") {
+                    apply_floating_tier(&ov, FloatingTier::Overlay);
+                }
+            });
             if let Some(st) = app_for_overlay.try_state::<AppState>() {
                 st.handle.send(Event::RefreshSnapshot);
             }
@@ -2606,6 +2933,7 @@ fn build_windows(
         .always_on_top(true)
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
+        .accept_first_mouse(true)
         .content_protected(true)
         .visible(true);
     // Native frosted glass: WebKit's backdrop-filter cannot blur what is behind
@@ -2620,6 +2948,7 @@ fn build_windows(
     );
     let dock = dock_builder.build()?;
     let _ = dock.set_size(LogicalSize::new(dock_w, dock_h));
+    apply_floating_tier(&dock, FloatingTier::Dock);
     dock.on_window_event(|event| {
         if let WindowEvent::Focused(focused) = event {
             DOCK_FOCUSED.store(*focused, Ordering::Release);
@@ -2638,6 +2967,7 @@ fn build_windows(
         .always_on_top(true)
         .skip_taskbar(true)
         .visible_on_all_workspaces(true)
+        .accept_first_mouse(true)
         .visible(false);
     #[cfg(target_os = "macos")]
     let tray_builder = tray_builder.effects(
@@ -2648,6 +2978,7 @@ fn build_windows(
             .build(),
     );
     let tray = tray_builder.build()?;
+    apply_floating_tier(&tray, FloatingTier::Popover);
     let tray_ref = tray.clone();
     tray.on_window_event(move |ev| {
         if let WindowEvent::Focused(false) = ev {
@@ -2673,9 +3004,12 @@ fn build_windows(
         .resizable(false)
         .always_on_top(true)
         .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .accept_first_mouse(true)
         .content_protected(true)
         .visible(false)
         .build()?;
+    apply_floating_tier(&consent, FloatingTier::Consent);
     let consent_ref = consent.clone();
     let app_for_consent = app.clone();
     consent.on_window_event(move |ev| {
@@ -2743,8 +3077,10 @@ fn build_windows(
     .resizable(false)
     .always_on_top(true)
     .skip_taskbar(true)
+    .accept_first_mouse(true)
     .visible(false)
     .build()?;
+    apply_floating_tier(&perm_helper, FloatingTier::Popover);
     let helper_ref = perm_helper.clone();
     perm_helper.on_window_event(move |ev| {
         if let WindowEvent::CloseRequested { api, .. } = ev {
@@ -2754,10 +3090,26 @@ fn build_windows(
     });
 
     // Settings & Telemetry window (hide on close so it can always be reopened).
+    // Sized to fit all core General and Voice & AI controls without scrolling,
+    // clamped to the primary monitor's usable work area on smaller displays.
+    let (settings_w, settings_h) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let s = m.scale_factor().max(1.0);
+            let wa = m.work_area().size;
+            (
+                (wa.width as f64 / s - 48.0).clamp(640.0, 760.0),
+                (wa.height as f64 / s - 48.0).clamp(560.0, 780.0),
+            )
+        })
+        .unwrap_or((760.0, 780.0));
     let settings_win =
         WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
             .title("GemDive · Settings & Telemetry")
-            .inner_size(640.0, 580.0)
+            .inner_size(settings_w, settings_h)
+            .min_inner_size(640.0, 560.0)
             .center()
             .resizable(true)
             .visible(false)
@@ -2908,6 +3260,8 @@ pub fn run() {
                 live: live.clone(),
                 last_approved_ms: Arc::clone(&last_approved_ms),
                 was_gate_open: AtomicBool::new(false),
+                was_review_ready: AtomicBool::new(false),
+                was_do_mode: AtomicBool::new(false),
             });
             let rt = tauri::async_runtime::handle();
             let handle = TaskController::spawn_on(rt.inner(), DEV_MODE, latch, handler);
@@ -3016,9 +3370,12 @@ pub fn run() {
                     let mut last: Option<(f64, f64)> = None;
                     let mut last_display: Option<u32> = None;
                     loop {
-                        let active = {
+                        let (active, reviewing) = {
                             let s = follow_snaps.borrow();
-                            !s.standby && s.mode == Mode::Watch && s.overlay.cursor_visible
+                            (
+                                !s.standby && s.mode == Mode::Watch && s.overlay.cursor_visible,
+                                s.phase == TaskPhase::Ready || s.pending_consent.is_some(),
+                            )
                         };
                         if !active {
                             break;
@@ -3031,10 +3388,12 @@ pub fn run() {
                                 last = Some((pt.x, pt.y));
                                 // When the user enters Watch mode or crosses onto another
                                 // monitor, follow them there (without yanking the overlay
-                                // back if they nudge the mouse after a spoken switch_screen).
+                                // back if they nudge the mouse after a spoken switch_screen,
+                                // or while a plan/consent approval prompt is awaiting a click).
                                 let mut on_active_display = true;
                                 if let Some(info) = display_containing_point(pt) {
-                                    if last_display.is_some_and(|prev| prev != info.id) {
+                                    if !reviewing && last_display.is_some_and(|prev| prev != info.id)
+                                    {
                                         select_display(&follow_app, info.id);
                                     } else {
                                         let active_id = follow_app
@@ -3202,5 +3561,28 @@ mod verification_tests {
         let typing = make(ActionKind::TypeText { text: "hi".into() }, EffectKind::Edit, None);
         assert!(!needs_sync_post_capture(&typing));
         assert!(!needs_strict_verification(&typing));
+    }
+
+    #[test]
+    fn quartz_to_appkit_converts_secondary_display_frames() {
+        let r = |x, y, width, height| gemdive_core::Rect { x, y, width, height };
+        assert_eq!(quartz_rect_to_appkit(r(0.0, 0.0, 1440.0, 900.0), 900.0), (0.0, 0.0, 1440.0, 900.0));
+        assert_eq!(quartz_rect_to_appkit(r(1440.0, 0.0, 1920.0, 1080.0), 900.0), (1440.0, -180.0, 1920.0, 1080.0));
+        assert_eq!(quartz_rect_to_appkit(r(1440.0, -180.0, 1920.0, 1080.0), 900.0), (1440.0, 0.0, 1920.0, 1080.0));
+        assert_eq!(quartz_rect_to_appkit(r(-2560.0, 0.0, 2560.0, 1440.0), 900.0), (-2560.0, -540.0, 2560.0, 1440.0));
+        assert_eq!(quartz_rect_to_appkit(r(0.0, -1080.0, 1920.0, 1080.0), 900.0), (0.0, 900.0, 1920.0, 1080.0));
+    }
+
+    #[test]
+    fn dock_and_consent_stay_centered_and_clamped_on_secondary_displays() {
+        let right = gemdive_core::Rect { x: 1440.0, y: 0.0, width: 1920.0, height: 1080.0 };
+        assert_eq!(dock_origin_for_display(right, 25.0, 420.0), (2190.0, 25.0 + DOCK_TOP_GAP));
+        // Expanding near the seam clamps inside the right display instead of straddling display 1.
+        assert_eq!(clamp_dock_origin(1400.0, 31.0, 600.0, 280.0, right), (1440.0 + DOCK_EDGE_MARGIN, 31.0));
+        assert_eq!(clamp_dock_origin(2900.0, 31.0, 600.0, 280.0, right), (3360.0 - 600.0 - DOCK_EDGE_MARGIN, 31.0));
+
+        let left = gemdive_core::Rect { x: -1280.0, y: 120.0, width: 1280.0, height: 720.0 };
+        assert_eq!(centered_origin_for_display(left, 460.0, 460.0), (-870.0, 250.0));
+        assert_eq!(dock_origin_for_display(left, 145.0, 420.0), (-850.0, 145.0 + DOCK_TOP_GAP));
     }
 }

@@ -169,6 +169,13 @@ pub struct LiveRuntime {
     active_display_id: Arc<AtomicU32>,
     /// Lock-free flag mirrored from `inner.active.is_some()` for `CaptureWorker`.
     connected: Arc<AtomicBool>,
+    /// Hard-mutes model audio playback and `Gem:` captions whenever in Do mode.
+    /// Set synchronously on local/tool mode switches to close the async reducer gap.
+    do_mode_silent: Arc<AtomicBool>,
+    /// Active / cooldown guard while Decision 2 / Hydrogen owns execution for the
+    /// current turn so concurrent Live tool calls don't double-execute.
+    router_active: Arc<AtomicBool>,
+    router_suppress_until_ms: Arc<AtomicU64>,
     /// Recently dispatched local fast-path actions awaiting dedup against Live tool calls.
     recent_local_actions: RecentLocalActions,
     memory: MemoryStore,
@@ -220,6 +227,9 @@ impl LiveRuntime {
             frames: Arc::new(Mutex::new(FrameCache::new())),
             active_display_id: Arc::new(AtomicU32::new(0)),
             connected: Arc::new(AtomicBool::new(false)),
+            do_mode_silent: Arc::new(AtomicBool::new(false)),
+            router_active: Arc::new(AtomicBool::new(false)),
+            router_suppress_until_ms: Arc::new(AtomicU64::new(0)),
             recent_local_actions: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
             memory,
             telemetry,
@@ -231,6 +241,22 @@ impl LiveRuntime {
     pub fn set_audio_output(&self, enabled: bool, volume: f32) {
         self.playback.set_muted(!enabled);
         self.playback.set_volume(volume);
+    }
+
+    pub fn set_do_mode_silent(&self, silent: bool) {
+        let prev = self.do_mode_silent.swap(silent, Ordering::AcqRel);
+        if silent && !prev {
+            self.flush_audio();
+        }
+    }
+
+    fn is_do_silent(&self, handle: &TaskHandle) -> bool {
+        self.do_mode_silent.load(Ordering::Acquire) || handle.snapshot().mode == Mode::Do
+    }
+
+    fn is_router_suppressing(&self) -> bool {
+        self.router_active.load(Ordering::Acquire)
+            || now_ms() < self.router_suppress_until_ms.load(Ordering::Acquire)
     }
 
     pub fn set_voice_prefs(&self, prefs: VoicePrefs) {
@@ -400,7 +426,11 @@ impl LiveRuntime {
             return Err("Connection cancelled".into());
         }
         let started_at_ms = now_ms();
-        self.playback.push_chime(true);
+        let in_do = handle.snapshot().mode == Mode::Do;
+        self.set_do_mode_silent(in_do);
+        if !in_do {
+            self.playback.push_chime(true);
+        }
         let audio_stop = crate::decision_bridge::spawn_decision_audio_session(
             self.app.clone(),
             api_key,
@@ -444,7 +474,9 @@ impl LiveRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let should_greet = prefs.greet_on_connect && allow_greeting;
+        let in_do = handle.snapshot().mode == Mode::Do;
+        self.set_do_mode_silent(in_do);
+        let should_greet = prefs.greet_on_connect && allow_greeting && !in_do;
         let mut system_instruction = DEFAULT_SYSTEM_INSTRUCTION.to_string();
         let displays = list_displays();
         if displays.len() > 1 {
@@ -527,7 +559,9 @@ impl LiveRuntime {
                 session.close();
                 return Err("Connection cancelled".into());
             }
-            self.playback.push_chime(true);
+            if handle.snapshot().mode != Mode::Do {
+                self.playback.push_chime(true);
+            }
             let started_at_ms = now_ms();
             let audio_stop = self.spawn_audio_thread(session.clone(), cancel.clone());
             self.spawn_capture_loop(handle.clone(), session.clone(), cancel.clone());
@@ -641,22 +675,48 @@ impl LiveRuntime {
         };
         if let TypedRoute::Decision2(cancel) = route {
             handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
-            let res = crate::decision_bridge::run_decision_goal_loop(
+            let outcome = crate::decision_bridge::route_and_execute_do_prompt(
                 &self.app,
                 &api_key,
                 &handle,
                 &self.memory,
                 &self.telemetry,
                 &text,
-                8,
+                true,
+                || {},
                 &cancel,
             )
             .await;
-            let status = res.get("status").and_then(Value::as_str).unwrap_or("done");
-            let steps = res.get("steps_taken").and_then(Value::as_u64).unwrap_or(0);
-            handle.send(Event::SetTranscript(Some(format!(
-                "Decision 2: {status} ({steps} steps)"
-            ))));
+            let summary = match outcome {
+                crate::decision_bridge::DoRouteOutcome::Planned { queued } => {
+                    Some(format!("Plan → {queued} actions"))
+                }
+                crate::decision_bridge::DoRouteOutcome::GoalLoop(res) => {
+                    let status = res.get("status").and_then(Value::as_str).unwrap_or("done");
+                    let steps = res.get("steps_taken").and_then(Value::as_u64).unwrap_or(0);
+                    Some(format!("Decision 2: {status} ({steps} steps)"))
+                }
+                crate::decision_bridge::DoRouteOutcome::PassThrough => {
+                    let res = crate::decision_bridge::run_decision_goal_loop(
+                        &self.app,
+                        &api_key,
+                        &handle,
+                        &self.memory,
+                        &self.telemetry,
+                        &text,
+                        8,
+                        &cancel,
+                    )
+                    .await;
+                    let status = res.get("status").and_then(Value::as_str).unwrap_or("done");
+                    let steps = res.get("steps_taken").and_then(Value::as_u64).unwrap_or(0);
+                    Some(format!("Decision 2: {status} ({steps} steps)"))
+                }
+                crate::decision_bridge::DoRouteOutcome::Ignored => None,
+            };
+            if let Some(msg) = summary {
+                handle.send(Event::SetTranscript(Some(msg)));
+            }
             return Ok(());
         }
         let existing = match route {
@@ -871,6 +931,7 @@ impl LiveRuntime {
             let mut raw_event_count: usize = 0;
             let mut voice_target = None;
             let mut pending_fast_cmd: Option<tokio::task::AbortHandle> = None;
+            let mut pending_route_cmd: Option<tokio::task::AbortHandle> = None;
             let turn_fast_dispatched = Arc::new(AtomicBool::new(false));
             loop {
                 tokio::select! {
@@ -879,6 +940,10 @@ impl LiveRuntime {
                         if let Some(h) = pending_fast_cmd.take() {
                             h.abort();
                         }
+                        if let Some(h) = pending_route_cmd.take() {
+                            h.abort();
+                        }
+                        runtime.router_active.store(false, Ordering::Release);
                         break;
                     }
                     _ = usage_tick.tick() => {
@@ -895,6 +960,9 @@ impl LiveRuntime {
                                 handle.send(Event::RefreshSnapshot);
                             }
                             LiveInbound::AudioDelta { pcm24k_le } => {
+                                if runtime.is_do_silent(&handle) {
+                                    continue;
+                                }
                                 if runtime.telemetry.record_first_audio_if_pending().is_some() {
                                     runtime.emit_telemetry();
                                 }
@@ -909,6 +977,11 @@ impl LiveRuntime {
                                 if let Some(h) = pending_fast_cmd.take() {
                                     h.abort();
                                 }
+                                if let Some(h) = pending_route_cmd.take() {
+                                    h.abort();
+                                }
+                                runtime.router_active.store(false, Ordering::Release);
+                                runtime.router_suppress_until_ms.store(0, Ordering::Release);
                                 turn_fast_dispatched.store(false, Ordering::Release);
                                 voice_target = Some(VoiceTarget::from_snapshot(&handle.snapshot()));
                             }
@@ -948,6 +1021,9 @@ impl LiveRuntime {
                                             handle.interrupt_now(reason);
                                         }
                                         Some(LocalCommand::SetMode(mode)) => {
+                                            if mode == Mode::Do {
+                                                runtime.set_do_mode_silent(true);
+                                            }
                                             handle.send(Event::SetMode(mode));
                                         }
                                         _ => {
@@ -972,6 +1048,55 @@ impl LiveRuntime {
                                                         runtime.app.state::<crate::AppState>().last_approved_ms.store(*now_ms, std::sync::atomic::Ordering::Release);
                                                     }
                                                     handle.send(event);
+                                                } else if !already_dispatched
+                                                    && should_route_with_decision2(&text)
+                                                {
+                                                    let snap = handle.snapshot();
+                                                    if !snap.standby
+                                                        && snap.mode == Mode::Do
+                                                        && snap.phase == TaskPhase::Running
+                                                        && snap.gate_open
+                                                        && snap.pending_consent.is_none()
+                                                        && snap.permissions.accessibility
+                                                    {
+                                                        if let Some(prev) = pending_route_cmd.take() {
+                                                            prev.abort();
+                                                        }
+                                                        let app = runtime.app.clone();
+                                                        let key = api_key.clone();
+                                                        let h = handle.clone();
+                                                        let mem = runtime.memory.clone();
+                                                        let tel = Arc::clone(&runtime.telemetry);
+                                                        let active_flag = Arc::clone(&runtime.router_active);
+                                                        let suppress_until = Arc::clone(&runtime.router_suppress_until_ms);
+                                                        let c = cancel.clone();
+                                                        let prompt = text.clone();
+                                                        let task = tokio::spawn(async move {
+                                                            let mut claimed = false;
+                                                            let outcome = crate::decision_bridge::route_and_execute_do_prompt(
+                                                                &app,
+                                                                &key,
+                                                                &h,
+                                                                &mem,
+                                                                &tel,
+                                                                &prompt,
+                                                                false,
+                                                                || {
+                                                                    claimed = true;
+                                                                    active_flag.store(true, Ordering::Release);
+                                                                },
+                                                                &c,
+                                                            )
+                                                            .await;
+                                                            if claimed {
+                                                                active_flag.store(false, Ordering::Release);
+                                                                if !matches!(outcome, crate::decision_bridge::DoRouteOutcome::PassThrough) {
+                                                                    suppress_until.store(now_ms() + 2_000, Ordering::Release);
+                                                                }
+                                                            }
+                                                        });
+                                                        pending_route_cmd = Some(task.abort_handle());
+                                                    }
                                                 }
                                             }
                                         }
@@ -979,6 +1104,9 @@ impl LiveRuntime {
                                 }
                             }
                             LiveInbound::ModelTranscript { text, .. } => {
+                                if runtime.is_do_silent(&handle) {
+                                    continue;
+                                }
                                 if runtime
                                     .telemetry
                                     .record_first_transcript_if_pending()
@@ -990,6 +1118,35 @@ impl LiveRuntime {
                             }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let t_tool = now_ms();
+                                if matches!(name.as_str(), "request_step" | "run_goal" | "propose_task")
+                                    && runtime.is_router_suppressing()
+                                {
+                                    let session = session.clone();
+                                    let cancel = cancel.clone();
+                                    let output = json!({
+                                        "ok": true,
+                                        "silent": true,
+                                        "handled_by": "decision2"
+                                    });
+                                    runtime.telemetry.record(
+                                        "tool_call",
+                                        format!("Tool: {name} (routed)"),
+                                        Some(0),
+                                        true,
+                                        Some("handled by decision2".into()),
+                                    );
+                                    runtime.emit_telemetry();
+                                    tokio::spawn(async move {
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => (),
+                                            _ = session.send(LiveOutbound::ToolResult {
+                                                call_id, name, is_error: false, output,
+                                            }) => (),
+                                        }
+                                    });
+                                    continue;
+                                }
                                 let outcome = {
                                     let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                     if cancel.is_cancelled() { break; }
@@ -1196,6 +1353,47 @@ impl LiveRuntime {
                                                 name,
                                                 output,
                                                 is_error,
+                                            }).await;
+                                        });
+                                    }
+                                    ToolOutcome::SetMode { mode } => {
+                                        if mode == Mode::Do {
+                                            runtime.set_do_mode_silent(true);
+                                        }
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let mut snapshots = handle.subscribe();
+                                        tokio::spawn(async move {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(250),
+                                                snapshots.wait_for(|s| s.mode == mode && !s.standby),
+                                            )
+                                            .await;
+                                            if cancel.is_cancelled() {
+                                                return;
+                                            }
+                                            let dur = now_ms().saturating_sub(t_tool);
+                                            let label = format!("{mode:?}").to_ascii_lowercase();
+                                            runtime.telemetry.record(
+                                                "tool_call",
+                                                format!("Tool: {name}"),
+                                                Some(dur),
+                                                true,
+                                                Some(format!("mode:{label}")),
+                                            );
+                                            runtime.emit_telemetry();
+                                            let output = json!({
+                                                "ok": true,
+                                                "mode": mode,
+                                                "switched": true,
+                                                "silent": true,
+                                            });
+                                            let _ = session.send(LiveOutbound::ToolResult {
+                                                call_id,
+                                                name,
+                                                is_error: false,
+                                                output,
                                             }).await;
                                         });
                                     }
@@ -1436,6 +1634,18 @@ async fn approval_result(
             "ok": true, "revision": revision, "session_approved": s.session_approved,
             "gate_open": true, "next": "Use request_step for the approved task"
         }),
+        Ok(s) if s.revision == revision && s.phase == TaskPhase::Running && s.mode != Mode::Do => {
+            json!({
+                "ok": false,
+                "error": format!("Approved, but GemDive is in {:?} mode; switch to Do mode to run actions", s.mode)
+            })
+        }
+        Ok(s) if s.revision == revision && s.phase == TaskPhase::Stopped => {
+            json!({"ok": false, "error": "User cancelled the task proposal"})
+        }
+        Ok(s) if s.revision > revision => {
+            json!({"ok": false, "error": "Task proposal was superseded by a newer revision"})
+        }
         _ => {
             json!({"ok":false, "error":"Task is no longer active or desktop input is unavailable"})
         }
@@ -1463,6 +1673,9 @@ enum ToolOutcome {
     RunGoal {
         goal: String,
         max_steps: usize,
+    },
+    SetMode {
+        mode: Mode,
     },
 }
 
@@ -1739,22 +1952,14 @@ fn handle_tool_call(
             let Some(raw) = args.get("mode").and_then(Value::as_str) else {
                 return immediate(json!({ "ok": false, "error": "mode must be 'talk', 'watch', or 'do'" }));
             };
-            let mode = match raw.trim().to_ascii_lowercase().as_str() {
-                "talk" => Mode::Talk,
-                "watch" => Mode::Watch,
-                "do" => Mode::Do,
-                other => {
-                    return immediate(json!({
-                        "ok": false,
-                        "error": format!("unknown mode '{other}'; expected 'talk', 'watch', or 'do'")
-                    }));
-                }
+            let Some(mode) = parse_mode_arg(raw) else {
+                return immediate(json!({
+                    "ok": false,
+                    "error": format!("unknown mode '{}'; expected 'talk', 'watch', or 'do'", raw.trim())
+                }));
             };
             handle.send(Event::SetMode(mode));
-            ToolOutcome::Immediate {
-                output: json!({ "ok": true, "mode": mode, "silent": true }),
-                detail: Some(format!("mode:{mode:?}").to_ascii_lowercase()),
-            }
+            ToolOutcome::SetMode { mode }
         }
         "switch_screen" => {
             let displays = list_displays();
@@ -2042,6 +2247,28 @@ fn handle_tool_call(
     }
 }
 
+fn parse_mode_arg(raw: &str) -> Option<Mode> {
+    match raw
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(" mode")
+        .trim()
+    {
+        "talk" => Some(Mode::Talk),
+        "watch" => Some(Mode::Watch),
+        "do" => Some(Mode::Do),
+        _ => None,
+    }
+}
+
+/// Returns `true` when a spoken Do-mode transcript is long enough that running
+/// the fast `gemini-decision-2` router (~150 ms) to separate `plan` vs `goal`
+/// vs `execute` is worthwhile (tiny phrases like `"click ok"` stay on Live 1).
+fn should_route_with_decision2(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.len() >= 32 || trimmed.split_whitespace().count() >= 5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2101,6 +2328,40 @@ mod tests {
         snap.revision = 2;
         tx.send(snap).unwrap();
         assert_eq!(approval_result(rx, 1).await["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn approval_result_reports_specific_rejection_reasons() {
+        let mut snap = gemdive_core::TaskEngine::default().snapshot();
+        snap.standby = false;
+        snap.revision = 1;
+        snap.phase = TaskPhase::Running;
+        snap.mode = Mode::Watch;
+        snap.gate_open = false;
+        let (tx, rx) = tokio::sync::watch::channel(snap.clone());
+        let watch_err = approval_result(rx.clone(), 1).await;
+        assert_eq!(watch_err["ok"], false);
+        assert!(watch_err["error"].as_str().unwrap().contains("Do mode"));
+
+        snap.phase = TaskPhase::Stopped;
+        tx.send(snap).unwrap();
+        let cancel_err = approval_result(rx, 1).await;
+        assert_eq!(cancel_err["ok"], false);
+        assert!(cancel_err["error"].as_str().unwrap().contains("cancelled"));
+    }
+
+    #[test]
+    fn parse_mode_arg_and_decision_router_threshold() {
+        assert_eq!(parse_mode_arg("do"), Some(Mode::Do));
+        assert_eq!(parse_mode_arg(" Do Mode "), Some(Mode::Do));
+        assert_eq!(parse_mode_arg("WATCH"), Some(Mode::Watch));
+        assert_eq!(parse_mode_arg("talk mode"), Some(Mode::Talk));
+        assert_eq!(parse_mode_arg("sleep"), None);
+
+        assert!(!should_route_with_decision2("click ok"));
+        assert!(!should_route_with_decision2("open safari"));
+        assert!(should_route_with_decision2("open safari and check my inbox"));
+        assert!(should_route_with_decision2("navigate_to_the_settings_and_enable_dark_mode"));
     }
 
     #[tokio::test]

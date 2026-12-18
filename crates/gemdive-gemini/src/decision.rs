@@ -507,6 +507,124 @@ pub async fn decide_goal_step(
     })
 }
 
+/// Execution strategy chosen by `gemini-decision-2` for a Do-mode instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoRoute {
+    /// Single direct action (one click, key, scroll, or shortcut) — execute immediately.
+    Execute,
+    /// Straightforward multi-step click/scroll navigation across menus or settings.
+    GoalLoop,
+    /// Complex, conditional, or drawn-out task needing reasoning/planning (Hydrogen).
+    Plan,
+    /// Not an actionable desktop instruction (filler, hesitation, or pure question).
+    Ignore,
+}
+
+impl DoRoute {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Execute => "execute",
+            Self::GoalLoop => "goal",
+            Self::Plan => "plan",
+            Self::Ignore => "ignore",
+        }
+    }
+
+    fn from_choice(s: Option<&str>) -> Self {
+        match s {
+            Some("execute") => Self::Execute,
+            Some("goal") => Self::GoalLoop,
+            Some("plan") => Self::Plan,
+            _ => Self::Ignore,
+        }
+    }
+}
+
+/// Result of classifying whether a Do-mode instruction should execute directly,
+/// run a fast multi-step AX goal loop, or be planned first with Hydrogen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoRouteResult {
+    pub route: DoRoute,
+    pub confidence: f64,
+    pub margin: f64,
+    pub needs_planning_prob: f64,
+    pub usage: UsageDelta,
+}
+
+pub fn build_do_route_payload(instruction: &str, controls: &[CandidateControl]) -> Value {
+    let mut criteria = Map::new();
+    criteria.insert(
+        "execute".into(),
+        json!("A single immediate action (one click on a visible control, one key press, one scroll, or one keyboard shortcut) that needs no planning."),
+    );
+    criteria.insert(
+        "goal".into(),
+        json!("A straightforward multi-step sequence of clicks or scrolls across menus, tabs, or settings with no complex reasoning or free-form typing."),
+    );
+    criteria.insert(
+        "plan".into(),
+        json!("A long, complex, conditional, or open-ended instruction requiring thinking, planning, multiple apps, or typing/editing content before acting."),
+    );
+    criteria.insert(
+        "ignore".into(),
+        json!("Not an actionable desktop instruction (filler, thinking aloud, side conversation, or a pure question)."),
+    );
+
+    let mut prompt = format!("User instruction: {instruction}");
+    if !controls.is_empty() {
+        prompt.push_str("\nVisible controls in the active window:\n");
+        for c in controls.iter().take(40) {
+            prompt.push_str(&format!("- {} ({})\n", c.label, c.context));
+        }
+    }
+
+    json!({
+        "model": MODEL_DECISION_2,
+        "input": [{ "type": "text", "text": prompt }],
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": "Choose whether to execute immediately (one step), run a fast click/scroll goal loop, plan first before executing, or ignore.",
+                "criteria": criteria,
+            },
+            "needs_planning": {
+                "type": "noul",
+                "instructions": "Does this instruction require multi-step planning, reasoning, or careful thought before executing?",
+            }
+        }
+    })
+}
+
+pub fn parse_do_route_response(body: &Value) -> Result<DoRouteResult, GeminiError> {
+    let route_ans = body
+        .pointer("/answers/route")
+        .ok_or_else(|| GeminiError::Protocol("missing answers.route".into()))?;
+    let (choice_opt, confidence, scores) = parse_choice_answer(route_ans);
+    let margin = top_margin(choice_opt.as_deref(), &scores);
+    let needs_planning_prob = body
+        .pointer("/answers/needs_planning/noul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    Ok(DoRouteResult {
+        route: DoRoute::from_choice(choice_opt.as_deref()),
+        confidence,
+        margin,
+        needs_planning_prob,
+        usage: parse_usage(body),
+    })
+}
+
+/// Classifies a Do-mode text instruction into `Execute`, `GoalLoop`, `Plan`, or `Ignore`
+/// using `gemini-decision-2` (~150 ms warm, zero output tokens).
+pub async fn decide_do_route(
+    api_key: &str,
+    instruction: &str,
+    controls: &[CandidateControl],
+) -> Result<DoRouteResult, GeminiError> {
+    let body = post_decision(api_key, &build_do_route_payload(instruction, controls)).await?;
+    parse_do_route_response(&body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +707,30 @@ mod tests {
         assert!(criteria.contains_key("key:up"));
         assert!(criteria.contains_key("screen:next"));
         assert!(criteria.contains_key("click:1"));
+    }
+
+    #[test]
+    fn do_route_payload_and_response_parse_all_variants() {
+        let payload = build_do_route_payload("open my inbox, find the invoice, and draft a reply", &[]);
+        let criteria = payload
+            .pointer("/questions/route/criteria")
+            .and_then(Value::as_object)
+            .unwrap();
+        for key in ["execute", "goal", "plan", "ignore"] {
+            assert!(criteria.contains_key(key));
+        }
+        let parsed = parse_do_route_response(&json!({
+            "answers": {
+                "route": { "choice": "plan", "confidence": 0.91, "probabilities": { "plan": 0.91, "goal": 0.06, "execute": 0.02, "ignore": 0.01 } },
+                "needs_planning": { "noul": 0.88 }
+            },
+            "usage": { "total_input_tokens": 42 }
+        }))
+        .unwrap();
+        assert_eq!(parsed.route, DoRoute::Plan);
+        assert!((parsed.confidence - 0.91).abs() < 1e-6);
+        assert!((parsed.needs_planning_prob - 0.88).abs() < 1e-6);
+        assert_eq!(parsed.usage.input_tokens, 42);
     }
 
     #[test]
