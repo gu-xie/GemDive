@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GemDive Arena</title>
+<style>
+body{margin:5vh auto;width:min(90vw,640px);background:#101623;color:#e3ecff;font:16px system-ui}
+header,footer{display:flex;justify-content:space-between;align-items:center}
+main{display:grid;grid-template-columns:repeat(8,1fr);gap:5px;margin:24px 0}
+button{background:#202d41;color:inherit;font:inherit;border:1px solid #41546f;border-radius:8px;padding:10px}
+main button{aspect-ratio:1;padding:0}
+.target{background:#5af0c7;color:#071c21;font-weight:bold}
+output{font-variant-numeric:tabular-nums}
+</style>
+<header><h1>GemDive Arena</h1><button id="restart">Restart</button></header>
+<p>Click each green target as it appears. The timer starts on the first hit.</p>
+<main aria-label="Speed grid"></main>
+<footer><output aria-live="polite"></output></footer>
+<script>
+const path=[19,54,8,30,42,3,49,12,61,25];
+const board=document.querySelector("main"),result=document.querySelector("output");
+let hits,misses,times;
+function render(){
+  const gaps=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b);
+  const percentile=q=>Math.round(gaps[Math.ceil(gaps.length*q)-1]);
+  result.textContent=hits+" / 10 hits · "+misses+" misses"+(gaps.length?" · Median "+percentile(.5)+" ms · p95 "+percentile(.95)+" ms":"");
+  Array.from(board.children).forEach((b,i)=>{
+    b.classList.toggle("target",i===path[hits]);
+    b.textContent=i===path[hits]?"Hit":"";
+    b.disabled=hits===path.length;
+  });
+}
+for(let i=0;i<64;i++){
+  const b=document.createElement("button");
+  b.onclick=()=>{if(i===path[hits]){hits++; times.push(performance.now())}else{misses++}render()};
+  board.append(b);
+}
+function reset(){hits=misses=0;times=[];render()}
+document.querySelector("#restart").onclick=reset;
+reset();
+</script>
+</html>

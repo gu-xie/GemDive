@@ -107,6 +107,31 @@ pub fn validate_batch(
     Ok(())
 }
 
+/// Escalate, never weaken a planner's risk classification.
+pub fn classify(p: &Proposal) -> crate::EffectKind {
+    use crate::EffectKind::*;
+    if matches!(p.effect, Pay | Delete | Confirm) {
+        return p.effect;
+    }
+    let description = format!("{} {}", p.label, p.expected_result).to_lowercase();
+    let has = |words: &[&str]| {
+        description
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| words.contains(&w))
+    };
+    if has(&["pay", "purchase", "checkout", "transfer", "buy", "payment"]) {
+        Pay
+    } else if has(&["delete", "erase", "trash", "remove", "destroy"])
+        || matches!(&p.action,ActionKind::KeyChord{key,modifiers} if key.eq_ignore_ascii_case("delete") && !modifiers.is_empty())
+    {
+        Delete
+    } else if has(&["send", "publish", "submit", "post"]) {
+        Send
+    } else {
+        p.effect
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +152,18 @@ mod tests {
             effect: EffectKind::Navigate,
             expected_result: "ok".into(),
         }
+    }
+
+    #[test]
+    fn risk_can_only_escalate() {
+        let mut p = prop("a", 1, 1);
+        p.label = "Click Delete".into();
+        assert_eq!(classify(&p), crate::EffectKind::Delete);
+        p.label = "Submit payment".into();
+        assert_eq!(classify(&p), crate::EffectKind::Pay);
+        p.effect = crate::EffectKind::Delete;
+        p.label = "Continue".into();
+        assert_eq!(classify(&p), crate::EffectKind::Delete);
     }
 
     #[test]

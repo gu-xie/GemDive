@@ -55,6 +55,7 @@ const voiceSelect = document.getElementById("voiceSelect") as HTMLSelectElement;
 const langSelect = document.getElementById("langSelect") as HTMLSelectElement;
 const modelButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-model]"));
 const thinkingButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-thinking]"));
+const localPlanner = document.getElementById("localPlanner") as HTMLInputElement;
 const promptExtra = document.getElementById("promptExtra") as HTMLTextAreaElement;
 const saveNote = document.getElementById("saveNote")!;
 
@@ -93,6 +94,7 @@ let current: AppSettings = {
   voiceLanguage: "en-US",
   thinkingLevel: "minimal",
   greetOnConnect: true,
+  localPlanner: "",
   systemPromptExtra: "",
   defaultModel: "live-1",
 };
@@ -137,6 +139,7 @@ function renderSettings(s: AppSettings): void {
   for (const btn of thinkingButtons) {
     btn.setAttribute("aria-pressed", String(btn.dataset.thinking === s.thinkingLevel));
   }
+  if (document.activeElement !== localPlanner) localPlanner.value = s.localPlanner;
   if (document.activeElement !== promptExtra) {
     promptExtra.value = s.systemPromptExtra;
   }
@@ -342,6 +345,10 @@ thinkingButtons.forEach((btn) =>
     }),
   ),
 );
+
+localPlanner.addEventListener("change", () => {
+  void persist({ localPlanner: localPlanner.value.trim() });
+});
 
 let promptTimer: number | null = null;
 promptExtra.addEventListener("input", () => {

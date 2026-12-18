@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gemdive_audio::{start_streams, EnergyVad, PlaybackQueue, INPUT_SAMPLE_RATE};
+use gemdive_audio::{start_gated_streams, EnergyVad, PlaybackQueue, INPUT_SAMPLE_RATE};
 use gemdive_capture::{list_displays, resolve_display};
 use gemdive_core::{
     ActionKind, EffectKind, Event, InterruptReason, MemoryStore, Mode, Proposal, TaskHandle,
@@ -183,6 +183,8 @@ pub(crate) fn spawn_decision_audio_session(
     let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let stream_cancel = cancel.clone();
     let audio_tel = Arc::clone(&telemetry);
+    let transmit = app.state::<AppState>().live.transmit.clone();
+    let capture_gate = transmit.clone();
     let audio_app = app.clone();
     let audio_playback = playback.clone();
 
@@ -190,7 +192,11 @@ pub(crate) fn spawn_decision_audio_session(
         .name("gemdive-d2-audio".into())
         .spawn(move || {
             while !stream_cancel.is_cancelled() {
-                let streams = start_streams(mic_tx.clone(), audio_playback.clone());
+                let streams = start_gated_streams(
+                    mic_tx.clone(),
+                    audio_playback.clone(),
+                    capture_gate.clone(),
+                );
                 let desc = streams.describe();
                 info!(has_input = streams.has_input(), %desc, "Decision 2 audio initialized");
                 audio_tel.record(
@@ -228,7 +234,8 @@ pub(crate) fn spawn_decision_audio_session(
                 biased;
                 _ = cancel.cancelled() => break,
                 maybe_chunk = mic_rx.recv() => {
-                    let Some(chunk) = maybe_chunk else { break; };
+                    let Some(mut chunk) = maybe_chunk else { break; };
+                    if !transmit.load(Ordering::Acquire){chunk.fill(0);}
                     f32_buf.clear();
                     for pair in chunk.as_chunks::<2>().0 {
                         f32_buf.push(i16::from_le_bytes(*pair) as f32 / 32768.0);
@@ -238,6 +245,7 @@ pub(crate) fn spawn_decision_audio_session(
                     let speaking = vad.is_speaking();
 
                     if speaking && !was_speaking {
+                        if handle.snapshot().executing || handle.planning() {handle.interrupt_now(InterruptReason::PauseButton);}
                         utterance.clear();
                         utterance.extend(pre_roll.iter().copied());
                         utterance.extend_from_slice(&chunk);
@@ -267,6 +275,15 @@ pub(crate) fn spawn_decision_audio_session(
                         }
                         let wav = pcm16le_to_wav(&pcm, INPUT_SAMPLE_RATE);
                         let snap = handle.snapshot();
+                        let audio_id=format!("audio-{}-{}",snap.epoch,now_ms());
+                        if snap.mode==Mode::Do && snap.gate_open {
+                            let display=app.state::<AppState>().live.active_display_option();
+                            if let Some(observation)=crate::observations::settled(display,audio_id.clone()).await {
+                                if !cancel.is_cancelled() && handle.latch().allows(snap.epoch) {
+                                    app.state::<AppState>().working.lock().unwrap().insert(audio_id.clone(),observation);
+                                }
+                            }
+                        }
                         let controls = if snap.mode == Mode::Do {
                             tokio::task::spawn_blocking(|| collect_visible_controls(40))
                                 .await
@@ -304,7 +321,9 @@ pub(crate) fn spawn_decision_audio_session(
                                     && res.margin >= 0.15
                                 {
                                     if let Some(act) = parse_decision_choice(&res.choice, &controls) {
-                                        dispatch_decision_action(&app, &handle, act, ms);
+                                        if !cancel.is_cancelled() && handle.snapshot().epoch==snap.epoch {
+                                            dispatch_decision_action(&app, &handle, act, ms,audio_id);
+                                        }
                                     }
                                 }
                             }
@@ -330,7 +349,13 @@ pub(crate) fn spawn_decision_audio_session(
     stop_tx
 }
 
-fn dispatch_decision_action(app: &AppHandle, handle: &TaskHandle, act: DecisionAction, ms: u64) {
+fn dispatch_decision_action(
+    app: &AppHandle,
+    handle: &TaskHandle,
+    act: DecisionAction,
+    ms: u64,
+    observation_id: String,
+) {
     match act {
         DecisionAction::Interrupt(reason) => {
             handle.interrupt_now(reason);
@@ -386,7 +411,7 @@ fn dispatch_decision_action(app: &AppHandle, handle: &TaskHandle, act: DecisionA
                     revision: snap.revision,
                     epoch: snap.epoch,
                     step_id: format!("d2-{ts}-{seq}"),
-                    observation_id: format!("d2-obs-{ts}-{seq}"),
+                    observation_id,
                     label: label.clone(),
                     target: None,
                     action,
@@ -414,6 +439,7 @@ pub(crate) async fn run_decision_goal_loop(
     max_steps: usize,
     cancel: &CancellationToken,
 ) -> Value {
+    let run = handle.begin_planning();
     let limit = max_steps.clamp(1, 12);
     let mut history: Vec<String> = Vec::new();
     for _step in 0..limit {
@@ -425,7 +451,8 @@ pub(crate) async fn run_decision_goal_loop(
         }
         let snap = handle.snapshot();
         let Some(brief) = snap.active_brief.as_ref().filter(|_| {
-            !snap.standby
+            run.matches(&snap)
+                && !snap.standby
                 && snap.mode == Mode::Do
                 && snap.phase == TaskPhase::Running
                 && snap.gate_open
@@ -441,6 +468,20 @@ pub(crate) async fn run_decision_goal_loop(
             });
         };
 
+        let display = app.state::<AppState>().live.active_display_option();
+        let observation_id = format!("goal-{}-{}", snap.epoch, now_ms());
+        let Some(observation) = crate::observations::settled(display, observation_id.clone()).await
+        else {
+            return json!({"ok":false,"status":"handoff","reason":"unstable_screen"});
+        };
+        if cancel.is_cancelled() || !handle.latch().allows(snap.epoch) {
+            return json!({"ok":false,"status":"cancelled"});
+        }
+        app.state::<AppState>()
+            .working
+            .lock()
+            .unwrap()
+            .insert(observation_id.clone(), observation);
         let controls = tokio::task::spawn_blocking(|| collect_visible_controls(60))
             .await
             .unwrap_or_default();
@@ -491,7 +532,27 @@ pub(crate) async fn run_decision_goal_loop(
             recorded_at_ms: now_ms(),
         });
 
+        if cancel.is_cancelled() || !handle.latch().allows(snap.epoch) {
+            return json!({"ok":false,"status":"cancelled"});
+        }
         if res.done_prob >= 0.80 {
+            // Independent, read-only pass. Ignore any proposed actions.
+            let check = crate::observations::settled(display, "confirm".into()).await;
+            let jpeg = check.and_then(|o| o.frame.encode_live_jpeg().ok());
+            let Some(jpeg) = jpeg.filter(|_| {
+                !cancel.is_cancelled()
+                    && handle.latch().allows(snap.epoch)
+                    && !is_secure_event_input_enabled()
+            }) else {
+                return json!({"ok":false,"status":"unverified","reason":"no_stable_evidence"});
+            };
+            let verification = decide_goal_step(api_key, goal, &[], &[], Some(&jpeg)).await;
+            if !verification.is_ok_and(|v| v.done_prob >= 0.8 && v.blocked_prob < 0.5)
+                || cancel.is_cancelled()
+                || !handle.latch().allows(snap.epoch)
+            {
+                return json!({"ok":false,"status":"unverified","reason":"do_not_repeat","history":history});
+            }
             return json!({
                 "ok": true,
                 "status": "done",
@@ -562,19 +623,19 @@ pub(crate) async fn run_decision_goal_loop(
             });
         }
 
-        let prev_completed = snap.completed_steps;
         let epoch = snap.epoch;
         let snapshots = handle.subscribe();
         static LOOP_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = LOOP_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = now_ms();
+        let step_id = format!("d2l-{ts}-{seq}");
         handle.send(Event::SubmitProposal {
             proposal: Proposal {
                 task_id: brief.task_id.clone(),
                 revision: snap.revision,
                 epoch,
-                step_id: format!("d2l-{ts}-{seq}"),
-                observation_id: format!("d2l-obs-{ts}-{seq}"),
+                step_id: step_id.clone(),
+                observation_id,
                 label: label.clone(),
                 target: None,
                 action,
@@ -584,13 +645,9 @@ pub(crate) async fn run_decision_goal_loop(
             now_ms: ts,
             target_context: "Decision 2 goal loop".into(),
         });
-        let step_out = crate::live_bridge::step_result(
-            snapshots,
-            epoch,
-            prev_completed,
-            Duration::from_secs(4),
-        )
-        .await;
+        let step_out =
+            crate::live_bridge::step_result(snapshots, epoch, step_id, Duration::from_secs(65))
+                .await;
         if step_out.get("ok") != Some(&Value::Bool(true)) {
             return json!({
                 "ok": false,
@@ -615,14 +672,22 @@ pub(crate) async fn run_decision_goal_loop(
 /// Outcome of routing a Do-mode text instruction through `gemini-decision-2`.
 #[derive(Debug)]
 pub(crate) enum DoRouteOutcome {
-    /// Escalated to Gemini 4 Hydrogen and queued `queued` planned actions.
-    Planned { queued: usize },
+    Planned(crate::PlanReport),
+    Blocked(String),
     /// Handled via the fast silent Decision 2 AX goal loop.
     GoalLoop(Value),
     /// Left for the active Live session to execute directly (or ignored as non-actionable).
     PassThrough,
     /// Ignored on a standalone Decision 2 session (not an actionable instruction).
     Ignored,
+}
+
+fn plan_outcome(result: Result<crate::PlanReport, String>) -> DoRouteOutcome {
+    match result {
+        Ok(report) if report.submitted > 0 => DoRouteOutcome::Planned(report),
+        Ok(_) => DoRouteOutcome::Blocked("Planner returned no action".into()),
+        Err(reason) => DoRouteOutcome::Blocked(reason),
+    }
 }
 
 /// Uses `gemini-decision-2` (~150 ms, zero output tokens) to decide whether a
@@ -644,15 +709,25 @@ pub(crate) async fn route_and_execute_do_prompt(
     on_claim: impl FnOnce(),
     cancel: &CancellationToken,
 ) -> DoRouteOutcome {
+    let run = handle.begin_planning();
     if cancel.is_cancelled() || is_secure_event_input_enabled() {
-        return DoRouteOutcome::PassThrough;
+        return DoRouteOutcome::Ignored;
     }
     let controls = tokio::task::spawn_blocking(|| collect_visible_controls(40))
         .await
         .unwrap_or_default();
     let candidates = to_candidates(&controls);
     let t0 = Instant::now();
-    let res = match decide_do_route(api_key, instruction, &candidates).await {
+    let result = tokio::select! {
+        biased;
+        _=run.cancelled()=>return DoRouteOutcome::Ignored,
+        _=cancel.cancelled()=>return DoRouteOutcome::Ignored,
+        r=decide_do_route(api_key,instruction,&candidates)=>r,
+    };
+    if !run.matches(&handle.snapshot()) {
+        return DoRouteOutcome::Ignored;
+    }
+    let res = match result {
         Ok(r) => r,
         Err(err) => {
             let ms = t0.elapsed().as_millis() as u64;
@@ -695,6 +770,9 @@ pub(crate) async fn route_and_execute_do_prompt(
     }
 
     let snap = handle.snapshot();
+    if !run.matches(&snap) {
+        return DoRouteOutcome::Ignored;
+    }
     let can_dispatch = !snap.standby
         && snap.mode == Mode::Do
         && snap.phase == TaskPhase::Running
@@ -710,13 +788,17 @@ pub(crate) async fn route_and_execute_do_prompt(
             if (res.confidence >= 0.55 && res.margin >= 0.25)
                 || res.needs_planning_prob >= 0.55 => {
             on_claim();
-            match crate::run_hydrogen_plan(app, instruction.to_string(), None).await {
-                Ok(queued) if queued > 0 => DoRouteOutcome::Planned { queued },
-                Ok(_) | Err(_) if force_execute => DoRouteOutcome::GoalLoop(
-                    run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 8, cancel).await,
-                ),
-                Ok(_) | Err(_) => DoRouteOutcome::PassThrough,
+            let planned = tokio::select! {
+                biased;
+                _=run.cancelled()=>return DoRouteOutcome::Ignored,
+                _=cancel.cancelled()=>return DoRouteOutcome::Ignored,
+                r=crate::run_hydrogen_plan(app,instruction.to_string(),None)=>r,
+            };
+            let outcome = plan_outcome(planned);
+            if matches!(outcome, DoRouteOutcome::Blocked(_)) && handle.latch().allows(snap.epoch) {
+                handle.interrupt_now(InterruptReason::VerificationFailed);
             }
+            outcome
         }
         DoRoute::GoalLoop if res.confidence >= 0.60 => {
             on_claim();
@@ -739,6 +821,13 @@ pub(crate) async fn route_and_execute_do_prompt(
 mod tests {
     use super::*;
     use gemdive_core::{Point, Rect};
+
+    #[test]
+    fn planner_failure_and_abstention_never_fall_back() {
+        for r in [Err("offline".to_string()), Ok(crate::PlanReport::default())] {
+            assert!(matches!(plan_outcome(r), DoRouteOutcome::Blocked(_)));
+        }
+    }
 
     #[test]
     fn parses_decision_choices_including_ax_clicks() {

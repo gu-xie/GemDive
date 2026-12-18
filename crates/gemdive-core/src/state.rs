@@ -36,6 +36,7 @@ pub enum EffectKind {
     Navigate,
     Edit,
     Send,
+    Confirm,
     Pay,
     Delete,
 }
@@ -43,14 +44,14 @@ pub enum EffectKind {
 impl EffectKind {
     /// Whether this effect must pass through the isolated consent window.
     pub fn requires_consent(self) -> bool {
-        matches!(self, Self::Send | Self::Pay | Self::Delete)
+        matches!(self, Self::Send | Self::Confirm | Self::Pay | Self::Delete)
     }
 
     /// Whether the user may approve this effect using the given channel.
     /// Payments and deletions require a physical click or key — never voice.
     pub fn can_approve_via(self, channel: ApprovalChannel) -> bool {
         match self {
-            Self::Pay | Self::Delete => matches!(channel, ApprovalChannel::Click | ApprovalChannel::Key),
+            Self::Confirm | Self::Pay | Self::Delete => matches!(channel, ApprovalChannel::Click | ApprovalChannel::Key),
             Self::Send => true,
             Self::Read | Self::Navigate | Self::Edit => true,
         }
@@ -302,6 +303,10 @@ pub struct PermissionsState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSnapshot {
+    #[serde(skip)]
+    pub acknowledged: Vec<String>,
+    #[serde(skip)]
+    pub executing: bool,
     pub mode: Mode,
     pub phase: TaskPhase,
     pub standby: bool,

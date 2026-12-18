@@ -170,7 +170,7 @@ hydrogenForm.addEventListener("submit", async (e) => {
   try {
     const count = await bridge.escalateHydrogen(goal);
     hydrogenGoal.value = "";
-    setToolStatus(`Queued ${count} Hydrogen step(s)`);
+    setToolStatus(`${count.acknowledged} of ${count.submitted} acknowledged · ${count.failed} failed`, count.failed > 0);
   } catch (err) {
     setToolStatus(String(err), true);
   }
@@ -275,7 +275,7 @@ function formatShortcut(sc?: string): string {
 
 function applyHotkeyHint(s: AppSettings): void {
   const key = formatShortcut(s.hotkeyShortcut);
-  hotkeyHint.textContent = s.hotkeyMode === "hold" ? `${key} hold` : `${key} toggle`;
+  hotkeyHint.textContent = `${key} ${s.hotkeyMode === "push" ? "push to talk" : s.hotkeyMode}`;
 }
 
 function showUpdateBanner(info: UpdateInfo | null): void {

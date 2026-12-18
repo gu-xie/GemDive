@@ -2,6 +2,7 @@ mod decision_bridge;
 mod drag;
 mod keychain;
 mod live_bridge;
+mod observations;
 mod telemetry;
 
 use std::path::PathBuf;
@@ -30,7 +31,7 @@ use gemdive_gemini::decision::{
     rank_candidates, CandidateControl, CandidateSet, Verdict, DEFAULT_BLOCKED_THRESHOLD,
     DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_MARGIN,
 };
-use gemdive_gemini::hydrogen::{plan_step, DesktopAction, HydrogenRequest};
+use gemdive_gemini::hydrogen::{DesktopAction, HydrogenRequest};
 use gemdive_gemini::live::LiveModel;
 use gemdive_gemini::{verify_api_key as verify_gemini_key, MODEL_DECISION_2, MODEL_HYDROGEN_4};
 use gemdive_input::{
@@ -86,6 +87,7 @@ pub struct UpdateProgress {
 pub enum HotkeyMode {
     Toggle,
     Hold,
+    Push,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -114,6 +116,8 @@ pub struct AppSettings {
     pub voice_language: String,
     pub thinking_level: String,
     pub greet_on_connect: bool,
+    #[serde(default)]
+    pub local_planner: String,
     pub system_prompt_extra: String,
     pub default_model: SessionEngine,
 }
@@ -135,6 +139,7 @@ fn format_shortcut_label(shortcut: &str) -> String {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            local_planner: String::new(),
             hotkey_mode: HotkeyMode::Toggle,
             hotkey_shortcut: default_hotkey_shortcut(),
             auto_hide_dock: true,
@@ -156,7 +161,9 @@ impl AppSettings {
     fn load(memory: &MemoryStore) -> Self {
         let mut s = Self::default();
         if let Some(v) = memory.get_setting("hotkey_mode") {
-            if v == "hold" {
+            if v == "push" {
+                s.hotkey_mode = HotkeyMode::Push;
+            } else if v == "hold" {
                 s.hotkey_mode = HotkeyMode::Hold;
             }
         }
@@ -205,6 +212,7 @@ impl AppSettings {
         if let Some(v) = memory.get_setting("greet_on_connect") {
             s.greet_on_connect = v != "0";
         }
+        s.local_planner = memory.get_setting("local_planner").unwrap_or_default();
         if let Some(v) = memory.get_setting("system_prompt_extra") {
             s.system_prompt_extra = v;
         }
@@ -222,6 +230,7 @@ impl AppSettings {
             match self.hotkey_mode {
                 HotkeyMode::Toggle => "toggle",
                 HotkeyMode::Hold => "hold",
+                HotkeyMode::Push => "push",
             },
         );
         let _ = memory.set_setting("hotkey_shortcut", &self.hotkey_shortcut);
@@ -240,6 +249,7 @@ impl AppSettings {
             "greet_on_connect",
             if self.greet_on_connect { "1" } else { "0" },
         );
+        let _ = memory.set_setting("local_planner", self.local_planner.trim());
         let _ = memory.set_setting("system_prompt_extra", &self.system_prompt_extra);
         let _ = memory.set_setting(
             "default_model",
@@ -360,6 +370,7 @@ struct AcpUiState {
 }
 
 struct AppState {
+    working: Mutex<observations::WorkingSet>,
     handle: TaskHandle,
     driver: InputDriver,
     live: LiveRuntime,
@@ -447,6 +458,12 @@ impl CommandHandler for ShellHandler {
         let frames = self.live.frames();
         let active_display_id = self.live.active_display_id();
         let last_approved = Arc::clone(&self.last_approved_ms);
+        let pinned = app
+            .state::<AppState>()
+            .working
+            .lock()
+            .unwrap()
+            .get(&proposal.observation_id);
         tauri::async_runtime::spawn_blocking(move || {
             let t_disp = std::time::Instant::now();
             let epoch = proposal.epoch;
@@ -459,6 +476,7 @@ impl CommandHandler for ShellHandler {
 
             if let Err(err) = validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision) {
                 warn!(%err, "proposal rejected by guard validator");
+                handle.interrupt_now(InterruptReason::VerificationFailed);
                 return;
             }
 
@@ -488,6 +506,23 @@ impl CommandHandler for ShellHandler {
                 0 => None,
                 id => Some(id),
             };
+            if proposal.observation_id.starts_with("h-obs-")
+                || proposal.observation_id.starts_with("shared-")
+                || proposal.observation_id.starts_with("goal-")
+                || proposal.observation_id.starts_with("audio-")
+            {
+                let Some(seen) = pinned.as_ref() else {
+                    handle.interrupt_now(InterruptReason::TargetShifted);
+                    return;
+                };
+                if !is_screen_recording_granted()
+                    || is_secure_event_input_enabled()
+                    || active_display.is_some_and(|id| id != seen.frame.meta.display_id)
+                {
+                    handle.interrupt_now(InterruptReason::VerificationFailed);
+                    return;
+                }
+            }
             let sync_post = needs_sync_post_capture(&proposal);
             let strict_verify = needs_strict_verification(&proposal);
             let mut before_hash = None;
@@ -520,7 +555,7 @@ impl CommandHandler for ShellHandler {
                         }
                     },
                 };
-                if let Some(target) = proposal.target {
+                if let Some(target) = proposal.target.filter(|_| pinned.is_none()) {
                     let prev = frames
                         .lock()
                         .ok()
@@ -569,7 +604,29 @@ impl CommandHandler for ShellHandler {
             // Snapshot the FrameCache version before actuating so SCStream callers
             // can await the very next composited frame (~16-33 ms) instead of
             // spawning `/usr/sbin/screencapture`.
-            let pre_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
+            if let Some(seen) = pinned {
+                let current = frames
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get_fresh_for(now_ms(), active_display))
+                    .filter(|f| f.meta.frame_id != seen.frame.meta.frame_id)
+                    .or_else(|| {
+                        capture_display(active_display, format!("verify-{step_id}"), now_ms())
+                            .ok()
+                            .map(Arc::new)
+                    });
+                let allowed = current.as_ref().is_some_and(|f| seen.permits(&proposal, f));
+                if !allowed {
+                    if !stale() {
+                        handle.interrupt_now(InterruptReason::TargetShifted);
+                    }
+                    return;
+                }
+            }
+            if stale() {
+                return;
+            }
+
             // Guard against accidental macOS "Click wallpaper to reveal desktop"
             // triggers, and snapshot visible normal windows so we can recover if
             // Show Desktop activates anyway.
@@ -641,7 +698,12 @@ impl CommandHandler for ShellHandler {
             }
             match exec_res {
                 Ok(()) => {
+                    let pre_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
                     let t_cap = std::time::Instant::now();
+                    handle.send(Event::ActionDispatched {
+                        epoch,
+                        step_id: step_id.clone(),
+                    });
                     let mut cap_ms: Option<u64> = None;
                     let mut observed = !strict_verify;
                     if sync_post && is_screen_recording_granted() && !is_secure_event_input_enabled()
@@ -856,6 +918,34 @@ impl CommandHandler for ShellHandler {
     fn on_snapshot(&self, snapshot: &TaskSnapshot) {
         let mut enriched = snapshot.clone();
         if let Some(state) = self.app.try_state::<AppState>() {
+            if !snapshot.standby
+                && !state.live.transmit.load(Ordering::Acquire)
+                && snapshot.phase == TaskPhase::Idle
+            {
+                enriched.status_title = "Push to talk".into();
+                enriched.status_subtitle = "Hold your shortcut to speak".into();
+            }
+            {
+                let mut store = state.working.lock().unwrap();
+                store.retain_consent(
+                    snapshot
+                        .pending_consent
+                        .as_ref()
+                        .map(|r| r.proposal.observation_id.as_str()),
+                );
+                let task = snapshot.active_brief.as_ref().map(|b| b.task_id.clone());
+                if store.task != task {
+                    store.notes.clear();
+                    store.task = task;
+                }
+            }
+            if snapshot.standby
+                || snapshot.mode == Mode::Talk
+                || !snapshot.permissions.screen_recording
+                || matches!(snapshot.phase, TaskPhase::Stopped | TaskPhase::Verified)
+            {
+                *state.working.lock().unwrap() = Default::default();
+            }
             enrich_snapshot(
                 &mut enriched,
                 state.acp_available,
@@ -1490,6 +1580,20 @@ fn register_configured_shortcut(
     let pressed = AtomicBool::new(false);
     let held = AtomicBool::new(false);
     let res = gs.on_shortcut(shortcut, move |_app, _sc, event| {
+        if let Some(state) = app_cb.try_state::<AppState>() {
+            if state.settings.lock().unwrap().hotkey_mode == HotkeyMode::Push {
+                let down = event.state() == ShortcutState::Pressed;
+                state.live.transmit.store(down, Ordering::Release);
+                if down && !pressed.swap(true, Ordering::AcqRel) && handle.snapshot().standby {
+                    handle.send(Event::ToggleStandby);
+                }
+                if !down {
+                    pressed.store(false, Ordering::Release);
+                }
+                handle.send(Event::RefreshSnapshot);
+                return;
+            }
+        }
         let (action, label) = match event.state() {
             ShortcutState::Pressed => {
                 if pressed.swap(true, Ordering::AcqRel) {
@@ -1633,6 +1737,14 @@ fn update_settings(
         .lock()
         .map(|s| s.hotkey_shortcut.clone())
         .unwrap_or_default();
+    if settings.hotkey_mode != state.settings.lock().unwrap().hotkey_mode
+        || settings.hotkey_shortcut != prev_shortcut
+    {
+        state
+            .live
+            .transmit
+            .store(settings.hotkey_mode != HotkeyMode::Push, Ordering::Release);
+    }
     settings.save(&state.memory);
     state
         .hold_mode
@@ -2099,138 +2211,262 @@ async fn select_target_with_decision2(
     }
 }
 
+#[derive(Default, Debug, serde::Serialize)]
+pub(crate) struct PlanReport {
+    pub submitted: usize,
+    pub acknowledged: usize,
+    pub failed: usize,
+}
+
 pub(crate) async fn run_hydrogen_plan(
     app: &AppHandle,
     goal: String,
     context: Option<String>,
-) -> Result<usize, String> {
+) -> Result<PlanReport, String> {
     let state = app.state::<AppState>();
-    let api_key = keychain::load_api_key()
-        .ok_or_else(|| "Save your Gemini API key in Setup or set GEMINI_API_KEY".to_string())?;
+    use gemdive_gemini::planner::Planner;
+    let configured = state
+        .settings
+        .lock()
+        .unwrap()
+        .local_planner
+        .trim()
+        .to_owned();
+    let local = (!configured.is_empty()).then_some(configured);
+    let key = if local.is_none() {
+        keychain::load_api_key()
+    } else {
+        None
+    };
+    let planner = match local.as_ref() {
+        Some(model) => Planner::Ollama(model.clone()),
+        None => Planner::Gemini(key.as_deref().ok_or("Missing Gemini API key")?),
+    };
+    let provider = local.as_deref().unwrap_or(MODEL_HYDROGEN_4);
+    if !state.handle.snapshot().gate_open || is_secure_event_input_enabled() {
+        return Err("No approved desktop task".into());
+    }
     if !check_permissions().screen_recording {
         return Err("Grant Screen Recording permission before escalating to Hydrogen".into());
     }
-    let snap = state.handle.snapshot();
-    let obs_id = format!("h-obs-{}", now_ms());
-    let ts = now_ms();
-    let obs_clone = obs_id.clone();
-    let active_display = state.live.active_display_option();
-    let frame = tauri::async_runtime::spawn_blocking(move || {
-        capture_display(active_display, obs_clone, ts)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-    let meta = frame.meta.clone();
-    let jpeg = frame
-        .encode_jpeg(LIVE_MAX_LONG_EDGE, LIVE_JPEG_QUALITY)
-        .map_err(|e| e.to_string())?;
-    if let Ok(mut cache) = state.live.frames().lock() {
-        cache.push(frame);
-    }
-
-    let req = HydrogenRequest {
-        goal,
-        context,
-        screenshot_jpeg: jpeg,
-        task_id: format!("task-rev-{}", snap.revision),
-        revision: snap.revision,
-        epoch: snap.epoch,
-        observation_id: obs_id.clone(),
-    };
-    let t_h = now_ms();
-    let resp = match plan_step(&api_key, &req).await {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = e.to_string();
-            record_telemetry(
-                app,
-                &state.telemetry,
-                "hydrogen",
-                "Hydrogen escalation",
-                Some(now_ms().saturating_sub(t_h)),
-                false,
-                Some(msg.clone()),
-            );
-            return Err(msg);
+    let run = state.handle.begin_planning();
+    let initial = state.handle.snapshot();
+    let mut report = PlanReport::default();
+    let mut previous = None;
+    let mut context = context;
+    for _ in 0..3 {
+        let snap = state.handle.snapshot();
+        if !state.handle.latch().allows(initial.epoch)
+            || snap.epoch != initial.epoch
+            || snap.revision != initial.revision
+            || is_secure_event_input_enabled()
+        {
+            break;
         }
-    };
-    record_telemetry(
-        app,
-        &state.telemetry,
-        "hydrogen",
-        format!("Hydrogen ({} actions)", resp.actions.len()),
-        Some(now_ms().saturating_sub(t_h)),
-        true,
-        Some(format!(
-            "{} in / {} out",
-            resp.usage.input_tokens, resp.usage.output_tokens
-        )),
-    );
-    let _ = state.memory.record_usage(&UsageEntry {
-        request_id: if resp.interaction_id.is_empty() {
-            format!("h-{}", now_ms())
-        } else {
-            resp.interaction_id.clone()
-        },
-        model: MODEL_HYDROGEN_4.into(),
-        duplex_seconds: 0,
-        input_tokens: resp.usage.input_tokens,
-        output_tokens: resp.usage.output_tokens,
-        recorded_at_ms: now_ms(),
-    });
-
-    let mut queued = 0usize;
-    for planned in resp.actions {
-        let action = match planned.action {
-            DesktopAction::Move { x, y } => ActionKind::Move {
-                to: meta.normalized_to_display(x, y),
-            },
-            DesktopAction::Click { x, y } => ActionKind::Click {
-                at: meta.normalized_to_display(x, y),
-            },
-            DesktopAction::DoubleClick { x, y } => ActionKind::DoubleClick {
-                at: meta.normalized_to_display(x, y),
-            },
-            DesktopAction::Scroll { dx, dy } => ActionKind::Scroll { dx, dy, at: None },
-            DesktopAction::TypeText { text } => ActionKind::TypeText { text },
-            DesktopAction::KeyCombination { keys } => {
-                if let Some((last, mods)) = keys.split_last() {
-                    ActionKind::KeyChord {
-                        key: last.clone(),
-                        modifiers: mods.to_vec(),
-                    }
-                } else {
-                    continue;
-                }
+        static OBS: AtomicU64 = AtomicU64::new(0);
+        let obs_id = format!("h-obs-{}", OBS.fetch_add(1, Ordering::Relaxed));
+        let active_display = state.live.active_display_option();
+        let Some(observation) = observations::settled(active_display, obs_id.clone()).await else {
+            if report.submitted > 0 {
+                break;
             }
-            DesktopAction::Wait { ms } => ActionKind::Wait { ms },
-            DesktopAction::Screenshot => continue,
+            return Err("Unable to obtain a stable screen".into());
         };
-        let effect = if planned.requires_confirmation {
-            EffectKind::Send
-        } else {
-            EffectKind::Edit
+        let frame = &observation.frame;
+        let meta = frame.meta.clone();
+        if previous == Some(frame.content_hash()) {
+            break;
+        }
+        previous = Some(frame.content_hash());
+        let jpeg = frame.encode_live_jpeg().map_err(|e| e.to_string())?;
+        if !state.handle.latch().allows(snap.epoch)
+            || is_secure_event_input_enabled()
+            || !is_screen_recording_granted()
+        {
+            break;
+        }
+        state
+            .working
+            .lock()
+            .unwrap()
+            .insert(obs_id.clone(), observation);
+        let req = HydrogenRequest {
+            goal: goal.clone(),
+            context: context.clone(),
+            screenshot_jpeg: (*jpeg).clone(),
+            task_id: snap
+                .active_brief
+                .as_ref()
+                .ok_or("Missing approved task")?
+                .task_id
+                .clone(),
+            revision: snap.revision,
+            epoch: snap.epoch,
+            observation_id: obs_id.clone(),
         };
-        state.handle.send(Event::SubmitProposal {
-            proposal: Proposal {
+        let t_h = now_ms();
+        let planned = tokio::select! {
+            biased;
+            _=run.cancelled()=>return Err("Task changed during planning".into()),
+            result=planner.plan(&req)=>result,
+        };
+        let resp = match planned {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                record_telemetry(
+                    app,
+                    &state.telemetry,
+                    "hydrogen",
+                    "Hydrogen escalation",
+                    Some(now_ms().saturating_sub(t_h)),
+                    false,
+                    Some(msg.clone()),
+                );
+                if report.submitted > 0 {
+                    break;
+                }
+                return Err(msg);
+            }
+        };
+        record_telemetry(
+            app,
+            &state.telemetry,
+            "hydrogen",
+            format!("{provider} ({} actions)", resp.actions.len()),
+            Some(now_ms().saturating_sub(t_h)),
+            true,
+            Some(format!(
+                "{} in / {} out",
+                resp.usage.input_tokens, resp.usage.output_tokens
+            )),
+        );
+        let _ = state.memory.record_usage(&UsageEntry {
+            request_id: if resp.interaction_id.is_empty() {
+                format!("h-{}", now_ms())
+            } else {
+                resp.interaction_id.clone()
+            },
+            model: provider.into(),
+            duplex_seconds: 0,
+            input_tokens: resp.usage.input_tokens,
+            output_tokens: resp.usage.output_tokens,
+            recorded_at_ms: now_ms(),
+        });
+
+        let requested = resp.actions.len();
+        let mut batch = Vec::new();
+        for planned in resp.actions {
+            let action = match planned.action {
+                DesktopAction::Move { x, y } => ActionKind::Move {
+                    to: meta.normalized_to_display(x, y),
+                },
+                DesktopAction::Click { x, y } => ActionKind::Click {
+                    at: meta.normalized_to_display(x, y),
+                },
+                DesktopAction::DoubleClick { x, y } => ActionKind::DoubleClick {
+                    at: meta.normalized_to_display(x, y),
+                },
+                DesktopAction::Scroll { dx, dy } => ActionKind::Scroll { dx, dy, at: None },
+                DesktopAction::TypeText { text } => ActionKind::TypeText { text },
+                DesktopAction::KeyCombination { keys } => {
+                    if let Some((last, mods)) = keys.split_last() {
+                        ActionKind::KeyChord {
+                            key: last.clone(),
+                            modifiers: mods.to_vec(),
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                DesktopAction::Wait { ms } => ActionKind::Wait { ms },
+                DesktopAction::Screenshot => break,
+            };
+            let effect = if planned.requires_confirmation {
+                EffectKind::Confirm
+            } else {
+                EffectKind::Edit
+            };
+            let mut proposal = Proposal {
                 task_id: req.task_id.clone(),
                 revision: snap.revision,
                 epoch: snap.epoch,
-                step_id: planned.call_id,
+                step_id: format!("{obs_id}-{}", planned.call_id),
                 observation_id: obs_id.clone(),
                 label: planned.intent.clone(),
                 target: None,
                 action,
                 effect,
                 expected_result: planned.intent,
-            },
-            now_ms: now_ms(),
-            target_context: "Gemini 4 Hydrogen".into(),
-        });
-        queued += 1;
+            };
+            proposal.effect = gemdive_core::guard::classify(&proposal);
+            // The rest of the response is speculative after any navigation or consent.
+            let boundary = proposal.effect.requires_consent()
+                || !matches!(
+                    proposal.action,
+                    ActionKind::Move { .. } | ActionKind::Wait { .. }
+                );
+            batch.push(proposal);
+            if boundary {
+                break;
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let current = state.handle.snapshot();
+        validate_batch(&batch, current.epoch, current.revision).map_err(|e| e.to_string())?;
+        if !state.handle.latch().allows(snap.epoch) {
+            return Err("Task interrupted".into());
+        }
+        let last = batch.last().unwrap();
+        let reobserve = batch.len() < requested
+            && !last.effect.requires_consent()
+            && matches!(
+                last.action,
+                ActionKind::Click { .. } | ActionKind::Scroll { .. }
+            );
+        let timeout = if last.effect.requires_consent() {
+            65
+        } else {
+            20
+        };
+        for proposal in batch {
+            if !state.handle.latch().allows(initial.epoch) {
+                return Ok(report);
+            }
+            let id = proposal.step_id.clone();
+            let rx = state.handle.subscribe();
+            report.submitted += 1;
+            state.handle.send(Event::SubmitProposal {
+                proposal,
+                now_ms: now_ms(),
+                target_context: provider.into(),
+            });
+            let result =
+                live_bridge::step_result(rx, snap.epoch, id, Duration::from_secs(timeout)).await;
+            if result["ok"] != true {
+                report.failed += 1;
+                if state.handle.latch().allows(snap.epoch) {
+                    state
+                        .handle
+                        .interrupt_now(InterruptReason::VerificationFailed);
+                }
+                return Ok(report);
+            }
+            report.acknowledged += 1;
+        }
+        let submitted = report.acknowledged;
+        if !reobserve {
+            break;
+        }
+        context = Some(format!(
+            "{}
+{submitted} inputs were dispatched. Inspect the current screen. Never repeat a prior side effect.",
+            context.as_deref().unwrap_or_default()
+        ));
     }
-    Ok(queued)
+    Ok(report)
 }
 
 #[tauri::command]
@@ -2238,7 +2474,7 @@ async fn escalate_hydrogen(
     app: AppHandle,
     goal: String,
     context: Option<String>,
-) -> Result<usize, String> {
+) -> Result<PlanReport, String> {
     run_hydrogen_plan(&app, goal, context).await
 }
 
@@ -3430,8 +3666,16 @@ pub fn run() {
 
             let latch = StopLatch::new();
             let driver = InputDriver::new(latch.clone());
-            let live = LiveRuntime::new(app.handle().clone(), memory.clone(), Arc::clone(&telemetry));
-            live.set_audio_output(initial_settings.voice_enabled, initial_settings.voice_volume);
+            let live =
+                LiveRuntime::new(app.handle().clone(), memory.clone(), Arc::clone(&telemetry));
+            live.transmit.store(
+                initial_settings.hotkey_mode != HotkeyMode::Push,
+                Ordering::Release,
+            );
+            live.set_audio_output(
+                initial_settings.voice_enabled,
+                initial_settings.voice_volume,
+            );
             live.set_voice_prefs(initial_settings.to_voice_prefs());
             let last_approved_ms = Arc::new(AtomicU64::new(0));
             let handler = Arc::new(ShellHandler {
@@ -3496,6 +3740,7 @@ pub fn run() {
             );
 
             app.manage(AppState {
+                working: Mutex::default(),
                 handle: handle.clone(),
                 driver,
                 live,

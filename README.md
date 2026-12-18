@@ -28,6 +28,16 @@ You’ll need an Apple silicon Mac running macOS 14 or later and a [Gemini API k
 
 Live sessions send audio to Gemini. Watch and Do also send screen images. Switch to Talk before opening anything you don’t want to share.
 
+## Desktop execution and voice controls
+
+Choose **Push to talk** in Settings to share speech only while holding your configured shortcut. Releasing it mutes outgoing microphone audio. The microphone stream and session stay open so Gem can finish responding. Watch and Do continue sharing the display until you change mode or stop. **Hold** ends the session when you release the shortcut.
+
+In Watch or Do, Gem can inspect a small region at native resolution and keep temporary notes while reading across pages. Switch to Talk or end the session to clear the working set. Starting a different task clears its predecessor’s notes.
+
+The experimental **Ollama vision model** field replaces Hydrogen planning with an installed local vision model. Leave it blank for the default. The adapter sends a screenshot and goal to the loopback Ollama service and accepts one click or scroll with physical confirmation. Voice, routing and verification still use Gemini.
+
+See [execution and validation](docs/execution.md) for the verification rules, offline replay and interactive benchmark.
+
 ## The island
 
 Gem lives in a translucent island centred under the menu bar, out of the way of your apps and the macOS Dock. It follows four rules:
@@ -57,7 +67,7 @@ The dock shows each tip the first three times it applies. Say a command on its o
 | --- | --- |
 | “I approve” | Approve the plan currently on screen. |
 | “Approve for this session” | Allow routine follow-up plans within the same apps and restrictions. |
-| “Pause” / “Resume” | Pause or continue the task. Ordinary conversation leaves it running. |
+| “Pause” / “Resume” | Pause or continue the task. Speaking during active input may pause the task. Resume explicitly after reviewing the screen. |
 | “Approve send” | Confirm the specific send request on screen. |
 | “Stop” | End the session and revoke session approval. |
 
