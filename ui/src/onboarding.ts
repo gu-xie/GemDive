@@ -3,7 +3,7 @@ import brandInk from "@brand/svg/gemdive-ink.svg";
 import brandWhite from "@brand/svg/gemdive-white.svg";
 import appIconPng from "@brand/icons/app-128.png";
 import { bridge, subscribeSnapshot } from "./bridge";
-import { findVoice, VOICE_PRESETS, type VoicePreset } from "./voices";
+import { findVoice, VOICE_PRESETS, voicePreviewUrl, type VoicePreset } from "./voices";
 import type { ApiKeyStatus, AppSettings, TaskSnapshot } from "./types";
 
 const AI_STUDIO_URL = "https://aistudio.google.com/apikey";
@@ -93,6 +93,10 @@ let pendingOfflineKey = "";
 let appSettings: AppSettings | null = null;
 let selectedVoice: VoicePreset = VOICE_PRESETS[0];
 let previewingVoice = false;
+let previewSeq = 0;
+let previewAudioCtx: AudioContext | null = null;
+let previewSource: AudioBufferSourceNode | null = null;
+const previewBufferCache = new Map<string, AudioBuffer>();
 let voiceSaveQueue: Promise<void> = Promise.resolve();
 const voiceButtons = new Map<string, HTMLButtonElement>();
 
@@ -170,11 +174,43 @@ function applyVoiceVars(el: HTMLElement, voice: VoicePreset): void {
   el.style.setProperty("--v-glow", voice.glow);
 }
 
+function stopVoicePreview(): void {
+  previewSeq += 1;
+  if (previewSource) {
+    try {
+      previewSource.onended = null;
+      previewSource.stop();
+      previewSource.disconnect();
+    } catch {
+      // Source may have already finished.
+    }
+    previewSource = null;
+  }
+  previewingVoice = false;
+  voiceStage.classList.remove("playing");
+  updateVoicePreviewAvailability();
+}
+
+async function loadPreviewBuffer(voiceName: string): Promise<AudioBuffer> {
+  const key = voiceName.toLowerCase();
+  const cached = previewBufferCache.get(key);
+  if (cached) return cached;
+  const ctx = previewAudioCtx ?? new AudioContext();
+  previewAudioCtx = ctx;
+  const resp = await fetch(voicePreviewUrl(voiceName));
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const bytes = await resp.arrayBuffer();
+  const decoded = await ctx.decodeAudioData(bytes);
+  previewBufferCache.set(key, decoded);
+  return decoded;
+}
+
 function updateVoicePreviewAvailability(): void {
-  if (previewingVoice) return;
   previewVoiceBtn.disabled = false;
-  previewVoiceLabel.textContent = "▶ Preview";
   previewVoiceSpinner.hidden = true;
+  previewVoiceLabel.textContent = previewingVoice ? "■ Stop" : "▶ Preview";
 }
 
 function renderVoiceStage(animate = false): void {
@@ -210,6 +246,9 @@ function persistSelectedVoice(name: string): Promise<void> {
 
 function selectVoice(voice: VoicePreset, focusCard = false): void {
   const changed = voice.name !== selectedVoice.name;
+  if (changed && previewingVoice) {
+    stopVoicePreview();
+  }
   selectedVoice = voice;
   renderVoiceStage(changed);
   setFeedback(voiceFeedback, null);
@@ -370,6 +409,7 @@ function stopPermPolling(): void {
 
 function goToStep(step: number): void {
   currentStep = Math.max(0, Math.min(LAST_STEP, step));
+  if (currentStep !== 2 && previewingVoice) stopVoicePreview();
   wizard.classList.toggle("voice-tinted", currentStep === 2);
   panels.forEach((p, i) => {
     const active = i === currentStep;
@@ -554,36 +594,90 @@ micSettingsBtn.addEventListener("click", () => {
 
 // Step 3 voice showcase handlers
 previewVoiceBtn.addEventListener("click", async () => {
-  if (previewingVoice) return;
-  if (!keyStatus.configured) {
+  if (previewingVoice) {
+    stopVoicePreview();
+    return;
+  }
+  if (appSettings && (!appSettings.voiceEnabled || appSettings.voiceVolume <= 0)) {
     setFeedback(
       voiceFeedback,
       "warn",
-      "Add your Gemini API key on Step 1 to hear a live preview — you can still pick a voice now.",
+      "Enable voice replies and raise the volume in Settings → Voice & AI.",
     );
     return;
   }
   const voiceName = selectedVoice.name;
+  const seq = ++previewSeq;
   previewingVoice = true;
-  previewVoiceBtn.disabled = true;
-  previewVoiceSpinner.hidden = false;
-  previewVoiceLabel.textContent = "Playing…";
   voiceStage.classList.add("playing");
   setFeedback(voiceFeedback, null);
+  updateVoicePreviewAvailability();
+  void persistSelectedVoice(voiceName);
+
+  const volume = Math.max(0, Math.min(1, appSettings?.voiceVolume ?? 1));
   try {
-    await persistSelectedVoice(voiceName);
-    await bridge.testLiveVoice();
-    setFeedback(
-      voiceFeedback,
-      "ok",
-      `${voiceName} said hello. Pick another to compare or click Continue.`,
-    );
-  } catch (err) {
-    setFeedback(voiceFeedback, "err", `Voice preview failed: ${String(err)}`);
-  } finally {
-    previewingVoice = false;
-    voiceStage.classList.remove("playing");
-    updateVoicePreviewAvailability();
+    const buffer = await loadPreviewBuffer(voiceName);
+    if (seq !== previewSeq) return;
+    const ctx = previewAudioCtx ?? new AudioContext();
+    previewAudioCtx = ctx;
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+    if (seq !== previewSeq) return;
+    const source = ctx.createBufferSource();
+    const gain = ctx.createGain();
+    gain.gain.value = volume;
+    source.buffer = buffer;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    previewSource = source;
+    source.onended = () => {
+      source.disconnect();
+      gain.disconnect();
+      if (seq !== previewSeq) return;
+      previewSource = null;
+      previewingVoice = false;
+      voiceStage.classList.remove("playing");
+      updateVoicePreviewAvailability();
+      setFeedback(
+        voiceFeedback,
+        "ok",
+        `${voiceName} said hello. Pick another to compare or click Continue.`,
+      );
+    };
+    source.start(0);
+  } catch (localErr) {
+    if (seq !== previewSeq) return;
+    if (!keyStatus.configured) {
+      previewingVoice = false;
+      voiceStage.classList.remove("playing");
+      updateVoicePreviewAvailability();
+      setFeedback(voiceFeedback, "err", `Voice preview failed: ${String(localErr)}`);
+      return;
+    }
+    // Fallback to live greeting only if the bundled clip is unavailable.
+    previewVoiceBtn.disabled = true;
+    previewVoiceSpinner.hidden = false;
+    previewVoiceLabel.textContent = "Playing…";
+    try {
+      await persistSelectedVoice(voiceName);
+      await bridge.testLiveVoice();
+      if (seq !== previewSeq) return;
+      setFeedback(
+        voiceFeedback,
+        "ok",
+        `${voiceName} said hello. Pick another to compare or click Continue.`,
+      );
+    } catch (err) {
+      if (seq !== previewSeq) return;
+      setFeedback(voiceFeedback, "err", `Voice preview failed: ${String(err)}`);
+    } finally {
+      if (seq === previewSeq) {
+        previewingVoice = false;
+        voiceStage.classList.remove("playing");
+        updateVoicePreviewAvailability();
+      }
+    }
   }
 });
 
@@ -617,6 +711,7 @@ testLiveBtn.addEventListener("click", async () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopPermPolling();
+    if (previewingVoice) stopVoicePreview();
   } else if (currentStep === 1) {
     startPermPolling();
   }

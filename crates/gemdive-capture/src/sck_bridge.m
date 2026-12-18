@@ -109,6 +109,11 @@ API_AVAILABLE(macos(12.3))
     gd_compute_scaled_size(bounds, _maxLongEdge, &w, &h);
     cfg.width = w;
     cfg.height = h;
+    cfg.sourceRect = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
+    cfg.scalesToFit = YES;
+    if (@available(macOS 14.0, *)) {
+        cfg.preservesAspectRatio = NO;
+    }
     cfg.pixelFormat = kCVPixelFormatType_32BGRA;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)_maxFps);
     cfg.queueDepth = 3;
@@ -159,6 +164,9 @@ API_AVAILABLE(macos(12.3))
             CGRect bounds = CGDisplayBounds(disp.displayID);
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:disp
                                                               excludingWindows:@[]];
+            if (@available(macOS 14.2, *)) {
+                filter.includeMenuBar = YES;
+            }
             SCStreamConfiguration *cfg = [self makeConfigForBounds:bounds];
             SCStream *stream = [[SCStream alloc] initWithFilter:filter
                                                   configuration:cfg
@@ -221,6 +229,9 @@ API_AVAILABLE(macos(12.3))
                 CGRect bounds = CGDisplayBounds(disp.displayID);
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:disp
                                                                   excludingWindows:@[]];
+                if (@available(macOS 14.2, *)) {
+                    filter.includeMenuBar = YES;
+                }
                 SCStreamConfiguration *cfg = [self makeConfigForBounds:bounds];
                 [stream updateContentFilter:filter completionHandler:^(NSError *filterErr) {
                     if (filterErr) return;

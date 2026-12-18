@@ -141,3 +141,7 @@ export const VOICE_PRESETS: VoicePreset[] = [
 export function findVoice(name: string): VoicePreset {
   return VOICE_PRESETS.find((v) => v.name === name) ?? VOICE_PRESETS[0];
 }
+
+export function voicePreviewUrl(name: string): string {
+  return `./voices/${name.toLowerCase()}.m4a`;
+}
