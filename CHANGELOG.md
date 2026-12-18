@@ -2,6 +2,21 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.15]
+
+### Fast approval gate and instant app launching
+- Added instant local app launching for `"open <app>"` voice and typed commands (stripping leading `up`/`a`/`an`/`the`, with aliases for `browser` → Chrome or Safari, `chrome`, `vscode`, and `settings`) directly via `open -a` with no approval prompt required and a `2.5 s` dedup window against Live 1.
+- Added a fail-closed **Decision 2** approval gate (`decide_task_risk`, zero output tokens) on `propose_task` that automatically approves strictly safe, reversible tasks (launching/switching apps, navigating, scrolling, reading, searching, games) in ~150 ms when free of sensitive keywords (`conf >= 0.70`, `margin >= 0.35`, `needs_approval <= 0.25`, Accessibility granted). Any risky or uncertain task falls back to the manual approval card, and per-step `Send` / `Pay` / `Delete` consent remains strictly enforced.
+- Tuned the Decision 2 `Route → plan` trigger to `(conf >= 0.55 && margin >= 0.25) || needs_planning >= 0.55`.
+
+### Cross-mode approvals, auto Do mode, and voice stop
+- Allowed voice and click approvals on ready task briefs regardless of starting mode (`Talk`, `Watch`, or `Do`) and without requiring window focus, automatically promoting to `Do` mode and opening the input gate (when Accessibility is granted). Kept **Approve for session** visible whenever Live is connected and expanded explicit spoken approval phrases (still rejecting bare `"yes"` or negated/quoted phrases).
+- Added explicit action-intent detection (`has_explicit_action_intent`) to automatically switch from `Talk` or `Watch` into silent `Do` mode on clear desktop action prompts without bypassing the approval gate.
+- Expanded hard-stop and session-ending voice phrases (`end/stop/cancel/quit the/this session`, `stop listening`, `cancel/stop the task`, `stop everything`, `disconnect`, `go to sleep`, `shut down`, `turn off`, `I'm done`, `we're done`, `all done`, `that's enough`, `goodbye`, `bye`, plus `GemDive` prefixes) and wired unambiguous multi-word stop phrases to immediately tear down the Live session even on non-final transcripts.
+
+### Onboarding voice preview loudness
+- Added active-speech RMS normalization (`-12.4 dBFS` target, capped at `6×`, soft-knee `tanh` limiting below `0.98` peak, silence untouched) and 1 s pre-buffering to `play_greeting` so quiet voice presets play at a clear, consistent level during onboarding previews without clipping the first syllable or affecting live AEC gain.
+
 ## [0.1.14]
 
 ### Dual-screen overlay interactivity
