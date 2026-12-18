@@ -31,6 +31,15 @@ jobs:
       - name: Install UI dependencies
         run: npm --prefix ui ci --ignore-scripts
 
+      - name: Build UI (for Tauri frontendDist)
+        run: npm --prefix ui run build
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace
+
       - name: Extract release notes from CHANGELOG.md
         id: notes
         shell: python3 {0}
