@@ -1,23 +1,92 @@
 @import "./tokens.css";
 
+/* Native macOS menu bar popover palette (paired with NSVisualEffectView Effect::Popover). */
+:root {
+  color-scheme: light dark;
+  --gd-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  --gd-font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+
+  --mac-bg: rgba(246, 246, 246, 0.25);
+  --mac-border: rgba(0, 0, 0, 0.12);
+  --mac-ink: rgba(0, 0, 0, 0.85);
+  --mac-muted: rgba(0, 0, 0, 0.52);
+  --mac-sep: rgba(0, 0, 0, 0.1);
+  --mac-fill: rgba(0, 0, 0, 0.055);
+  --mac-fill-hover: rgba(0, 0, 0, 0.1);
+  --mac-input-bg: rgba(255, 255, 255, 0.65);
+  --mac-seg-bg: rgba(0, 0, 0, 0.065);
+  --mac-seg-active-bg: #ffffff;
+  --mac-seg-active-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  --mac-accent: #007aff;
+  --mac-accent-ink: #ffffff;
+  --mac-blue: #007aff;
+  --mac-green: #1f8b32;
+  --mac-green-dot: #28cd41;
+  --mac-green-bg: rgba(40, 205, 65, 0.14);
+  --mac-green-border: rgba(40, 205, 65, 0.32);
+  --mac-orange: #a85e00;
+  --mac-orange-bg: rgba(255, 149, 0, 0.14);
+  --mac-orange-border: rgba(255, 149, 0, 0.34);
+  --mac-red: #c4241b;
+  --mac-red-bg: rgba(255, 59, 48, 0.13);
+  --mac-red-border: rgba(255, 59, 48, 0.32);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --mac-bg: rgba(38, 38, 40, 0.28);
+    --mac-border: rgba(255, 255, 255, 0.16);
+    --mac-ink: rgba(255, 255, 255, 0.88);
+    --mac-muted: rgba(255, 255, 255, 0.54);
+    --mac-sep: rgba(255, 255, 255, 0.12);
+    --mac-fill: rgba(255, 255, 255, 0.08);
+    --mac-fill-hover: rgba(255, 255, 255, 0.15);
+    --mac-input-bg: rgba(0, 0, 0, 0.28);
+    --mac-seg-bg: rgba(255, 255, 255, 0.09);
+    --mac-seg-active-bg: rgba(255, 255, 255, 0.24);
+    --mac-seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.32), 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+    --mac-accent: #0a84ff;
+    --mac-accent-ink: #ffffff;
+    --mac-blue: #0a84ff;
+    --mac-green: #30d158;
+    --mac-green-dot: #30d158;
+    --mac-green-bg: rgba(48, 209, 88, 0.16);
+    --mac-green-border: rgba(48, 209, 88, 0.34);
+    --mac-orange: #ff9f0a;
+    --mac-orange-bg: rgba(255, 159, 10, 0.16);
+    --mac-orange-border: rgba(255, 159, 10, 0.34);
+    --mac-red: #ff6961;
+    --mac-red-bg: rgba(255, 69, 58, 0.18);
+    --mac-red-border: rgba(255, 69, 58, 0.36);
+  }
+}
+
+html,
 body {
-  padding: 14px;
+  background: transparent;
+  color: var(--mac-ink);
+  font-family: var(--gd-font-sans);
+  padding: 0;
   height: 100vh;
 }
 
+button:focus-visible {
+  outline: 2px solid var(--mac-accent);
+  outline-offset: 2px;
+}
+
 .popover {
-  background: var(--gd-bg);
-  color: var(--gd-dock-ink);
-  border-radius: 14px;
-  border: 1px solid rgba(67, 240, 247, 0.24);
-  padding: 12px;
+  background: var(--mac-bg);
+  color: var(--mac-ink);
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 0.5px var(--mac-border);
+  padding: 12px 13px;
   font-size: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: 100%;
+  height: 100%;
   overflow-y: auto;
-  box-shadow: 0 14px 34px rgba(4, 9, 28, 0.48);
 }
 
 .pop-head {
@@ -28,17 +97,18 @@ body {
 
 .version {
   font-size: 10px;
-  color: var(--gd-dock-muted);
+  color: var(--mac-muted);
 }
 
 .update-banner {
   width: 100%;
   padding: 6px 10px;
-  border-radius: 8px;
+  border-radius: 7px;
   font-size: 10.5px;
   font-weight: 600;
-  color: var(--gd-accent-ink);
-  background: linear-gradient(90deg, var(--gd-accent), #7dd3fc);
+  color: var(--mac-accent-ink);
+  background: var(--mac-accent);
+  background: AccentColor;
   text-align: center;
 }
 
@@ -49,34 +119,37 @@ body {
 .seg {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
-  background: rgba(241, 247, 255, 0.08);
-  padding: 3px;
-  border-radius: 9px;
+  gap: 2px;
+  background: var(--mac-seg-bg);
+  padding: 2px;
+  border-radius: 8px;
 }
 
 .seg button {
-  padding: 6px 0;
+  padding: 5px 0;
   border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--gd-dock-muted);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--mac-ink);
+  opacity: 0.78;
+  transition: background 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
 }
 
 .seg button[aria-pressed="true"] {
-  background: var(--gd-primary);
-  color: var(--gd-primary-ink);
+  background: var(--mac-seg-active-bg);
+  color: var(--mac-ink);
+  font-weight: 600;
+  opacity: 1;
+  box-shadow: var(--mac-seg-active-shadow);
 }
 
-.seg button[data-mode="watch"][aria-pressed="true"] {
-  background: var(--gd-accent);
-  color: var(--gd-accent-ink);
+.seg button:hover:not([aria-pressed="true"]) {
+  opacity: 1;
 }
 
-.seg button:hover:not([aria-pressed="true"]),
 .live-btn:hover,
 .perm-badge:hover {
-  filter: brightness(1.12);
+  filter: brightness(1.06);
 }
 
 .live-row,
@@ -88,31 +161,32 @@ body {
 }
 
 .live-label {
-  font-size: 11px;
-  color: var(--gd-dock-muted);
+  font-size: 11.5px;
+  color: var(--mac-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .live-btn {
-  padding: 4px 10px;
+  padding: 4px 11px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
-  background: var(--gd-primary);
-  color: var(--gd-primary-ink);
+  background: var(--mac-accent);
+  background: AccentColor;
+  color: var(--mac-accent-ink);
   flex-shrink: 0;
 }
 
 .live-btn.connected {
-  background: rgba(255, 77, 94, 0.18);
-  color: #FFB3BA;
-  border: 1px solid rgba(255, 77, 94, 0.38);
+  background: var(--mac-red-bg);
+  color: var(--mac-red);
+  border: 1px solid var(--mac-red-border);
 }
 
 .tools-box {
-  border-top: 1px solid rgba(241, 247, 255, 0.1);
+  border-top: 1px solid var(--mac-sep);
   padding-top: 8px;
 }
 
@@ -124,7 +198,7 @@ body {
 
 .adv-summary {
   font-size: 10.5px;
-  color: var(--gd-dock-muted);
+  color: var(--mac-muted);
   cursor: pointer;
   user-select: none;
   list-style: none;
@@ -152,10 +226,10 @@ body {
   min-width: 0;
   padding: 4px 7px;
   border-radius: 6px;
-  border: 1px solid rgba(241, 247, 255, 0.14);
-  background: rgba(4, 9, 28, 0.5);
-  color: var(--gd-dock-ink);
-  font: 10.5px var(--gd-font-sans);
+  border: 1px solid var(--mac-border);
+  background: var(--mac-input-bg);
+  color: var(--mac-ink);
+  font: 11px var(--gd-font-sans);
 }
 
 .mini-form button {
@@ -163,14 +237,19 @@ body {
   border-radius: 6px;
   font-size: 10.5px;
   font-weight: 600;
-  background: rgba(241, 247, 255, 0.1);
+  background: var(--mac-fill);
+  color: var(--mac-ink);
   flex-shrink: 0;
 }
 
+.mini-form button:hover {
+  background: var(--mac-fill-hover);
+}
+
 .tool-status {
-  font-size: 9.5px;
+  font-size: 10px;
   line-height: 1.35;
-  color: var(--gd-accent);
+  color: var(--mac-muted);
   min-height: 11px;
   white-space: normal;
   word-break: break-word;
@@ -179,18 +258,18 @@ body {
 }
 
 .tool-status.err {
-  color: #FFB3BA;
+  color: var(--mac-red);
 }
 
 .usage-row {
-  font-size: 9.5px;
-  color: var(--gd-dock-muted);
-  border-top: 1px solid rgba(241, 247, 255, 0.1);
+  font-size: 10px;
+  color: var(--mac-muted);
+  border-top: 1px solid var(--mac-sep);
   padding-top: 6px;
 }
 
 .usage-row button:hover {
-  color: var(--gd-dock-ink);
+  color: var(--mac-ink);
 }
 
 .engines,
@@ -198,7 +277,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  border-top: 1px solid rgba(241, 247, 255, 0.1);
+  border-top: 1px solid var(--mac-sep);
   padding-top: 8px;
 }
 
@@ -208,7 +287,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .engine-status {
@@ -216,37 +295,38 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--gd-dock-muted);
+  color: var(--mac-muted);
 }
 
 .dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--gd-dock-muted);
+  background: var(--mac-muted);
 }
 
-.dot.active { background: var(--gd-accent); }
-.dot.ready { background: var(--gd-ok); }
-.dot.linked { background: var(--gd-primary); }
+.dot.active { background: var(--mac-blue); }
+.dot.ready { background: var(--mac-green-dot); }
+.dot.linked { background: var(--mac-accent); }
 
 .perm-badge {
   font-size: 10px;
+  font-weight: 500;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(245, 176, 65, 0.16);
-  color: var(--gd-warn);
-  border: 1px solid rgba(245, 176, 65, 0.35);
+  background: var(--mac-orange-bg);
+  color: var(--mac-orange);
+  border: 1px solid var(--mac-orange-border);
 }
 
 .perm-badge.ok {
-  background: rgba(46, 229, 157, 0.16);
-  color: var(--gd-ok);
-  border-color: rgba(46, 229, 157, 0.35);
+  background: var(--mac-green-bg);
+  color: var(--mac-green);
+  border-color: var(--mac-green-border);
 }
 
 .dev-panel {
-  border-top: 1px solid rgba(67, 240, 247, 0.18);
+  border-top: 1px solid var(--mac-sep);
   padding-top: 8px;
   display: flex;
   flex-direction: column;
@@ -256,7 +336,7 @@ body {
 .dev-title {
   font-size: 9.5px;
   letter-spacing: 0.06em;
-  color: var(--gd-accent);
+  color: var(--mac-muted);
 }
 
 .dev-grid {
@@ -271,13 +351,14 @@ body {
   border-radius: 6px;
   font-size: 10.5px;
   font-weight: 600;
-  background: rgba(241, 247, 255, 0.08);
-  border: 1px solid rgba(241, 247, 255, 0.12);
+  background: var(--mac-fill);
+  border: 1px solid var(--mac-sep);
+  color: var(--mac-ink);
 }
 
 .dev-grid button:hover,
 .dev-actions button:hover {
-  background: rgba(241, 247, 255, 0.14);
+  background: var(--mac-fill-hover);
 }
 
 .dev-actions {
@@ -288,7 +369,7 @@ body {
 
 .dev-status {
   font-size: 9.5px;
-  color: var(--gd-dock-muted);
+  color: var(--mac-muted);
   min-height: 12px;
 }
 
@@ -296,18 +377,24 @@ body {
   display: flex;
   justify-content: space-between;
   font-size: 10px;
-  color: var(--gd-dock-muted);
-  border-top: 1px solid rgba(241, 247, 255, 0.1);
+  color: var(--mac-muted);
+  border-top: 1px solid var(--mac-sep);
   padding-top: 8px;
 }
 
 .pop-links {
   display: flex;
   justify-content: space-between;
-  font-size: 11px;
-  color: var(--gd-dock-muted);
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--mac-ink);
+}
+
+.pop-links button {
+  padding: 3px 6px;
+  border-radius: 5px;
 }
 
 .pop-links button:hover {
-  color: var(--gd-dock-ink);
+  background: var(--mac-fill);
 }

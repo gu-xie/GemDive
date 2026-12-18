@@ -28,10 +28,43 @@ pub enum AudioError {
     Stream(String),
 }
 
-/// Returns one 20 ms block of 16 kHz 16-bit mono PCM silence (640 bytes) for
-/// Gemini Live Duplex quiet periods.
+/// Returns one 20 ms block of 16 kHz 16-bit mono PCM silence (640 bytes).
 pub fn silence_chunk_20ms() -> Vec<u8> {
     vec![0u8; INPUT_FRAME_SAMPLES * 2]
+}
+
+/// Returns one 100 ms block of 16 kHz 16-bit mono PCM silence (3,200 bytes)
+/// for Gemini Live Duplex keepalive during quiet periods.
+pub fn silence_chunk_100ms() -> Vec<u8> {
+    vec![0u8; INPUT_FRAME_SAMPLES * 5 * 2]
+}
+
+/// Generates a soft ~180 ms two-note chime encoded as 24 kHz 16-bit mono
+/// little-endian PCM (ascending C5→E5 on connect, descending C5→G4 on stop).
+pub fn chime_pcm24k_le(ascending: bool) -> Vec<u8> {
+    let rate = OUTPUT_SAMPLE_RATE as f32;
+    let total_frames = (rate * 0.18) as usize;
+    let half = total_frames / 2;
+    let (f1, f2) = if ascending {
+        (523.25_f32, 659.25_f32)
+    } else {
+        (523.25_f32, 392.00_f32)
+    };
+    let amp = 0.22_f32;
+    let mut out = Vec::with_capacity(total_frames * 2);
+    for n in 0..total_frames {
+        let freq = if n < half { f1 } else { f2 };
+        let local = if n < half { n } else { n - half } as f32 / half.max(1) as f32;
+        let attack = (local * 14.0).min(1.0);
+        let release = ((1.0 - local) * 3.5).min(1.0);
+        let sample = (2.0 * std::f32::consts::PI * freq * (n as f32) / rate).sin()
+            * amp
+            * attack
+            * release;
+        let s16 = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        out.extend_from_slice(&s16.to_le_bytes());
+    }
+    out
 }
 
 /// Linearly resamples mono `f32` audio (`-1.0..=1.0`) to `to_hz` and encodes as
@@ -181,6 +214,11 @@ impl PlaybackQueue {
             }
             q.push_back(i16::from_le_bytes(chunk));
         }
+    }
+
+    /// Enqueues a soft local two-note confirmation chime (respects mute/volume).
+    pub fn push_chime(&self, ascending: bool) {
+        self.push_pcm24k_le(&chime_pcm24k_le(ascending));
     }
 
     pub fn pop_samples(&self, count: usize) -> Vec<i16> {
@@ -520,6 +558,18 @@ mod tests {
     fn silence_chunk_is_exact_20ms_16khz_pcm() {
         assert_eq!(silence_chunk_20ms().len(), 640);
         assert!(silence_chunk_20ms().iter().all(|&b| b == 0));
+        assert_eq!(silence_chunk_100ms().len(), 3_200);
+        assert!(silence_chunk_100ms().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn chime_pcm24k_is_non_empty_even_bytes_and_audible() {
+        let up = chime_pcm24k_le(true);
+        let down = chime_pcm24k_le(false);
+        assert_eq!(up.len() % 2, 0);
+        assert_eq!(up.len(), down.len());
+        assert!(up.len() > 8_000);
+        assert_ne!(up, down);
     }
 
     #[test]

@@ -1,11 +1,17 @@
 import "./tray.css";
+import brandInk from "@brand/svg/gemdive-ink.svg";
 import brandWhite from "@brand/svg/gemdive-white.svg";
 import { listen } from "@tauri-apps/api/event";
 import { bridge, subscribeSnapshot } from "./bridge";
 import type { AppSettings, Mode, OverlayVisualState, TaskSnapshot, UpdateInfo } from "./types";
 
 const brandLogo = document.getElementById("brandLogo") as HTMLImageElement;
-brandLogo.src = brandWhite;
+const darkScheme = window.matchMedia("(prefers-color-scheme: dark)");
+const syncBrandLogo = () => {
+  brandLogo.src = darkScheme.matches ? brandWhite : brandInk;
+};
+syncBrandLogo();
+darkScheme.addEventListener("change", syncBrandLogo);
 
 const enginesEl = document.getElementById("engines")!;
 const permAx = document.getElementById("permAx") as HTMLButtonElement;

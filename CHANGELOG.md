@@ -2,6 +2,17 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.4]
+
+### Fixed
+- **Menu bar popover stability:** Activated the macOS accessory app before showing/focusing the popover, added a 400 ms open grace window against transient `Focused(false)` blur events, added a 300 ms close-click debounce, and enabled `visible_on_all_workspaces` so the menu bar popover opens reliably and toggles closed cleanly.
+- **Native macOS menu bar styling:** Replaced the hardcoded dark navy popover palette with macOS native vibrancy (`Effect::Popover`), automatic Light/Dark mode support, SF Pro typography, system accent & semantic colors, neutral elevated segmented control, and an adaptive dark/light GemDive wordmark.
+- **`⌘K` typed input & Resume:** Stopped unconditionally pausing idle sessions during Duplex 1 → Live 1 handoff, sent the user's typed text as an actual Live 1 turn (instead of silent seed context) so the assistant replies, auto-connected Live 1 when typing while idle, updated `Event::Resume` to cleanly exit Paused back to Idle when no task brief is active, added a close (`×`) button on the typed bar, and always showed **Resume** (plus **Stop**) when paused.
+- **Session start chime & greeting:** Played a soft ascending two-note confirmation chime immediately when a Live session connects (respecting mute/volume), switched Duplex 1 quiet keepalive to 100 ms PCM silence chunks, explicitly triggered a greeting turn on turn-based Live 1 when greet-on-connect is enabled, and refreshed UI state right after connecting.
+
+### Added
+- **Quick Settings access from the dock:** Added a `⚙` Settings button on the floating dock and bound `⌘,` when the dock is focused.
+
 ## [0.1.3]
 
 ### Fixed
