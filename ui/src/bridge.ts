@@ -79,7 +79,7 @@ export const bridge = {
   ocrScreenRegion: (region?: { x: number; y: number; width: number; height: number }) =>
     invoke<string[]>("ocr_screen_region", { region }),
   escalateHydrogen: (goal: string, context?: string) =>
-    invoke<number>("escalate_hydrogen", { goal, context }),
+    invoke<{submitted: number; acknowledged: number; failed: number}>("escalate_hydrogen", { goal, context }),
   acpStatus: () => invoke<boolean>("acp_status"),
   delegateCodingTask: (workspace: string, prompt: string) =>
     invoke("delegate_coding_task", { workspace, prompt }),

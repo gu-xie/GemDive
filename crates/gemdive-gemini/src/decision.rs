@@ -1,5 +1,5 @@
+use crate::live::shared_http_client;
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -19,18 +19,6 @@ pub const DEFAULT_BLOCKED_THRESHOLD: f64 = 0.5;
 
 /// Gemini Decisions API enforces 2..=255 options per `choice` question.
 pub const MAX_CHOICE_OPTIONS: usize = 255;
-
-fn shared_http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .timeout(Duration::from_millis(2_500))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
 
 /// Wraps raw mono 16-bit little-endian PCM bytes in a minimal 44-byte RIFF/WAVE
 /// header so it can be sent directly to `gemini-decision-2` as `audio/wav`.
@@ -157,6 +145,7 @@ async fn post_decision(api_key: &str, payload: &Value) -> Result<Value, GeminiEr
     }
     let resp = shared_http_client()
         .post(DECISIONS_URL)
+        .timeout(Duration::from_millis(2500))
         .header("x-goog-api-key", api_key)
         .json(payload)
         .send()

@@ -6,6 +6,7 @@
 pub mod decision;
 pub mod hydrogen;
 pub mod live;
+pub mod planner;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

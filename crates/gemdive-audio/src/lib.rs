@@ -499,6 +499,15 @@ pub fn play_test_chime(volume: f32) -> Result<String, String> {
 /// Opens the default macOS input/output streams if available.
 /// Speaking ducks playback. Only explicit commands can pause a task by voice.
 pub fn start_streams(mic_tx: mpsc::Sender<Vec<u8>>, playback: PlaybackQueue) -> AudioStreams {
+    start_gated_streams(mic_tx, playback, Arc::new(AtomicBool::new(true)))
+}
+
+/// Zero muted samples at capture time so a later key press cannot expose queued audio.
+pub fn start_gated_streams(
+    mic_tx: mpsc::Sender<Vec<u8>>,
+    playback: PlaybackQueue,
+    transmit: Arc<AtomicBool>,
+) -> AudioStreams {
     let host = cpal::default_host();
     let (tx, rx) = sync_channel::<Block>(32);
     let failed = Arc::new(AtomicBool::new(false));
@@ -571,7 +580,11 @@ pub fn start_streams(mic_tx: mpsc::Sender<Vec<u8>>, playback: PlaybackQueue) -> 
                 .build_input_stream(
                     &config,
                     move |data: &[f32], _| {
-                        let mono: Vec<f32> = data.iter().step_by(channels.max(1)).copied().collect();
+                        let mut mono: Vec<f32> =
+                            data.iter().step_by(channels.max(1)).copied().collect();
+                        if !transmit.load(Ordering::Acquire) {
+                            mono.fill(0.0)
+                        }
                         let _ = tx.try_send(Block::Capture(mono, from_hz));
                     },
                     err_fn,
@@ -582,11 +595,14 @@ pub fn start_streams(mic_tx: mpsc::Sender<Vec<u8>>, playback: PlaybackQueue) -> 
                 .build_input_stream(
                     &config,
                     move |data: &[i16], _| {
-                        let mono: Vec<f32> = data
+                        let mut mono: Vec<f32> = data
                             .iter()
                             .step_by(channels.max(1))
                             .map(|&s| s as f32 / i16::MAX as f32)
                             .collect();
+                        if !transmit.load(Ordering::Acquire) {
+                            mono.fill(0.0)
+                        }
                         let _ = tx.try_send(Block::Capture(mono, from_hz));
                     },
                     err_fn,

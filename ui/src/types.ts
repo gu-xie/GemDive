@@ -21,7 +21,7 @@ export type OverlayVisualState =
 
 export type PillTone = "cobalt" | "glacier" | "paused";
 export type EngineStatus = "ready" | "active" | "standby" | "linked" | "offline";
-export type EffectKind = "read" | "navigate" | "edit" | "send" | "pay" | "delete";
+export type EffectKind = "read" | "navigate" | "edit" | "send" | "confirm" | "pay" | "delete";
 export type ApprovalChannel = "click" | "key" | "voice";
 
 export interface Point {
@@ -134,7 +134,7 @@ export interface VerifyKeyResult {
   isNetworkError: boolean;
 }
 
-export type HotkeyMode = "toggle" | "hold";
+export type HotkeyMode = "toggle" | "hold" | "push";
 export type LiveModelId = "duplex-1" | "live-1" | "decision-2";
 
 export interface AppSettings {
@@ -149,6 +149,7 @@ export interface AppSettings {
   voiceLanguage: string;
   thinkingLevel: "minimal" | "low" | "medium" | "high";
   greetOnConnect: boolean;
+  localPlanner: string;
   systemPromptExtra: string;
   defaultModel: LiveModelId;
 }

@@ -1,3 +1,4 @@
+use gemdive_executor::{Scheduler, Status};
 use std::collections::HashSet;
 
 use crate::state::{
@@ -64,6 +65,10 @@ pub enum Event {
         step_id: String,
         summary: String,
     },
+    BeginVerification {
+        epoch: u64,
+        completed: usize,
+    },
     TaskCompleted {
         epoch: u64,
     },
@@ -118,6 +123,7 @@ pub struct TaskEngine {
     pub status_override: Option<(String, String)>,
     pub transcript: Option<String>,
     pub dev_mode: bool,
+    pub scheduler: Scheduler<Event>,
     seen_step_ids: HashSet<String>,
     consent_seq: u64,
     hold_started_session: bool,
@@ -149,6 +155,7 @@ impl TaskEngine {
             status_override: None,
             transcript: None,
             dev_mode,
+            scheduler: Scheduler::default(),
             seen_step_ids: HashSet::new(),
             consent_seq: 0,
             hold_started_session: false,
@@ -157,6 +164,7 @@ impl TaskEngine {
     }
 
     fn bump_epoch(&mut self, floor: Option<u64>) -> u64 {
+        self.scheduler.cancel();
         let next = self.epoch + 1;
         self.epoch = floor.map_or(next, |f| f.max(next));
         self.epoch
@@ -232,6 +240,8 @@ impl TaskEngine {
         };
 
         TaskSnapshot {
+            acknowledged: self.scheduler.acknowledgements(),
+            executing: self.scheduler.busy(),
             mode: self.mode,
             phase: self.phase,
             standby: self.standby,
@@ -448,6 +458,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             if engine.brief.as_ref().map(|b| &b.task_id) != Some(&brief.task_id) {
                 engine.completed_steps = 0;
                 engine.seen_step_ids.clear();
+                engine.scheduler = Scheduler::default();
             }
             engine.brief = Some(TaskBrief {
                 revision: engine.revision,
@@ -510,7 +521,9 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             if epoch != engine.epoch || revision != engine.revision {
                 return cmds;
             }
-            if !matches!(engine.phase, TaskPhase::Ready | TaskPhase::Running) {
+            if !(matches!(engine.phase, TaskPhase::Ready | TaskPhase::Running)
+                || (engine.mode == Mode::Watch && !engine.standby))
+            {
                 return cmds;
             }
             engine.overlay = OverlayState {
@@ -546,9 +559,26 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 return cmds;
             }
 
+            let mut proposal = proposal;
+            proposal.effect = crate::guard::classify(&proposal);
+            if engine.scheduler.busy() {
+                let id = proposal.step_id.clone();
+                if !engine.scheduler.defer(
+                    id.clone(),
+                    Event::SubmitProposal {
+                        proposal,
+                        now_ms,
+                        target_context,
+                    },
+                ) {
+                    engine.scheduler.record(&id, Status::Refused);
+                }
+                return cmds;
+            }
             engine.seen_step_ids.insert(proposal.step_id.clone());
 
             if proposal.effect.requires_consent() {
+                engine.scheduler.record(&proposal.step_id, Status::Consent);
                 engine.consent_seq += 1;
                 let voice_allowed = proposal.effect.can_approve_via(ApprovalChannel::Voice);
                 let req = ConsentRequest {
@@ -572,6 +602,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             }
 
             apply_action_overlay(engine, &proposal);
+            engine.scheduler.start(&proposal.step_id);
             cmds.push(Command::DispatchAction(proposal));
             cmds.push(Command::PublishSnapshot);
         }
@@ -594,7 +625,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             if approved && !req.proposal.effect.can_approve_via(channel) {
                 engine.status_override = Some((
                     "Click or key required".into(),
-                    "Voice approval is disabled for payments and deletions".into(),
+                    "This action needs a click or key".into(),
                 ));
                 cmds.push(Command::PublishSnapshot);
                 return cmds;
@@ -610,6 +641,9 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 || !engine.permissions.accessibility;
 
             if !approved || expired || stale {
+                engine
+                    .scheduler
+                    .record(&req.proposal.step_id, Status::Refused);
                 let epoch = engine.bump_epoch(None);
                 engine.close_gate(false, &mut cmds);
                 engine.phase = TaskPhase::Paused;
@@ -637,12 +671,13 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 epoch: req.proposal.epoch,
             });
             apply_action_overlay(engine, &req.proposal);
+            engine.scheduler.start(&req.proposal.step_id);
             cmds.push(Command::DispatchAction(req.proposal));
             cmds.push(Command::PublishSnapshot);
         }
 
-        Event::ActionDispatched { epoch, .. } => {
-            if epoch != engine.epoch {
+        Event::ActionDispatched { epoch, step_id } => {
+            if epoch != engine.epoch || !engine.scheduler.mark(&step_id, Status::Sent) {
                 return cmds;
             }
             cmds.push(Command::PublishSnapshot);
@@ -653,11 +688,12 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             chars_done,
             total_chars,
             caret,
-            ..
+            step_id,
         } => {
             if epoch != engine.epoch || !engine.gate_open {
                 return cmds;
             }
+            engine.scheduler.mark(&step_id, Status::Partial);
             engine.overlay.visual = OverlayVisualState::Typing;
             engine.overlay.cursor_visible = false;
             engine.overlay.pill = Some(format!("Typing ({chars_done}/{total_chars})"));
@@ -670,8 +706,8 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             cmds.push(Command::PublishSnapshot);
         }
 
-        Event::ActionVerified { epoch, .. } => {
-            if epoch != engine.epoch {
+        Event::ActionVerified { epoch, step_id, .. } => {
+            if epoch != engine.epoch || !engine.scheduler.finish(&step_id) {
                 return cmds;
             }
             engine.completed_steps += 1;
@@ -681,10 +717,32 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 engine.overlay.cursor_visible = true;
             }
             cmds.push(Command::PublishSnapshot);
+            if let Some(next) = engine.scheduler.next_pending() {
+                cmds.extend(reduce(engine, next));
+            }
         }
 
+        Event::BeginVerification { epoch, completed } => {
+            if epoch != engine.epoch
+                || engine.phase != TaskPhase::Running
+                || !engine.gate_open
+                || engine.scheduler.busy()
+                || engine.completed_steps != completed
+                || engine.pending_consent.is_some()
+            {
+                return cmds;
+            }
+            engine.close_gate(true, &mut cmds);
+            engine.status_override =
+                Some(("Checking result".into(), "Reading the latest screen".into()));
+            cmds.push(Command::PublishSnapshot);
+        }
         Event::TaskCompleted { epoch } => {
-            if epoch != engine.epoch {
+            if epoch != engine.epoch
+                || engine.phase != TaskPhase::Running
+                || engine.scheduler.busy()
+                || engine.pending_consent.is_some()
+            {
                 return cmds;
             }
             engine.phase = TaskPhase::Verified;
@@ -807,7 +865,8 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
         }
 
         Event::UpdatePermissions(perms) => {
-            let lost_ax = engine.permissions.accessibility && !perms.accessibility;
+            let lost_ax = (engine.permissions.accessibility && !perms.accessibility)
+                || (engine.permissions.screen_recording && !perms.screen_recording);
             engine.permissions = perms;
             if lost_ax {
                 engine.session_scope = None;
@@ -1320,6 +1379,40 @@ mod tests {
             },
         );
         assert!(!has_dispatch(&cmds));
+    }
+
+    #[test]
+    fn serializes_input_and_blocks_dispatch_during_verification() {
+        let mut e = armed_engine();
+        let (epoch, rev) = (e.epoch, e.revision);
+        let submit = |id| Event::SubmitProposal {
+            proposal: sample_proposal(rev, epoch, id, EffectKind::Edit),
+            now_ms: 0,
+            target_context: String::new(),
+        };
+        let ack = |id: &str| Event::ActionVerified {
+            epoch,
+            step_id: id.into(),
+            summary: String::new(),
+        };
+        assert!(has_dispatch(&reduce(&mut e, submit("first"))));
+        assert!(!has_dispatch(&reduce(&mut e, submit("second"))));
+        assert!(reduce(&mut e, ack("second")).is_empty());
+        assert!(has_dispatch(&reduce(&mut e, ack("first"))));
+        assert!(reduce(&mut e, ack("first")).is_empty());
+        reduce(&mut e, ack("second"));
+        assert_eq!(e.completed_steps, 2);
+        reduce(
+            &mut e,
+            Event::BeginVerification {
+                epoch,
+                completed: 2,
+            },
+        );
+        assert!(!e.gate_open);
+        assert!(!has_dispatch(&reduce(&mut e, submit("third"))));
+        reduce(&mut e, Event::TaskCompleted { epoch });
+        assert_eq!(e.phase, TaskPhase::Verified);
     }
 
     #[test]

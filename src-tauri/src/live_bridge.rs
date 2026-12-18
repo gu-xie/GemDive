@@ -3,11 +3,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Doppio-inspired stabilization delay (ms) before executing a fast-path Do
-/// gesture from a provisional (non-final) ASR transcript delta. Any newer
-/// transcript delta resets/cancels the timer so `"up"` -> `"up to you"` never fires.
-const PROVISIONAL_CMD_STABILIZE_MS: u64 = 85;
-
 /// Window (ms) in which a duplicate `request_step` emitted by Gemini Live for
 /// an already-executed local fast-path action is acknowledged without re-firing.
 const LOCAL_DEDUP_TTL_MS: u64 = 2_500;
@@ -47,7 +42,6 @@ fn try_dispatch_fast_do_action(
     recent: &RecentLocalActions,
     telemetry: &TelemetryLog,
     cmd: LocalCommand,
-    provisional: bool,
 ) -> bool {
     let LocalCommand::Action {
         label,
@@ -92,17 +86,19 @@ fn try_dispatch_fast_do_action(
         now_ms: ts,
         target_context: "Fast local path".into(),
     });
-    let detail = if provisional {
-        format!("{fp} · provisional")
-    } else {
-        fp
-    };
-    telemetry.record("local_cmd", format!("Fast: {label}"), Some(0), true, Some(detail));
+    let detail = fp;
+    telemetry.record(
+        "local_cmd",
+        format!("Fast: {label}"),
+        Some(0),
+        true,
+        Some(detail),
+    );
     let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
     true
 }
 
-use gemdive_audio::{silence_chunk_100ms, start_streams, PlaybackQueue};
+use gemdive_audio::{silence_chunk_100ms, start_gated_streams, PlaybackQueue};
 use gemdive_capture::{
     capture_display, display_bounds, list_displays, resolve_display, DisplayInfo, FrameCache,
     LiveFrameGate, LIVE_STREAM_INTERVAL_MS,
@@ -162,6 +158,7 @@ pub struct LiveStatus {
 /// feeder, and CoreAudio capture/playback worker thread.
 #[derive(Clone)]
 pub struct LiveRuntime {
+    pub(crate) transmit: Arc<AtomicBool>,
     app: AppHandle,
     playback: PlaybackQueue,
     frames: Arc<Mutex<FrameCache>>,
@@ -223,6 +220,7 @@ impl LiveRuntime {
     pub fn new(app: AppHandle, memory: MemoryStore, telemetry: Arc<TelemetryLog>) -> Self {
         Self {
             app,
+            transmit: Arc::new(AtomicBool::new(true)),
             playback: PlaybackQueue::new(),
             frames: Arc::new(Mutex::new(FrameCache::new())),
             active_display_id: Arc::new(AtomicU32::new(0)),
@@ -657,6 +655,12 @@ impl LiveRuntime {
         api_key: String,
         handle: TaskHandle,
     ) -> Result<(), String> {
+        let s = handle.snapshot();
+        if s.gate_open
+            && (s.executing || handle.planning() || self.router_active.load(Ordering::Acquire))
+        {
+            handle.interrupt_now(InterruptReason::PauseButton);
+        }
         enum TypedRoute {
             Live(LiveSession),
             Decision2(CancellationToken),
@@ -702,9 +706,11 @@ impl LiveRuntime {
             )
             .await;
             let summary = match outcome {
-                crate::decision_bridge::DoRouteOutcome::Planned { queued } => {
-                    Some(format!("Plan → {queued} actions"))
-                }
+                crate::decision_bridge::DoRouteOutcome::Planned(r) => Some(format!(
+                    "{} of {} acknowledged · {} failed",
+                    r.acknowledged, r.submitted, r.failed
+                )),
+                crate::decision_bridge::DoRouteOutcome::Blocked(reason) => return Err(reason),
                 crate::decision_bridge::DoRouteOutcome::GoalLoop(res) => {
                     let status = res.get("status").and_then(Value::as_str).unwrap_or("done");
                     let steps = res.get("steps_taken").and_then(Value::as_u64).unwrap_or(0);
@@ -775,7 +781,11 @@ impl LiveRuntime {
             .name("gemdive-audio".into())
             .spawn(move || {
                 while !stream_cancel.is_cancelled() {
-                    let streams = start_streams(mic_tx.clone(), playback.clone());
+                    let streams = start_gated_streams(
+                        mic_tx.clone(),
+                        playback.clone(),
+                        audio_rt.transmit.clone(),
+                    );
                     let desc = streams.describe();
                     info!(
                         has_input = streams.has_input(),
@@ -809,6 +819,7 @@ impl LiveRuntime {
                 }
             });
 
+        let transmit = Arc::clone(&self.transmit);
         let is_duplex = session.model() == LiveModel::Duplex1;
         tokio::spawn(async move {
             let mut silence_tick = tokio::time::interval(Duration::from_millis(100));
@@ -820,7 +831,8 @@ impl LiveRuntime {
                     _ = cancel.cancelled() => break,
                     maybe_chunk = mic_rx.recv() => {
                         match maybe_chunk {
-                            Some(chunk) => {
+                            Some(mut chunk) => {
+                                if !transmit.load(Ordering::Acquire){chunk.fill(0);}
                                 saw_mic = true;
                                 session.try_send(LiveOutbound::AudioChunk(chunk));
                             }
@@ -840,16 +852,57 @@ impl LiveRuntime {
         Some(stop_tx)
     }
 
+    async fn share_frame(
+        &self,
+        session: &LiveSession,
+        h: &TaskHandle,
+        cancel: &CancellationToken,
+        frame: Arc<gemdive_capture::CapturedFrame>,
+        bytes: Vec<u8>,
+    ) {
+        let epoch = h.snapshot().epoch;
+        let display = frame.meta.display_id;
+        let Ok(obs) =
+            tokio::task::spawn_blocking(move || crate::observations::Observation::new(frame)).await
+        else {
+            return;
+        };
+        let valid = || {
+            let s = h.snapshot();
+            !cancel.is_cancelled()
+                && s.epoch == epoch
+                && !s.standby
+                && s.mode != Mode::Talk
+                && s.permissions.screen_recording
+                && !gemdive_input::is_secure_event_input_enabled()
+                && self.active_display_option().is_none_or(|id| id == display)
+        };
+        if !valid() || session.send(LiveOutbound::VideoFrame(bytes)).await.is_err() {
+            return;
+        }
+        let state = self.app.state::<crate::AppState>();
+        let mut store = state.working.lock().unwrap();
+        if !valid() {
+            return;
+        }
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = format!("shared-{epoch}-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+        store.insert(id.clone(), obs);
+        store.live = Some(id);
+    }
+
     fn spawn_capture_loop(
         &self,
         handle: TaskHandle,
         session: LiveSession,
         cancel: CancellationToken,
     ) {
+        let runtime = self.clone();
         let frames = Arc::clone(&self.frames);
         let active_display_id = Arc::clone(&self.active_display_id);
         tokio::spawn(async move {
             let mut gate = LiveFrameGate::new();
+            let mut last_epoch = 0;
             let mut last_display_id: Option<u32> = None;
             let mut seq = 0u64;
             let mut tick = tokio::time::interval(Duration::from_millis(LIVE_STREAM_INTERVAL_MS));
@@ -859,6 +912,7 @@ impl LiveRuntime {
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {
                         let snap = handle.snapshot();
+                        if last_epoch!=snap.epoch{gate.reset();last_epoch=snap.epoch;}
                         let should_share = !snap.standby
                             && matches!(snap.mode, Mode::Watch | Mode::Do)
                             && snap.permissions.screen_recording
@@ -918,7 +972,7 @@ impl LiveRuntime {
                                 }
                             }
                             if let Some(bytes) = jpeg {
-                                session.try_send(LiveOutbound::VideoFrame(bytes));
+                                runtime.share_frame(&session,&handle,&cancel,frame,bytes).await;
                             }
                         }
                     }
@@ -944,16 +998,11 @@ impl LiveRuntime {
             let mut usage_tick = tokio::time::interval(Duration::from_secs(10));
             let mut raw_event_count: usize = 0;
             let mut voice_target = None;
-            let mut pending_fast_cmd: Option<tokio::task::AbortHandle> = None;
             let mut pending_route_cmd: Option<tokio::task::AbortHandle> = None;
-            let turn_fast_dispatched = Arc::new(AtomicBool::new(false));
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        if let Some(h) = pending_fast_cmd.take() {
-                            h.abort();
-                        }
                         if let Some(h) = pending_route_cmd.take() {
                             h.abort();
                         }
@@ -988,23 +1037,20 @@ impl LiveRuntime {
                                 runtime.flush_audio();
                             }
                             LiveInbound::UserSpeechStarted => {
-                                if let Some(h) = pending_fast_cmd.take() {
-                                    h.abort();
+                                let s=handle.snapshot();
+                                if s.gate_open && (s.executing || handle.planning() || runtime.router_active.load(Ordering::Acquire)) {
+                                    handle.interrupt_now(InterruptReason::PauseButton);
                                 }
                                 if let Some(h) = pending_route_cmd.take() {
                                     h.abort();
                                 }
                                 runtime.router_active.store(false, Ordering::Release);
                                 runtime.router_suppress_until_ms.store(0, Ordering::Release);
-                                turn_fast_dispatched.store(false, Ordering::Release);
                                 voice_target = Some(VoiceTarget::from_snapshot(&handle.snapshot()));
                             }
                             LiveInbound::UserTranscript { text, is_final } => {
                                 let slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                 if cancel.is_cancelled() { break; }
-                                if let Some(h) = pending_fast_cmd.take() {
-                                    h.abort();
-                                }
                                 if !is_final
                                     && gemdive_core::local_cmd::is_hard_stop_phrase(&text, true)
                                 {
@@ -1028,28 +1074,8 @@ impl LiveRuntime {
                                 }
                                 voice_target.get_or_insert_with(|| VoiceTarget::from_snapshot(&handle.snapshot()));
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
-                                if !is_final && !turn_fast_dispatched.load(Ordering::Acquire) {
-                                    if let Some(cmd) = gemdive_core::local_cmd::parse_fast_do_action(&text) {
-                                        let app = runtime.app.clone();
-                                        let h = handle.clone();
-                                        let recent = Arc::clone(&runtime.recent_local_actions);
-                                        let tel = Arc::clone(&runtime.telemetry);
-                                        let flag = Arc::clone(&turn_fast_dispatched);
-                                        let c = cancel.clone();
-                                        let task = tokio::spawn(async move {
-                                            tokio::time::sleep(Duration::from_millis(PROVISIONAL_CMD_STABILIZE_MS)).await;
-                                            if !c.is_cancelled() && !flag.load(Ordering::Acquire)
-                                                && try_dispatch_fast_do_action(&app, &h, &recent, &tel, cmd, true)
-                                            {
-                                                flag.store(true, Ordering::Release);
-                                            }
-                                        });
-                                        pending_fast_cmd = Some(task.abort_handle());
-                                    }
-                                }
                                 if is_final {
                                     runtime.telemetry.mark_turn_start();
-                                    let already_dispatched = turn_fast_dispatched.swap(false, Ordering::AcqRel);
                                     let mut target = voice_target.take().unwrap_or(VoiceTarget::None);
                                     if matches!(target, VoiceTarget::None) {
                                         target = VoiceTarget::from_snapshot(&handle.snapshot());
@@ -1076,11 +1102,12 @@ impl LiveRuntime {
                                                 break;
                                             }
                                         }
-                                        Some(LocalCommand::OpenApp(app_name)) if !already_dispatched => {
+                                        Some(LocalCommand::OpenApp(app_name)) => {
                                             let app_for_open = app_name.clone();
                                             let rt = runtime.clone();
                                             let c = cancel.clone();
                                             let sess = session.clone();
+                                            let h = handle.clone();
                                             let t_open = Instant::now();
                                             tokio::spawn(async move {
                                                 let app_handle = rt.app.clone();
@@ -1107,7 +1134,7 @@ impl LiveRuntime {
                                                         {
                                                             let did = info.id;
                                                             let ts = now_ms();
-                                                            if let Ok(Some(jpeg)) =
+                                                            if let Ok(Some((frame, jpeg))) =
                                                                 tokio::task::spawn_blocking(move || {
                                                                     let f = capture_display(
                                                                         Some(did),
@@ -1115,15 +1142,19 @@ impl LiveRuntime {
                                                                         ts,
                                                                     )
                                                                     .ok()?;
-                                                                    f.encode_live_jpeg().ok()
+                                                                    let j = f.encode_live_jpeg().ok()?;
+                                                                    Some((Arc::new(f), j))
                                                                 })
                                                                 .await
                                                             {
-                                                                let _ = sess
-                                                                    .send(LiveOutbound::VideoFrame(
-                                                                        (*jpeg).clone(),
-                                                                    ))
-                                                                    .await;
+                                                                rt.share_frame(
+                                                                    &sess,
+                                                                    &h,
+                                                                    &c,
+                                                                    frame,
+                                                                    (*jpeg).clone(),
+                                                                )
+                                                                .await;
                                                             }
                                                         }
                                                         format!("display {}", info.index)
@@ -1148,7 +1179,7 @@ impl LiveRuntime {
                                             handle.send(Event::SetMode(mode));
                                         }
                                         _ => {
-                                            let fired = if !already_dispatched {
+                                            let fired = {
                                                 gemdive_core::local_cmd::parse_fast_do_action(&text)
                                                     .is_some_and(|cmd| {
                                                         try_dispatch_fast_do_action(
@@ -1157,11 +1188,8 @@ impl LiveRuntime {
                                                             &runtime.recent_local_actions,
                                                             &runtime.telemetry,
                                                             cmd,
-                                                            false,
                                                         )
                                                     })
-                                            } else {
-                                                false
                                             };
                                             if !fired {
                                                 if let Some(event) = target.command(&text, now_ms()) {
@@ -1177,8 +1205,7 @@ impl LiveRuntime {
                                                     handle.send(event);
                                                 } else {
                                                     let snap = handle.snapshot();
-                                                    if !already_dispatched
-                                                        && !snap.standby
+                                                    if !snap.standby
                                                         && matches!(snap.mode, Mode::Talk | Mode::Watch)
                                                         && gemdive_core::local_cmd::has_explicit_action_intent(&text)
                                                     {
@@ -1192,8 +1219,7 @@ impl LiveRuntime {
                                                             None,
                                                         );
                                                         runtime.emit_telemetry();
-                                                    } else if !already_dispatched
-                                                        && should_route_with_decision2(&text)
+                                                    } else if should_route_with_decision2(&text)
                                                         && !snap.standby
                                                         && snap.mode == Mode::Do
                                                         && snap.phase == TaskPhase::Running
@@ -1213,7 +1239,9 @@ impl LiveRuntime {
                                                         let suppress_until = Arc::clone(&runtime.router_suppress_until_ms);
                                                         let c = cancel.clone();
                                                         let prompt = text.clone();
+                                                        let run=h.begin_planning();
                                                         let task = tokio::spawn(async move {
+                                                            if !run.matches(&h.snapshot()){return}
                                                             let mut claimed = false;
                                                             let outcome = crate::decision_bridge::route_and_execute_do_prompt(
                                                                 &app,
@@ -1304,6 +1332,142 @@ impl LiveRuntime {
                                     )
                                 };
                                 match outcome {
+                                    ToolOutcome::Finish => {
+                                        let h = handle.clone();
+                                        let session = session.clone();
+                                        let key = api_key.clone();
+                                        let cancel = cancel.clone();
+                                        let rt = runtime.clone();
+                                        let display = rt.active_display_option();
+                                        let s = h.snapshot();
+                                        tokio::spawn(async move {
+                                            let epoch = s.epoch;
+                                            let mut rx = h.subscribe();
+                                            h.send(Event::BeginVerification {
+                                                epoch,
+                                                completed: s.completed_steps,
+                                            });
+                                            let check = async {
+                                                let closed = rx
+                                                    .wait_for(|v| !v.gate_open || v.epoch != epoch)
+                                                    .await
+                                                    .ok()?
+                                                    .clone();
+                                                if closed.epoch != epoch
+                                                    || closed.phase != TaskPhase::Running
+                                                    || closed.pending_consent.is_some()
+                                                {
+                                                    return None;
+                                                }
+                                                let brief = s.active_brief?;
+                                                let obs = crate::observations::settled(display, "finish".into()).await?;
+                                                let jpeg = obs.frame.encode_live_jpeg().ok()?;
+                                                let current = h.snapshot();
+                                                if cancel.is_cancelled()
+                                                    || rt.active_display_option() != display
+                                                    || current.epoch != epoch
+                                                    || current.mode != Mode::Do
+                                                    || !current.permissions.screen_recording
+                                                    || gemdive_input::is_secure_event_input_enabled()
+                                                {
+                                                    return None;
+                                                }
+                                                let goal = format!("{} — verify {}", brief.goal, brief.success_check);
+                                                let v = gemdive_gemini::decision::decide_goal_step(
+                                                    &key,
+                                                    &goal,
+                                                    &[],
+                                                    &[],
+                                                    Some(&jpeg),
+                                                )
+                                                .await
+                                                .ok()?;
+                                                (v.done_prob >= 0.80 && v.blocked_prob < 0.5).then_some(())
+                                            };
+                                            let ok = matches!(
+                                                tokio::time::timeout(Duration::from_secs(6), check).await,
+                                                Ok(Some(()))
+                                            );
+                                            if cancel.is_cancelled() {
+                                                return;
+                                            }
+                                            let current = h.snapshot();
+                                            let ok = ok
+                                                && rt.active_display_option() == display
+                                                && current.epoch == epoch
+                                                && !current.gate_open
+                                                && current.pending_consent.is_none();
+                                            if ok {
+                                                h.send(Event::TaskCompleted { epoch });
+                                            } else if current.epoch == epoch && current.pending_consent.is_none() {
+                                                h.interrupt_now(InterruptReason::VerificationFailed);
+                                            }
+                                            let _ = session
+                                                .send(LiveOutbound::ToolResult {
+                                                    call_id,
+                                                    name,
+                                                    is_error: !ok,
+                                                    output: json!({"verified":ok,"do_not_repeat":true}),
+                                                })
+                                                .await;
+                                        });
+                                    }
+                                    ToolOutcome::Inspect(region) => {
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let h = handle.clone();
+                                        let rt = runtime.clone();
+                                        let display = rt.active_display_option();
+                                        let epoch = h.snapshot().epoch;
+                                        tokio::spawn(async move {
+                                            let jpeg = tokio::task::spawn_blocking(move || {
+                                                let f = capture_display(display, "detail".into(), now_ms()).ok()?;
+                                                if display.is_some_and(|id| f.meta.display_id != id) {
+                                                    return None;
+                                                }
+                                                let sx = f.width as f64 / 1000.;
+                                                let sy = f.height as f64 / 1000.;
+                                                gemdive_capture::crop_jpeg(
+                                                    &f,
+                                                    Rect {
+                                                        x: region.x * sx,
+                                                        y: region.y * sy,
+                                                        width: region.width * sx,
+                                                        height: region.height * sy,
+                                                    },
+                                                    0,
+                                                    92,
+                                                )
+                                                .ok()
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            let s = h.snapshot();
+                                            let mut sent = false;
+                                            if let Some(bytes) = jpeg.filter(|_| {
+                                                !cancel.is_cancelled()
+                                                    && !s.standby
+                                                    && s.mode != Mode::Talk
+                                                    && s.epoch == epoch
+                                                    && s.permissions.screen_recording
+                                                    && rt.active_display_option() == display
+                                                    && !gemdive_input::is_secure_event_input_enabled()
+                                            }) {
+                                                sent = session.send(LiveOutbound::VideoFrame(bytes)).await.is_ok();
+                                            }
+                                            if !cancel.is_cancelled() {
+                                                let _ = session
+                                                    .send(LiveOutbound::ToolResult {
+                                                        call_id,
+                                                        name,
+                                                        is_error: !sent,
+                                                        output: json!({"ok":sent,"region":region,"read_only":true}),
+                                                    })
+                                                    .await;
+                                            }
+                                        });
+                                    }
                                     ToolOutcome::WaitApproval { revision, auto_gate } => {
                                         // Complete the tool call after approval, without blocking audio,
                                         // transcripts or spoken stop commands while the user reviews.
@@ -1425,32 +1589,35 @@ impl LiveRuntime {
                                             }
                                         });
                                     }
-                                    ToolOutcome::WaitStep { epoch, prev_completed, timeout_ms, detail } => {
+                                    ToolOutcome::WaitStep { epoch, step_id, timeout_ms, detail } => {
                                         // Wait for dispatch + verification off the inbound loop so audio
                                         // and stop commands stay instant, then send a fresh frame + result.
                                         let session = session.clone();
                                         let cancel = cancel.clone();
                                         let runtime = runtime.clone();
                                         let snapshots = handle.subscribe();
+                                        let h=handle.clone();
                                         let frames = Arc::clone(&runtime.frames);
                                         tokio::spawn(async move {
                                             tokio::select! {
                                                 biased;
                                                 _ = cancel.cancelled() => (),
-                                                output = step_result(snapshots, epoch, prev_completed, Duration::from_millis(timeout_ms)) => {
+                                                output = step_result(snapshots, epoch, step_id, Duration::from_millis(timeout_ms)) => {
                                                     if !cancel.is_cancelled() {
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
+                                                        if is_error && h.latch().allows(epoch){h.interrupt_now(InterruptReason::VerificationFailed);}
                                                         let mut enc_ms: Option<u64> = None;
                                                         if !is_error {
                                                             let target_display = runtime.active_display_option();
                                                             if let Some(frame) = frames.lock().ok().and_then(|c| c.latest_for(target_display)) {
+                                                                let original=frame.clone();
                                                                 let t_enc = Instant::now();
                                                                 if let Ok(Ok(jpeg)) = tokio::task::spawn_blocking(move || {
                                                                     frame.encode_live_jpeg()
                                                                 }).await {
                                                                     enc_ms = Some(t_enc.elapsed().as_millis() as u64);
-                                                                    let _ = session.send(LiveOutbound::VideoFrame((*jpeg).clone())).await;
+                                                                    runtime.share_frame(&session,&h,&cancel,original,(*jpeg).clone()).await;
                                                                 }
                                                             }
                                                         }
@@ -1476,6 +1643,7 @@ impl LiveRuntime {
                                         });
                                     }
                                     ToolOutcome::SwitchScreen { display, output } => {
+                                        let h=handle.clone();
                                         let session = session.clone();
                                         let cancel = cancel.clone();
                                         let runtime = runtime.clone();
@@ -1501,23 +1669,18 @@ impl LiveRuntime {
                                                             Duration::from_millis(220),
                                                         ) {
                                                             let jpeg = f.encode_live_jpeg().ok()?;
-                                                            return Some((None, jpeg));
+                                                            return Some((f, jpeg));
                                                         }
                                                     }
                                                     let f = capture_display(Some(did), format!("sw-{did}-{ts}"), ts).ok()?;
                                                     let jpeg = f.encode_live_jpeg().ok()?;
-                                                    Some((Some(f), jpeg))
+                                                    Some((Arc::new(f), jpeg))
                                                 })
                                                 .await
                                                 .ok()
                                                 .flatten();
-                                                if let Some((frame_opt, jpeg)) = cap {
-                                                    if let Some(frame) = frame_opt {
-                                                        if let Ok(mut cache) = frames.lock() {
-                                                            cache.push(frame);
-                                                        }
-                                                    }
-                                                    let _ = session.send(LiveOutbound::VideoFrame((*jpeg).clone())).await;
+                                                if let Some((frame,jpeg))=cap {
+                                                    runtime.share_frame(&session,&h,&cancel,frame,(*jpeg).clone()).await;
                                                 }
                                             }
                                             if cancel.is_cancelled() {
@@ -1540,24 +1703,21 @@ impl LiveRuntime {
                                             }).await;
                                         });
                                     }
-                                    ToolOutcome::RunGoal { goal, max_steps } => {
+                                    ToolOutcome::RunGoal { goal, max_steps,run } => {
                                         let session = session.clone();
                                         let cancel = cancel.clone();
                                         let runtime = runtime.clone();
                                         let handle = handle.clone();
                                         let key = api_key.clone();
                                         tokio::spawn(async move {
-                                            let output = crate::decision_bridge::run_decision_goal_loop(
-                                                &runtime.app,
-                                                &key,
-                                                &handle,
-                                                &runtime.memory,
-                                                &runtime.telemetry,
-                                                &goal,
-                                                max_steps,
-                                                &cancel,
-                                            )
-                                            .await;
+                                            let output=tokio::select!{
+                                                biased;
+                                                _=cancel.cancelled()=>return,
+                                                _=run.cancelled()=>json!({"ok":false,"status":"cancelled"}),
+                                                result=crate::decision_bridge::run_decision_goal_loop(
+                                                    &runtime.app,&key,&handle,&runtime.memory,&runtime.telemetry,&goal,max_steps,&cancel
+                                                )=>result,
+                                            };
                                             if cancel.is_cancelled() {
                                                 return;
                                             }
@@ -1882,6 +2042,8 @@ async fn approval_result(
 }
 
 enum ToolOutcome {
+    Finish,
+    Inspect(Rect),
     Immediate {
         output: Value,
         detail: Option<String>,
@@ -1892,7 +2054,7 @@ enum ToolOutcome {
     },
     WaitStep {
         epoch: u64,
-        prev_completed: usize,
+        step_id: String,
         timeout_ms: u64,
         detail: String,
     },
@@ -1901,6 +2063,7 @@ enum ToolOutcome {
         output: Value,
     },
     RunGoal {
+        run: gemdive_core::controller::PlanningRun,
         goal: String,
         max_steps: usize,
     },
@@ -1919,13 +2082,13 @@ fn immediate(output: Value) -> ToolOutcome {
 pub(crate) async fn step_result(
     mut snapshots: tokio::sync::watch::Receiver<gemdive_core::TaskSnapshot>,
     epoch: u64,
-    prev_completed: usize,
+    step_id: String,
     timeout: Duration,
 ) -> Value {
     let waited = tokio::time::timeout(
         timeout,
         snapshots.wait_for(|s| {
-            s.completed_steps > prev_completed
+            s.epoch == epoch && s.acknowledged.contains(&step_id)
                 || s.standby
                 || s.epoch != epoch
                 || (!s.gate_open && s.pending_consent.is_none())
@@ -1937,9 +2100,9 @@ pub(crate) async fn step_result(
     )
     .await;
     match waited {
-        Ok(Ok(s)) if s.completed_steps > prev_completed => json!({
+        Ok(Ok(s)) if s.epoch == epoch && s.acknowledged.contains(&step_id) => json!({
             "ok": true,
-            "verified": true,
+            "delivered": true,
             "silent": true,
             "completed_steps": s.completed_steps,
         }),
@@ -2166,9 +2329,58 @@ fn handle_tool_call(
         id => Some(id),
     };
     match name {
+        "finish_task" if snap.gate_open && !snap.executing && snap.active_brief.is_some() => {
+            ToolOutcome::Finish
+        }
+        "inspect" | "working_notes"
+            if snap.standby
+                || snap.mode == Mode::Talk
+                || !snap.permissions.screen_recording
+                || gemdive_input::is_secure_event_input_enabled() =>
+        {
+            immediate(json!({"ok":false,"error":"screen sharing unavailable"}))
+        }
+        "inspect" => {
+            let Ok(r) = serde_json::from_value::<Rect>(args.clone()) else {
+                return immediate(json!({"ok":false}));
+            };
+            if r.x < 0.
+                || r.y < 0.
+                || r.width <= 0.
+                || r.height <= 0.
+                || r.width > 500.
+                || r.height > 500.
+                || r.x + r.width > 1000.
+                || r.y + r.height > 1000.
+            {
+                return immediate(
+                    json!({"ok":false,"error":"Choose a region within the screen up to 500 by 500"}),
+                );
+            }
+            ToolOutcome::Inspect(r)
+        }
+        "working_notes" => {
+            let state = app.state::<crate::AppState>();
+            let mut store = state.working.lock().unwrap();
+            let text = args["text"].as_str().unwrap_or_default();
+            match args["operation"].as_str() {
+                Some("read") => immediate(json!({"ok":true,"untrusted_observations":store.notes})),
+                Some(op @ ("append" | "rewrite")) => {
+                    immediate(json!({"ok":store.note(text,op=="rewrite")}))
+                }
+                _ => immediate(json!({"ok":false})),
+            }
+        }
         "get_status" => {
             let displays = list_displays();
             let active_idx = resolve_display(current_display).map_or(1, |d| d.index);
+            let observation_id = resolve_display(current_display).and_then(|d| {
+                app.state::<crate::AppState>()
+                    .working
+                    .lock()
+                    .unwrap()
+                    .live_id(snap.epoch, d.id)
+            });
             immediate(json!({
                 "mode": snap.mode,
                 "phase": snap.phase,
@@ -2176,6 +2388,7 @@ fn handle_tool_call(
                 "epoch": snap.epoch,
                 "revision": snap.revision,
                 "gate_open": snap.gate_open,
+                "observation_id":observation_id,
                 "session_approved": snap.session_approved,
                 "completed_steps": snap.completed_steps,
                 "active_display": active_idx,
@@ -2395,14 +2608,33 @@ fn handle_tool_call(
                         "displays": displays_json(&displays),
                     }));
                 };
+                if resolve_display(current_display).is_none_or(|d| d.id != info.id) {
+                    crate::select_display(app, info.id);
+                    return ToolOutcome::SwitchScreen {
+                        display: info.clone(),
+                        output: json!({"ok":false,"executed":false,"instruction":"Screen changed. Call get_status and re-aim using the new frame."}),
+                    };
+                }
                 target_display = Some(info.id);
-                crate::select_display(app, info.id);
             }
-            let crop = display_crop(frames, target_display);
-            let action_val = args
-                .get("action")
-                .filter(|v| v.is_object())
-                .unwrap_or(args);
+            let state = app.state::<crate::AppState>();
+            let Some(display) = resolve_display(target_display) else {
+                return immediate(json!({"ok":false,"error":"Display unavailable"}));
+            };
+            let reference = {
+                let store = state.working.lock().unwrap();
+                store
+                    .live_id(snap.epoch, display.id)
+                    .filter(|id| args["observation_id"].as_str() == Some(id.as_str()))
+                    .and_then(|id| Some((store.get(&id)?.frame.meta.crop, id)))
+            };
+            let Some((bounds, observation_id)) = reference else {
+                return immediate(
+                    json!({"ok":false,"error":"Screen changed. Read get_status and re-aim on the latest full frame."}),
+                );
+            };
+            let crop = Some(bounds);
+            let action_val = args.get("action").filter(|v| v.is_object()).unwrap_or(args);
             let mut action = match parse_action(action_val, crop) {
                 Ok(a) => a,
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
@@ -2412,7 +2644,6 @@ fn handle_tool_call(
                 return ToolOutcome::Immediate {
                     output: json!({
                         "ok": true,
-                        "verified": true,
                         "silent": true,
                         "deduplicated": true,
                         "completed_steps": snap.completed_steps,
@@ -2478,13 +2709,8 @@ fn handle_tool_call(
                 }
             }
             let detail = format!("{}{snap_note}", action_summary(&action));
-            let timeout_ms = if effect.requires_consent() {
-                65_000
-            } else if let ActionKind::Wait { ms } = action {
-                ms.saturating_add(10_000)
-            } else {
-                15_000
-            };
+            // The reducer may escalate any planner-provided effect to consent.
+            let timeout_ms = 65_000;
             static STEP_SEQ: AtomicU64 = AtomicU64::new(0);
             let seq = STEP_SEQ.fetch_add(1, Ordering::Relaxed);
             let step_id = if call_id.is_empty() {
@@ -2497,8 +2723,8 @@ fn handle_tool_call(
                     task_id: brief.task_id.clone(),
                     revision: snap.revision,
                     epoch: snap.epoch,
-                    step_id,
-                    observation_id: format!("obs-{}-{seq}", now_ms()),
+                    step_id: step_id.clone(),
+                    observation_id,
                     label,
                     target,
                     action,
@@ -2510,7 +2736,7 @@ fn handle_tool_call(
             });
             ToolOutcome::WaitStep {
                 epoch: snap.epoch,
-                prev_completed: snap.completed_steps,
+                step_id,
                 timeout_ms,
                 detail,
             }
@@ -2534,6 +2760,7 @@ fn handle_tool_call(
                 .unwrap_or(8)
                 .clamp(1, 12) as usize;
             ToolOutcome::RunGoal {
+                run: handle.begin_planning(),
                 goal: goal.to_string(),
                 max_steps,
             }
@@ -3015,7 +3242,12 @@ mod tests {
         snap.gate_open = true;
         snap.completed_steps = 1;
         let (tx, rx) = tokio::sync::watch::channel(snap.clone());
-        let waiter = tokio::spawn(step_result(rx.clone(), 3, 1, Duration::from_secs(2)));
+        let waiter = tokio::spawn(step_result(
+            rx.clone(),
+            3,
+            "s".into(),
+            Duration::from_secs(2),
+        ));
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
 
@@ -3048,6 +3280,7 @@ mod tests {
         snap.pending_consent = None;
         snap.gate_open = true;
         snap.completed_steps = 2;
+        snap.acknowledged.push("s".into());
         tx.send(snap.clone()).unwrap();
         let res = waiter.await.unwrap();
         assert_eq!(res["ok"], true);
@@ -3058,7 +3291,7 @@ mod tests {
         snap.gate_open = false;
         snap.last_interrupt = Some(InterruptReason::PhysicalMouse);
         tx.send(snap).unwrap();
-        let res = step_result(rx, 3, 2, Duration::from_secs(1)).await;
+        let res = step_result(rx, 3, "other".into(), Duration::from_secs(1)).await;
         assert_eq!(res["ok"], false);
         assert!(res["error"].as_str().unwrap().contains("Your mouse"));
     }

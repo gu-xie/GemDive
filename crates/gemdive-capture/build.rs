@@ -12,6 +12,7 @@ fn main() {
             "CoreMedia",
             "CoreVideo",
             "CoreGraphics",
+            "ApplicationServices",
             "Foundation",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");

@@ -1302,12 +1302,17 @@ dependencies = [
 name = "gemdive-core"
 version = "0.1.16"
 dependencies = [
+ "gemdive-executor",
  "rusqlite",
  "serde",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
 ]
+
+[[package]]
+name = "gemdive-executor"
+version = "0.1.16"
 
 [[package]]
 name = "gemdive-gemini"

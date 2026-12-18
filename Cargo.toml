@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/gemdive-executor",
     "crates/gemdive-acp",
     "crates/gemdive-audio",
     "crates/gemdive-capture",

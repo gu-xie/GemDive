@@ -49,6 +49,7 @@
               <div class="seg" role="group" aria-label="Hotkey mode">
                 <button data-hotkey="toggle" type="button" aria-pressed="true">Toggle</button>
                 <button data-hotkey="hold" type="button" aria-pressed="false">Hold</button>
+                <button data-hotkey="push" type="button" aria-pressed="false" title="Hold to share audio. Release to mute while Gem finishes.">Push to talk</button>
               </div>
             </div>
           </div>
@@ -213,6 +214,14 @@
                 <button data-thinking="medium" type="button" aria-pressed="false">Medium</button>
                 <button data-thinking="high" type="button">High</button>
               </div>
+            </div>
+
+            <div class="col sub-row">
+              <label class="copy" for="localPlanner">
+                <strong>Ollama vision model · Experimental</strong>
+                <small>Enter an installed model name to send planning screenshots to Ollama on this Mac. Leave blank for Hydrogen. Voice, routing and verification still use Gemini. Each local click or scroll needs approval.</small>
+              </label>
+              <input id="localPlanner" type="text" maxlength="128" placeholder="Use Gemini Hydrogen" spellcheck="false" autocomplete="off" />
             </div>
 
             <div class="col sub-row">

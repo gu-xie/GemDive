@@ -367,3 +367,42 @@ void gd_sck_stop(GdSckStream *stream) {
         [bridge stopSync];
     }
 }
+
+// Front-to-back geometry only. Never copy window titles or field values.
+#import <ApplicationServices/ApplicationServices.h>
+typedef struct { double x,y,w,h; uint64_t owner; } GDWindow;
+size_t gd_windows(GDWindow *out, size_t limit) {
+    @autoreleasepool {
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        size_t count = 0;
+        for (NSDictionary *item in windows) {
+            CGRect box;
+            if (![item[(id)kCGWindowAlpha] doubleValue] ||
+                !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)item[(id)kCGWindowBounds], &box)) continue;
+            uint64_t pid = [item[(id)kCGWindowOwnerPID] unsignedIntValue];
+            uint64_t wid = [item[(id)kCGWindowNumber] unsignedIntValue];
+            out[count++] = (GDWindow){box.origin.x,box.origin.y,box.size.width,box.size.height,(pid<<32)|wid};
+            if (count == limit) break;
+        }
+        return count;
+    }
+}
+
+uint64_t gd_focus(void) {
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    AXUIElementSetMessagingTimeout(system, 0.1);
+    CFTypeRef field = NULL, role = NULL;
+    AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute, &field);
+    CFRelease(system);
+    if (!field) return 0;
+    AXUIElementSetMessagingTimeout((AXUIElementRef)field, 0.1);
+    AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXSubroleAttribute, &role);
+    pid_t pid = 0;
+    AXUIElementGetPid((AXUIElementRef)field, &pid);
+    uint64_t stamp = role && CFEqual(role, kAXSecureTextFieldSubrole) ? 0 :
+        ((uint64_t)pid << 32) | (uint32_t)CFHash(field);
+    if (role) CFRelease(role);
+    CFRelease(field);
+    return stamp;
+}

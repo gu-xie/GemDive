@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -23,12 +26,51 @@ pub trait CommandHandler: Send + Sync + 'static {
 /// and reading the latest immutable UI snapshot.
 #[derive(Clone)]
 pub struct TaskHandle {
+    planners: Arc<AtomicUsize>,
     tx: mpsc::UnboundedSender<Event>,
     snapshots: watch::Receiver<TaskSnapshot>,
     latch: StopLatch,
 }
 
+/// Bind async planning to the approved task before spawning or awaiting work.
+pub struct PlanningRun {
+    planners: Arc<AtomicUsize>,
+    epoch: u64,
+    revision: u64,
+    task: Option<String>,
+    snapshots: watch::Receiver<TaskSnapshot>,
+}
+impl Drop for PlanningRun {
+    fn drop(&mut self) {
+        self.planners.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+impl PlanningRun {
+    pub fn matches(&self, s: &TaskSnapshot) -> bool {
+        self.epoch == s.epoch
+            && self.revision == s.revision
+            && self.task.as_deref() == s.active_brief.as_ref().map(|b| b.task_id.as_str())
+    }
+    pub async fn cancelled(&self) {
+        let mut rx = self.snapshots.clone();
+        let _ = rx.wait_for(|s| !self.matches(s)).await;
+    }
+}
 impl TaskHandle {
+    pub fn planning(&self) -> bool {
+        self.planners.load(Ordering::Acquire) > 0
+    }
+    pub fn begin_planning(&self) -> PlanningRun {
+        self.planners.fetch_add(1, Ordering::AcqRel);
+        let s = self.snapshot();
+        PlanningRun {
+            planners: self.planners.clone(),
+            epoch: s.epoch,
+            revision: s.revision,
+            task: s.active_brief.map(|b| b.task_id),
+            snapshots: self.subscribe(),
+        }
+    }
     pub fn send(&self, event: Event) {
         let _ = self.tx.send(event);
     }
@@ -69,11 +111,7 @@ pub struct TaskController {
 }
 
 impl TaskController {
-    pub fn spawn(
-        dev_mode: bool,
-        latch: StopLatch,
-        handler: Arc<dyn CommandHandler>,
-    ) -> TaskHandle {
+    pub fn spawn(dev_mode: bool, latch: StopLatch, handler: Arc<dyn CommandHandler>) -> TaskHandle {
         Self::spawn_on(&tokio::runtime::Handle::current(), dev_mode, latch, handler)
     }
 
@@ -100,6 +138,7 @@ impl TaskController {
         rt.spawn(controller.run());
 
         TaskHandle {
+            planners: Arc::default(),
             tx,
             snapshots: snap_rx,
             latch,
@@ -157,5 +196,33 @@ impl TaskController {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn replacement_cancels_pending_planner_before_dispatch() {
+        let mut snapshot = TaskEngine::default().snapshot();
+        let (tx, rx) = watch::channel(snapshot.clone());
+        let h = TaskHandle {
+            tx: mpsc::unbounded_channel().0,
+            snapshots: rx,
+            latch: StopLatch::new(),
+            planners: Arc::default(),
+        };
+        let run = h.begin_planning();
+        assert!(h.planning());
+        snapshot.revision += 1;
+        assert!(!run.matches(&snapshot));
+        snapshot.revision -= 1;
+        snapshot.epoch += 1;
+        tx.send(snapshot).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), run.cancelled())
+            .await
+            .unwrap();
+        drop(run);
+        assert!(!h.planning());
     }
 }

@@ -215,12 +215,9 @@ pub async fn plan_step(api_key: &str, req: &HydrogenRequest) -> Result<HydrogenR
     if api_key.trim().is_empty() {
         return Err(GeminiError::MissingApiKey);
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| GeminiError::Http(e.to_string()))?;
-    let resp = client
+    let resp = crate::live::shared_http_client()
         .post(INTERACTIONS_URL)
+        .timeout(Duration::from_secs(30))
         .header("x-goog-api-key", api_key)
         .json(&build_hydrogen_payload(req))
         .send()
