@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>GemDive uses your microphone so you can talk through tasks and interrupt or redirect the assistant by voice.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>GemDive captures your screen in Watch and Do modes so Gemini can see what you are working on and verify actions.</string>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>GemDive uses Accessibility to inspect UI targets, detect when you move the mouse or press a key to take over, and drive the cursor and keyboard in Do mode.</string>
+</dict>
+</plist>
