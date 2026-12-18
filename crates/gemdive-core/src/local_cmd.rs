@@ -25,9 +25,7 @@ fn chord(label: &str, key: &str, mods: &[&str], effect: EffectKind) -> LocalComm
     }
 }
 
-/// Parses short deterministic spoken/typed commands without invoking any LLM.
-/// Returns `None` for open-ended or ambiguous utterances.
-pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
+fn normalize_command(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .to_lowercase()
@@ -36,11 +34,49 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
         .collect();
     let s = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    match s.as_str() {
+    let command = s
+        .strip_prefix("hey gem ")
+        .or_else(|| s.strip_prefix("gem "))
+        .unwrap_or(&s);
+    let command = command.strip_prefix("please ").unwrap_or(command);
+    let command = command.strip_suffix(" please").unwrap_or(command);
+    command.to_owned()
+}
+
+/// Only complete, unambiguous user utterances can grant permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceControl {
+    ApproveOnce,
+    ApproveSession,
+    ApproveSend,
+    Resume,
+}
+
+pub fn voice_control(raw: &str) -> Option<VoiceControl> {
+    match normalize_command(raw).as_str() {
+        "i approve" | "approve" | "approve once" | "approve the plan" | "i approve the plan" => {
+            Some(VoiceControl::ApproveOnce)
+        }
+        "approve for session"
+        | "approve for the session"
+        | "approve for this session"
+        | "i approve for this session"
+        | "i approve for the session" => Some(VoiceControl::ApproveSession),
+        "approve send" | "approve sending" => Some(VoiceControl::ApproveSend),
+        "resume" | "resume the task" | "continue" | "keep going" => Some(VoiceControl::Resume),
+        _ => None,
+    }
+}
+
+/// Parses short deterministic spoken/typed commands without invoking any LLM.
+/// Returns `None` for open-ended or ambiguous utterances.
+pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
+    let command = normalize_command(raw);
+    match command.as_str() {
         "stop" | "stop now" | "cancel" | "abort" | "halt" => {
             Some(LocalCommand::Interrupt(InterruptReason::StopPhrase))
         }
-        "wait" | "pause" | "hold on" | "hang on" => {
+        "wait" | "pause" | "pause now" | "pause the task" | "hold on" | "hang on" => {
             Some(LocalCommand::Interrupt(InterruptReason::PauseButton))
         }
         "scroll down" | "page down" => Some(LocalCommand::Action {
@@ -84,7 +120,7 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
         }
         "tab" | "next field" => Some(chord("Tab", "tab", &[], EffectKind::Navigate)),
         _ => {
-            if let Some(rest) = s.strip_prefix("open ") {
+            if let Some(rest) = command.strip_prefix("open ") {
                 let app = rest.trim();
                 if !app.is_empty() && app.len() <= 40 && app.split_whitespace().count() <= 3 {
                     return Some(LocalCommand::OpenApp(app.to_string()));
@@ -98,6 +134,34 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_voice_commands_interrupt() {
+        for phrase in [
+            "Gem, pause.",
+            "Hey Gem, please pause",
+            "Pause please!",
+            "Hold on",
+        ] {
+            assert_eq!(
+                parse_local_command(phrase),
+                Some(LocalCommand::Interrupt(InterruptReason::PauseButton))
+            );
+        }
+        assert_eq!(
+            parse_local_command("Gem, stop!"),
+            Some(LocalCommand::Interrupt(InterruptReason::StopPhrase))
+        );
+        for phrase in [
+            "keep going",
+            "Gem, continue",
+            "don't pause",
+            "click the pause button",
+            "wait for the file",
+        ] {
+            assert_eq!(parse_local_command(phrase), None);
+        }
+    }
 
     #[test]
     fn parses_deterministic_commands_and_skips_ambiguous() {

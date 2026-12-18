@@ -4,6 +4,7 @@ import type { Mode, TaskSnapshot } from "./types";
 
 const wave = document.getElementById("wave")!;
 const modeTitle = document.getElementById("modeTitle")!;
+const captions = document.getElementById("captions")!;
 const modeSub = document.getElementById("modeSub")!;
 const pauseBtn = document.getElementById("pauseBtn") as HTMLButtonElement;
 const actionBtn = document.getElementById("actionBtn") as HTMLButtonElement;
@@ -19,6 +20,8 @@ const briefApps = document.getElementById("briefApps")!;
 const briefProhibited = document.getElementById("briefProhibited")!;
 const briefCheck = document.getElementById("briefCheck")!;
 const briefCancelBtn = document.getElementById("briefCancelBtn") as HTMLButtonElement;
+const sessionApproveBtn = document.getElementById("sessionApproveBtn") as HTMLButtonElement;
+const sessionNote = document.getElementById("sessionNote")!;
 const briefApproveBtn = document.getElementById("briefApproveBtn") as HTMLButtonElement;
 const modeButtons = Array.from(
   document.querySelectorAll<HTMLButtonElement>("[data-mode]"),
@@ -30,8 +33,9 @@ let lastRequestedHeight = 86;
 
 function syncDockHeight(showBrief: boolean): void {
   let target = 86;
+  if (!captions.hidden) target += 92;
   if (expanded) target += 48;
-  if (showBrief) target += 156;
+  if (showBrief) target += 198;
   if (target !== lastRequestedHeight) {
     lastRequestedHeight = target;
     void bridge.setDockHeight(target);
@@ -71,13 +75,23 @@ function render(snap: TaskSnapshot): void {
       modeSub.textContent = `Review scope above — ${snap.activeBrief.goal}`;
     } else if (snap.liveError && !snap.liveConnected) {
       modeSub.textContent = snap.liveError;
-    } else if (snap.transcript && !snap.standby) {
-      modeSub.textContent = snap.transcript;
     } else {
       modeSub.textContent = snap.statusSubtitle;
     }
   }
+  if (snap.sessionApproved && !isPaused && !isReady && !snap.standby) {
+    modeSub.textContent = "Session approved · Stop to revoke";
+  }
   modeSub.title = modeSub.textContent ?? "";
+
+  const caption = !snap.standby && snap.liveConnected && !isReady ? snap.transcript : null;
+  captions.hidden = !caption;
+  if (captions.textContent !== (caption ?? "")) {
+    const atEnd = captions.scrollHeight - captions.scrollTop - captions.clientHeight < 6;
+    const newSpeaker = captions.textContent?.startsWith("Gem:") !== caption?.startsWith("Gem:");
+    captions.textContent = caption ?? "";
+    if (atEnd || newSpeaker) captions.scrollTop = captions.scrollHeight;
+  }
 
   const isLiveWave = snap.liveConnected && !snap.standby && !isPaused && !isStopped;
   wave.className = `wave ${
@@ -93,6 +107,8 @@ function render(snap: TaskSnapshot): void {
 
   if (isReady && snap.activeBrief) {
     briefCard.hidden = false;
+    sessionApproveBtn.hidden = snap.mode !== "do" || !snap.liveConnected;
+    sessionNote.hidden = sessionApproveBtn.hidden;
     briefTag.textContent = `Review plan · rev ${snap.activeBrief.revision}`;
     briefGoal.textContent = snap.activeBrief.goal;
     briefApps.textContent = snap.activeBrief.allowedApps.length
@@ -128,7 +144,7 @@ function render(snap: TaskSnapshot): void {
     actionBtn.textContent = "Ask";
     actionBtn.className = "dock-action muted";
   } else if (isReady) {
-    actionBtn.textContent = "Approve & run";
+    actionBtn.textContent = "Approve once";
     actionBtn.className = "dock-action approve";
   } else if (isPaused) {
     actionBtn.textContent = "Resume";
@@ -174,6 +190,12 @@ actionBtn.addEventListener("click", () => {
 
 briefCancelBtn.addEventListener("click", () => {
   void bridge.stopRun();
+});
+
+sessionApproveBtn.addEventListener("click", () => {
+  if (latest?.phase === "ready" && latest.activeBrief && latest.mode === "do" && latest.liveConnected) {
+    void bridge.approveBrief(latest.activeBrief.revision, true);
+  }
 });
 
 briefApproveBtn.addEventListener("click", () => {

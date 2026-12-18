@@ -76,7 +76,7 @@ function render(snap: TaskSnapshot): void {
   }
   sheetSummary.textContent = next.summary;
   sheetRule.textContent = next.voiceAllowed
-    ? "Say “Allow” or click · re-checks pixel patch before click"
+    ? "Say “Approve send” or click · re-checks pixel patch before click"
     : "Click or ⌘↩ required · voice approval disabled for payments and deletions";
 
   const isDanger = effect === "pay" || effect === "delete";

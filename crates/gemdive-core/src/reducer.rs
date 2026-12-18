@@ -24,6 +24,9 @@ pub enum Event {
     ReviseTask {
         brief: TaskBrief,
     },
+    ApproveSession {
+        revision: u64,
+    },
     ApproveBrief {
         revision: u64,
     },
@@ -70,6 +73,9 @@ pub enum Event {
         latch_epoch: Option<u64>,
     },
     Resume,
+    ResumeAt {
+        epoch: u64,
+    },
     UpdatePermissions(PermissionsState),
     SetTranscript(Option<String>),
     RefreshSnapshot,
@@ -112,6 +118,7 @@ pub struct TaskEngine {
     seen_step_ids: HashSet<String>,
     consent_seq: u64,
     hold_started_session: bool,
+    session_scope: Option<TaskBrief>,
 }
 
 impl Default for TaskEngine {
@@ -142,6 +149,7 @@ impl TaskEngine {
             seen_step_ids: HashSet::new(),
             consent_seq: 0,
             hold_started_session: false,
+            session_scope: None,
         }
     }
 
@@ -170,7 +178,7 @@ impl TaskEngine {
                 match (self.mode, self.phase) {
                     (_, TaskPhase::Paused) => (
                         "Paused · Interrupted".to_string(),
-                        "Your control — choose Resume to continue".to_string(),
+                        "Say “Gem, resume” or choose Resume".to_string(),
                     ),
                     (_, TaskPhase::Stopped) => (
                         "Stopped".to_string(),
@@ -256,6 +264,7 @@ impl TaskEngine {
             completed_steps: self.completed_steps,
             dev_mode: self.dev_mode,
             active_brief: self.brief.clone(),
+            session_approved: self.session_scope.is_some(),
             transcript: self.transcript.clone(),
             live_connected: false,
             live_connecting: false,
@@ -297,6 +306,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             engine.mode = mode;
 
             if leaving_do {
+                engine.session_scope = None;
                 let epoch = engine.bump_epoch(None);
                 engine.close_gate(true, &mut cmds);
                 if engine.pending_consent.take().is_some() {
@@ -381,6 +391,9 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 };
             } else {
                 engine.standby = true;
+                if engine.session_scope.take().is_some() && engine.brief.is_some() {
+                    engine.phase = TaskPhase::Ready;
+                }
                 let epoch = engine.bump_epoch(None);
                 engine.close_gate(true, &mut cmds);
                 if engine.pending_consent.take().is_some() {
@@ -409,51 +422,52 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             cmds.push(Command::PublishSnapshot);
         }
 
-        Event::StartTask { brief } => {
+        Event::StartTask { brief } | Event::ReviseTask { brief } => {
+            if engine.pending_consent.is_some() || engine.phase == TaskPhase::Paused {
+                return cmds;
+            }
+            let reuse = !engine.standby
+                && engine.mode == Mode::Do
+                && engine.permissions.accessibility
+                && (engine.gate_open || engine.phase == TaskPhase::Verified)
+                && engine
+                    .session_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.covers(&brief));
+            if !reuse {
+                engine.session_scope = None;
+            }
             engine.standby = false;
             engine.revision = brief.revision.max(engine.revision + 1);
-            let brief = TaskBrief {
+            if engine.brief.as_ref().map(|b| &b.task_id) != Some(&brief.task_id) {
+                engine.completed_steps = 0;
+                engine.seen_step_ids.clear();
+            }
+            engine.brief = Some(TaskBrief {
                 revision: engine.revision,
                 ..brief
-            };
-            engine.brief = Some(brief);
+            });
             engine.phase = TaskPhase::Ready;
             engine.last_interrupt = None;
-            engine.completed_steps = 0;
-            engine.seen_step_ids.clear();
-            let epoch = engine.bump_epoch(None);
-            engine.close_gate(false, &mut cmds);
-            if engine.pending_consent.take().is_some() {
-                cmds.push(Command::DismissConsent);
-            }
-            cmds.push(Command::CancelInFlight {
-                epoch,
-                flush_audio: false,
-            });
-            cmds.push(Command::PublishSnapshot);
-        }
-
-        Event::ReviseTask { brief } => {
-            engine.revision = brief.revision.max(engine.revision + 1);
-            let brief = TaskBrief {
-                revision: engine.revision,
-                ..brief
-            };
-            engine.brief = Some(brief);
-            engine.phase = TaskPhase::Ready;
             let epoch = engine.bump_epoch(None);
             engine.close_gate(true, &mut cmds);
-            if engine.pending_consent.take().is_some() {
-                cmds.push(Command::DismissConsent);
-            }
             cmds.push(Command::CancelInFlight {
                 epoch,
                 flush_audio: false,
             });
+            if reuse {
+                engine.phase = TaskPhase::Running;
+                engine.gate_open = true;
+                cmds.push(Command::OpenInputGate { epoch });
+            }
             cmds.push(Command::PublishSnapshot);
         }
 
-        Event::ApproveBrief { revision } => {
+        Event::ApproveBrief { revision } | Event::ApproveSession { revision } => {
+            let session = matches!(event, Event::ApproveSession { .. });
+            if session && engine.mode != Mode::Do {
+                return cmds;
+            }
             if engine.standby
                 || engine.phase != TaskPhase::Ready
                 || revision != engine.revision
@@ -469,6 +483,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 cmds.push(Command::PublishSnapshot);
                 return cmds;
             }
+            engine.session_scope = if session { engine.brief.clone() } else { None };
             let epoch = engine.bump_epoch(None);
             engine.phase = TaskPhase::Running;
             engine.last_interrupt = None;
@@ -681,6 +696,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             }
 
             if reason.is_hard_stop() {
+                engine.session_scope = None;
                 engine.standby = true;
                 engine.hold_started_session = false;
                 engine.brief = None;
@@ -700,12 +716,13 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
 
             cmds.push(Command::CancelInFlight {
                 epoch,
-                flush_audio: reason.is_hard_stop() || reason == InterruptReason::SpeechOnset,
+                flush_audio: reason.is_hard_stop() || reason == InterruptReason::PauseButton,
             });
             cmds.push(Command::PublishSnapshot);
         }
 
-        Event::Resume => {
+        Event::ResumeAt { epoch } if epoch != engine.epoch => return cmds,
+        Event::Resume | Event::ResumeAt { .. } => {
             // Stopped runs cannot be resumed; they require a fresh brief/approval.
             if engine.standby || engine.phase != TaskPhase::Paused {
                 return cmds;
@@ -781,6 +798,9 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
         Event::UpdatePermissions(perms) => {
             let lost_ax = engine.permissions.accessibility && !perms.accessibility;
             engine.permissions = perms;
+            if lost_ax {
+                engine.session_scope = None;
+            }
             if lost_ax && engine.mode == Mode::Do && engine.phase == TaskPhase::Running {
                 return reduce(
                     engine,
@@ -1010,6 +1030,111 @@ mod tests {
 
     fn has_dispatch(cmds: &[Command]) -> bool {
         cmds.iter().any(|c| matches!(c, Command::DispatchAction(_)))
+    }
+
+    #[test]
+    fn delayed_voice_resume_cannot_undo_a_new_takeover() {
+        let mut e = armed_engine();
+        let pause = || Event::Interrupt {
+            reason: InterruptReason::PhysicalMouse,
+            latch_epoch: None,
+        };
+        reduce(&mut e, pause());
+        let old = e.epoch;
+        reduce(&mut e, pause());
+        reduce(&mut e, Event::ResumeAt { epoch: old });
+        assert!(!e.gate_open);
+        let epoch = e.epoch;
+        reduce(&mut e, Event::ResumeAt { epoch });
+        assert!(e.gate_open);
+    }
+
+    fn session_engine() -> TaskEngine {
+        let mut e = armed_engine();
+        reduce(
+            &mut e,
+            Event::StartTask {
+                brief: sample_brief(2),
+            },
+        );
+        reduce(&mut e, Event::ApproveSession { revision: 2 });
+        assert!(e.snapshot().session_approved && e.gate_open);
+        e
+    }
+
+    #[test]
+    fn session_reuses_routine_scope_but_never_sensitive_consent() {
+        for effect in [EffectKind::Send, EffectKind::Pay, EffectKind::Delete] {
+            let mut e = session_engine();
+            let mut next = sample_brief(3);
+            next.allowed_apps = vec!["Safari".into()];
+            next.goal = "Inspect another page".into();
+            let cmds = reduce(&mut e, Event::StartTask { brief: next });
+            assert!(cmds.contains(&Command::OpenInputGate { epoch: e.epoch }));
+            let proposal = sample_proposal(e.revision, e.epoch, "review", effect);
+            let cmds = reduce(
+                &mut e,
+                Event::SubmitProposal {
+                    proposal,
+                    now_ms: 1,
+                    target_context: "Safari".into(),
+                },
+            );
+            assert!(!has_dispatch(&cmds));
+            assert!(e.pending_consent.is_some() && !e.gate_open);
+            reduce(
+                &mut e,
+                Event::ReviseTask {
+                    brief: sample_brief(4),
+                },
+            );
+            assert!(e.pending_consent.is_some() && !e.gate_open);
+        }
+    }
+
+    #[test]
+    fn session_cannot_widen_scope_or_cross_standby_pause_or_stop() {
+        for change in 0..3 {
+            let mut e = session_engine();
+            let mut next = sample_brief(3);
+            match change {
+                0 => next.allowed_apps.push("Mail".into()),
+                1 => next.allowed_apps.clear(),
+                _ => next.prohibited.clear(),
+            }
+            reduce(&mut e, Event::ReviseTask { brief: next });
+            assert_eq!(e.phase, TaskPhase::Ready);
+            assert!(!e.snapshot().session_approved && !e.gate_open);
+        }
+        let mut e = session_engine();
+        reduce(
+            &mut e,
+            Event::Interrupt {
+                reason: InterruptReason::PauseButton,
+                latch_epoch: None,
+            },
+        );
+        reduce(
+            &mut e,
+            Event::ReviseTask {
+                brief: sample_brief(3),
+            },
+        );
+        assert_eq!(e.phase, TaskPhase::Paused);
+        assert!(!e.gate_open);
+        reduce(&mut e, Event::EnterStandby);
+        reduce(&mut e, Event::Wake);
+        reduce(&mut e, Event::Resume);
+        assert!(!e.snapshot().session_approved && !e.gate_open);
+        let mut e = session_engine();
+        reduce(
+            &mut e,
+            Event::Interrupt {
+                reason: InterruptReason::StopButton,
+                latch_epoch: None,
+            },
+        );
+        assert!(!e.snapshot().session_approved && !e.gate_open);
     }
 
     #[test]

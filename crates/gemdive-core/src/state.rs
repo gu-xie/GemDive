@@ -73,7 +73,6 @@ pub enum InterruptReason {
     StopPhrase,
     PhysicalMouse,
     PhysicalKey,
-    SpeechOnset,
     PauseButton,
     TargetShifted,
     VerificationFailed,
@@ -92,7 +91,6 @@ impl InterruptReason {
         match self {
             Self::PhysicalMouse => "Paused · Your mouse",
             Self::PhysicalKey => "Paused · Your keyboard",
-            Self::SpeechOnset => "Paused · Listening",
             Self::VerificationFailed => "Paused · Check the action result",
             Self::TargetShifted => "Paused · Target moved",
             Self::PermissionLost => "Paused · Permission lost",
@@ -176,6 +174,25 @@ pub struct TaskBrief {
     pub allowed_apps: Vec<String>,
     pub prohibited: Vec<String>,
     pub success_check: String,
+}
+
+impl TaskBrief {
+    pub fn allows_app(&self, name: &str) -> bool {
+        self.allowed_apps.is_empty()
+            || self
+                .allowed_apps
+                .iter()
+                .any(|app| app.trim().eq_ignore_ascii_case(name.trim()))
+    }
+
+    pub fn covers(&self, next: &Self) -> bool {
+        (self.allowed_apps.is_empty() || !next.allowed_apps.is_empty())
+            && next.allowed_apps.iter().all(|app| self.allows_app(app))
+            && self
+                .prohibited
+                .iter()
+                .all(|rule| next.prohibited.contains(rule))
+    }
 }
 
 /// Six visual states defined in `docs/brand-mockups.html`.
@@ -285,6 +302,7 @@ pub struct TaskSnapshot {
     pub completed_steps: usize,
     pub dev_mode: bool,
     pub active_brief: Option<TaskBrief>,
+    pub session_approved: bool,
     pub transcript: Option<String>,
     pub live_connected: bool,
     pub live_connecting: bool,

@@ -64,8 +64,9 @@ impl Default for LiveConfig {
 }
 
 pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
-    "You are GemDive, a voice-controlled desktop assistant running locally on macOS. \
-     Be concise and conversational. Never claim an action succeeded until Rust reports \
+    "Your name is Gem. Respond to Gem and introduce yourself as Gem. You are the voice assistant in GemDive on macOS. \
+     Use the fewest words possible. Default to one sentence under ten words. Skip filler, recaps, step narration and follow-up offers. Give details only on request. \
+     The app handles explicit spoken approval, pause, resume and stop. Never speak approval phrases for the user or treat ordinary speech as a pause. Use request_step for routine steps in an approved task. Do not re-propose it for each step. Never claim an action succeeded until Rust reports \
      a verified result. Ask about missing or consequential choices one at a time.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +92,7 @@ pub enum LiveInbound {
         pcm24k_le: Vec<u8>,
     },
     Interrupted,
+    UserSpeechStarted,
     UserTranscript {
         text: String,
         is_final: bool,
@@ -191,15 +193,6 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
             "description": "Read the current verified task status and mode.",
             "parameters": { "type": "object", "properties": {} }
         }),
-        json!({
-            "type": "function",
-            "name": "request_pause",
-            "description": "Pause further desktop actions while keeping the conversation open.",
-            "parameters": {
-                "type": "object",
-                "properties": { "reason": { "type": "string" } }
-            }
-        }),
     ]
 }
 
@@ -291,6 +284,39 @@ pub fn encode_outbound(ev: &LiveOutbound) -> Option<Value> {
     }
 }
 
+/// Interim hypotheses replace one another. Only committed fragments become
+/// part of the next caption. Commands use the complete user utterance.
+#[derive(Default)]
+pub struct TranscriptState {
+    source: String,
+    committed: String,
+}
+
+impl TranscriptState {
+    fn caption(&mut self, text: &str, interim: bool, done: bool) -> String {
+        if done {
+            let previous = std::mem::take(&mut self.committed);
+            return if text.is_empty() {
+                previous
+            } else {
+                text.to_owned()
+            };
+        }
+        if interim {
+            return format!("{}{text}", self.committed);
+        }
+        self.committed.push_str(text);
+        // Long-running streams without stop events must remain bounded.
+        if self.committed.len() > 2048 {
+            let start = self
+                .committed
+                .ceil_char_boundary(self.committed.len() - 1536);
+            self.committed.drain(..start);
+        }
+        self.committed.clone()
+    }
+}
+
 /// Parses an inbound JSON frame from the Live Interactions WebSocket without
 /// cross-event transcript tracking (defaults unknown transcript sources to model).
 pub fn parse_inbound(raw: &str) -> Option<LiveInbound> {
@@ -302,7 +328,7 @@ pub fn parse_inbound(raw: &str) -> Option<LiveInbound> {
 /// `output.transcript.start` / `.delta` / `.stop` events.
 pub fn parse_inbound_with_sources(
     raw: &str,
-    transcript_sources: &mut HashMap<String, String>,
+    transcript_sources: &mut HashMap<String, TranscriptState>,
 ) -> Option<LiveInbound> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let kind = v
@@ -333,19 +359,40 @@ pub fn parse_inbound_with_sources(
                     .and_then(Value::as_str)
                     .unwrap_or("model")
                     .to_string();
-                transcript_sources.insert(tid.to_string(), src);
+                let user = src == "user";
+                transcript_sources.insert(
+                    tid.to_string(),
+                    TranscriptState {
+                        source: src,
+                        ..Default::default()
+                    },
+                );
+                if user {
+                    return Some(LiveInbound::UserSpeechStarted);
+                }
             }
             None
         }
         "output.transcript.stop" => {
             if let Some(tid) = v.get("transcript_id").and_then(Value::as_str) {
-                transcript_sources.remove(tid);
+                if let Some(state) = transcript_sources.remove(tid) {
+                    if state.source == "user" && !state.committed.is_empty() {
+                        return Some(LiveInbound::UserTranscript {
+                            text: state.committed,
+                            is_final: true,
+                        });
+                    }
+                }
             }
             None
         }
         "output.transcript.delta" | "output.transcript.done" => {
-            let text = v.get("text").or_else(|| v.get("delta")).and_then(Value::as_str)?;
-            if text.is_empty() {
+            let text = v
+                .get("text")
+                .or_else(|| v.get("delta"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if text.is_empty() && !kind.ends_with(".done") {
                 return None;
             }
             let is_interim = v
@@ -353,32 +400,47 @@ pub fn parse_inbound_with_sources(
                 .and_then(Value::as_str)
                 .is_some_and(|t| t == "interim");
             let is_final = kind.ends_with(".done") || !is_interim;
-            let source = v
-                .get("source")
+            let fallback = if v.get("source").and_then(Value::as_str) == Some("user") {
+                "user"
+            } else {
+                "model"
+            };
+            let tid = v
+                .get("transcript_id")
                 .and_then(Value::as_str)
-                .or_else(|| {
-                    v.get("transcript_id")
-                        .and_then(Value::as_str)
-                        .and_then(|tid| transcript_sources.get(tid).map(String::as_str))
-                })
-                .unwrap_or("model");
-            if source == "user" {
+                .unwrap_or(fallback);
+            let state = transcript_sources.entry(tid.into()).or_default();
+            if let Some(source) = v.get("source").and_then(Value::as_str) {
+                state.source = source.to_owned();
+            }
+            let done = kind.ends_with(".done");
+            let caption = state.caption(text, is_interim, done);
+            let user = state.source == "user";
+            if done {
+                transcript_sources.remove(tid);
+            }
+            if user {
                 Some(LiveInbound::UserTranscript {
-                    text: text.to_string(),
-                    is_final,
+                    text: caption,
+                    is_final: done,
                 })
             } else {
                 Some(LiveInbound::ModelTranscript {
-                    text: text.to_string(),
+                    text: caption,
                     is_final,
                 })
             }
         }
         "input.transcript.delta" | "input.transcript.done" => {
             let text = v.get("text").or_else(|| v.get("delta")).and_then(Value::as_str)?;
+            let done = kind.ends_with(".done");
+            let caption = transcript_sources
+                .entry("input".into())
+                .or_default()
+                .caption(text, false, done);
             Some(LiveInbound::UserTranscript {
-                text: text.to_string(),
-                is_final: kind.ends_with(".done"),
+                text: caption,
+                is_final: done,
             })
         }
         "function_call" | "tool.call" => {
@@ -850,6 +912,79 @@ mod tests {
     }
 
     #[test]
+    fn captions_keep_speakers_separate_and_replace_interim_words() {
+        let mut sources = HashMap::new();
+        let mut event = |id: &str, source: &str, text: &str, phase: &str| {
+            parse_inbound_with_sources(
+                &json!({
+                    "event_type":"output.transcript.delta", "transcript_id":id,
+                    "source":source, "text":text, "transcription_type":phase
+                })
+                .to_string(),
+                &mut sources,
+            )
+            .unwrap()
+        };
+        event("a", "model", "Hello", "final");
+        event("a", "model", " world", "interim");
+        event("b", "user", "Please", "final");
+        event("a", "model", ", I’m", "final");
+        assert_eq!(
+            event("a", "model", " Gem.", "final"),
+            LiveInbound::ModelTranscript {
+                text: "Hello, I’m Gem.".into(),
+                is_final: true
+            }
+        );
+        assert_eq!(
+            event("b", "user", " stop", "final"),
+            LiveInbound::UserTranscript {
+                text: "Please stop".into(),
+                is_final: false
+            }
+        );
+        assert_eq!(
+            event("c", "model", "Next", "final"),
+            LiveInbound::ModelTranscript {
+                text: "Next".into(),
+                is_final: true
+            }
+        );
+    }
+
+    #[test]
+    fn isolated_pause_fragment_is_not_a_command_mid_sentence() {
+        let mut sources = HashMap::new();
+        for text in ["Don’t", " pause", " yet."] {
+            let event = parse_inbound_with_sources(
+                &json!({
+                    "event_type":"output.transcript.delta","transcript_id":"u","source":"user",
+                    "text":text,"transcription_type":"final"
+                })
+                .to_string(),
+                &mut sources,
+            );
+            assert!(matches!(
+                event,
+                Some(LiveInbound::UserTranscript {
+                    is_final: false,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            parse_inbound_with_sources(
+                r#"{"event_type":"output.transcript.stop","transcript_id":"u"}"#,
+                &mut sources
+            ),
+            Some(LiveInbound::UserTranscript {
+                text: "Don’t pause yet.".into(),
+                is_final: true
+            })
+        );
+    }
+
+    #[test]
     fn live_model_deserializes_hyphenated_and_aliases() {
         assert_eq!(
             serde_json::from_str::<LiveModel>("\"duplex-1\"").unwrap(),
@@ -893,7 +1028,8 @@ mod tests {
         );
         assert_eq!(payload["generation_config"]["thinking_level"], "medium");
         let tools = payload["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 5);
+        assert!(tools.iter().all(|t| t["name"] != "request_pause"));
         assert!(tools.iter().all(|t| t["type"] == "function"));
     }
 
@@ -943,7 +1079,7 @@ mod tests {
                 .to_string(),
                 &mut sources,
             ),
-            None
+            Some(LiveInbound::UserSpeechStarted)
         );
         assert_eq!(
             parse_inbound_with_sources(
@@ -958,7 +1094,7 @@ mod tests {
             ),
             Some(LiveInbound::UserTranscript {
                 text: "hello".into(),
-                is_final: true
+                is_final: false
             })
         );
 

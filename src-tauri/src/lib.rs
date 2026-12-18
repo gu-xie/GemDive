@@ -455,6 +455,27 @@ impl CommandHandler for ShellHandler {
                 handle.interrupt_now(InterruptReason::VerificationFailed);
                 return;
             }
+            #[cfg(target_os = "macos")]
+            {
+                let snap = handle.snapshot();
+                if snap.session_approved {
+                    if let Some(brief) = snap.active_brief.filter(|b| !b.allowed_apps.is_empty()) {
+                        let allowed = objc2_app_kit::NSWorkspace::sharedWorkspace()
+                            .frontmostApplication()
+                            .is_some_and(|app| {
+                                app.localizedName()
+                                    .is_some_and(|name| brief.allows_app(&name.to_string()))
+                                    || app
+                                        .bundleIdentifier()
+                                        .is_some_and(|id| brief.allows_app(&id.to_string()))
+                            });
+                        if !allowed {
+                            handle.interrupt_now(InterruptReason::FocusLost);
+                            return;
+                        }
+                    }
+                }
+            }
             // Actuate strictly once — never blind retry.
             match driver.execute(epoch, &proposal.action) {
                 Ok(()) => {
@@ -825,8 +846,14 @@ fn stop_run(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn approve_brief(state: State<'_, AppState>, revision: u64) {
-    state.handle.send(Event::ApproveBrief { revision });
+fn approve_brief(state: State<'_, AppState>, revision: u64, session: Option<bool>) {
+    if session == Some(true) {
+        if state.live.status().connected {
+            state.handle.send(Event::ApproveSession { revision });
+        }
+    } else {
+        state.handle.send(Event::ApproveBrief { revision });
+    }
 }
 
 const DOCK_WIDTH: f64 = 680.0;
@@ -1837,6 +1864,10 @@ fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, S
             let snap = state.handle.snapshot();
             if snap.mode != Mode::Do || !snap.gate_open {
                 return Err("Switch to Do mode and approve a task before opening apps".into());
+            }
+            if snap.session_approved && !snap.active_brief.is_some_and(|b| b.allows_app(&app_name))
+            {
+                return Err("This app is outside the approved session scope".into());
             }
             if !app_name.chars().all(|c| c.is_alphanumeric() || c == ' ') {
                 return Err("Invalid application name".into());

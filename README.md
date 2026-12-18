@@ -19,6 +19,20 @@
 
 ---
 
+## Voice controls
+
+Start a Do session and tell Gem what to do. Say a command on its own, optionally starting with “Gem”.
+
+| Say | Effect |
+| --- | --- |
+| “I approve” | Approve the plan on screen once. |
+| “Approve for this session” | Allow routine follow-up plans within the approved app scope and restrictions. Stop the session to revoke access. |
+| “Pause” or “Resume” | Pause or continue the current task. Ordinary conversation leaves it running. |
+| “Approve send” | Confirm the specific send request on screen. |
+| “Stop” | End the session. |
+
+Voice controls depend on a completed Live transcript and do not authenticate the speaker. Press Esc to stop immediately. Payments and deletions always require a click or key.
+
 ## Architecture at a glance
 
 GemDive separates continuous conversation, fast verification, deep reasoning, and physical desktop control so you can interrupt or redirect any task immediately:

@@ -396,7 +396,7 @@ testLiveBtn.addEventListener("click", async () => {
     setFeedback(
       readyFeedback,
       "ok",
-      "Gemini returned a greeting. If you didn’t hear it, check your Mac’s audio output.",
+      "Gem said hello. If you didn’t hear it, check your Mac’s audio output.",
     );
   } catch (err) {
     setFeedback(readyFeedback, "err", `Live test failed: ${String(err)}`);
