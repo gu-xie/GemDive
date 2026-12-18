@@ -399,3 +399,23 @@ body {
   -webkit-user-select: text;
   user-select: text;
 }
+
+.voice-tip {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid var(--gd-dock-border);
+  border-radius: 999px;
+  background: var(--gd-dock-bg);
+  color: var(--gd-dock-ink);
+  font-size: 13px;
+  white-space: pre;
+}
+
+.voice-tip strong {
+  color: var(--gd-accent);
+  font-size: 12px;
+}

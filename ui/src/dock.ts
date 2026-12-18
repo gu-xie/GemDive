@@ -5,6 +5,9 @@ import type { Mode, TaskSnapshot } from "./types";
 const wave = document.getElementById("wave")!;
 const modeTitle = document.getElementById("modeTitle")!;
 const captions = document.getElementById("captions")!;
+const voiceTip = document.getElementById("voiceTip")!;
+const voiceExamples = document.getElementById("voiceExamples")!;
+const planTip = document.getElementById("planTip")!;
 const modeSub = document.getElementById("modeSub")!;
 const pauseBtn = document.getElementById("pauseBtn") as HTMLButtonElement;
 const actionBtn = document.getElementById("actionBtn") as HTMLButtonElement;
@@ -34,6 +37,7 @@ let lastRequestedHeight = 86;
 function syncDockHeight(showBrief: boolean): void {
   let target = 86;
   if (!captions.hidden) target += 92;
+  if (!voiceTip.hidden) target += 38;
   if (expanded) target += 48;
   if (showBrief) target += 198;
   if (target !== lastRequestedHeight) {
@@ -51,6 +55,19 @@ async function setExpanded(next: boolean): Promise<void> {
   syncDockHeight(showBrief);
   if (next) {
     typedInput.focus();
+  }
+}
+
+// Keep suggestions stable while transcript fragments arrive. The plan card and
+// consent sheet provide their own instructions during review.
+function voiceExamplesFor(snap: TaskSnapshot): string {
+  if (snap.pendingConsent || snap.phase === "ready" || snap.phase === "stopped") return "";
+  if (snap.phase === "paused") return "“Resume”  ·  “Keep going”  ·  “Stop”";
+  if (snap.phase === "running") return "“Pause”  ·  “Hold on”  ·  “Stop”";
+  switch (snap.mode) {
+    case "talk": return "“Help me brainstorm”  ·  “Keep it short”  ·  “Stop”";
+    case "watch": return "“What’s on my screen?”  ·  “Where do I click?”  ·  “Stop”";
+    case "do": return "“Open Safari”  ·  “Find the search box”  ·  “Stop”";
   }
 }
 
@@ -83,6 +100,13 @@ function render(snap: TaskSnapshot): void {
     modeSub.textContent = "Session approved · Stop to revoke";
   }
   modeSub.title = modeSub.textContent ?? "";
+
+  const canSpeak = !snap.standby && snap.liveConnected && !snap.liveConnecting &&
+    snap.apiKeyConfigured && snap.permissions.microphone;
+  const examples = canSpeak ? voiceExamplesFor(snap) : "";
+  voiceTip.hidden = !examples;
+  if (voiceExamples.textContent !== examples) voiceExamples.textContent = examples;
+  planTip.hidden = !canSpeak;
 
   const caption = !snap.standby && snap.liveConnected && !isReady ? snap.transcript : null;
   captions.hidden = !caption;
