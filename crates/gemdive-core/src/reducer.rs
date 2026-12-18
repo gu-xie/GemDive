@@ -78,6 +78,9 @@ pub enum Event {
     },
     UpdatePermissions(PermissionsState),
     SetTranscript(Option<String>),
+    /// Silently records the latest cursor coordinate so subsequent snapshots
+    /// and pause pills stay aligned with the smoothly glided overlay cursor.
+    SyncCursor(Point),
     RefreshSnapshot,
     /// Dev-only visual preview trigger for cycling the 6 mockup overlay states.
     SetOverlayPreview(OverlayVisualState),
@@ -284,7 +287,10 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
     // "Accessibility required" do not flash and disappear.
     if !matches!(
         event,
-        Event::RefreshSnapshot | Event::UpdatePermissions(_) | Event::SetTranscript(_)
+        Event::RefreshSnapshot
+            | Event::UpdatePermissions(_)
+            | Event::SetTranscript(_)
+            | Event::SyncCursor(_)
     ) {
         engine.status_override = None;
     }
@@ -458,6 +464,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             if reuse {
                 engine.phase = TaskPhase::Running;
                 engine.gate_open = true;
+                engine.overlay = do_active_overlay(&engine.overlay);
                 cmds.push(Command::OpenInputGate { epoch });
             }
             cmds.push(Command::PublishSnapshot);
@@ -489,6 +496,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             engine.last_interrupt = None;
             if engine.mode == Mode::Do {
                 engine.gate_open = true;
+                engine.overlay = do_active_overlay(&engine.overlay);
                 cmds.push(Command::OpenInputGate { epoch });
             }
             cmds.push(Command::PublishSnapshot);
@@ -555,6 +563,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     crop_data_url: None,
                 };
                 engine.pending_consent = Some(req.clone());
+                engine.overlay.cursor_visible = false;
                 // Suspend the input gate (without bumping epoch) so moving the
                 // mouse or pressing Tab/Enter to approve the consent sheet does
                 // not trigger `TakeoverMonitor` and dismiss it.
@@ -670,6 +679,9 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             engine.completed_steps += 1;
             engine.overlay.target_ring = None;
             engine.overlay.typing_caret = None;
+            if engine.mode == Mode::Do && engine.gate_open {
+                engine.overlay.cursor_visible = true;
+            }
             cmds.push(Command::PublishSnapshot);
         }
 
@@ -790,6 +802,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             };
             if engine.mode == Mode::Do {
                 engine.gate_open = true;
+                engine.overlay = do_active_overlay(&engine.overlay);
                 cmds.push(Command::OpenInputGate { epoch });
             }
             cmds.push(Command::PublishSnapshot);
@@ -816,6 +829,11 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
         Event::SetTranscript(text) => {
             engine.transcript = text;
             cmds.push(Command::PublishSnapshot);
+        }
+
+        Event::SyncCursor(pt) => {
+            engine.overlay.x = pt.x;
+            engine.overlay.y = pt.y;
         }
 
         Event::RefreshSnapshot => {
@@ -923,14 +941,18 @@ fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
                 typing_caret: Some(pt),
             };
         }
-        ActionKind::Move { to }
-        | ActionKind::Click { at: to }
-        | ActionKind::DoubleClick { at: to } => {
+        ActionKind::Move { .. }
+        | ActionKind::Click { .. }
+        | ActionKind::DoubleClick { .. } => {
+            // Keep the current cursor coordinate here; `on_dispatch` streams
+            // the interpolated glide from the live OS cursor to the target so
+            // the overlay arrow does not teleport ahead during pre-checks.
+            let (x, y) = fallback_coord(engine.overlay.x, engine.overlay.y);
             engine.overlay = OverlayState {
                 visual: OverlayVisualState::Preview,
                 cursor_visible: true,
-                x: to.x,
-                y: to.y,
+                x,
+                y,
                 origin_x: engine.overlay.origin_x,
                 origin_y: engine.overlay.origin_y,
                 pill: Some(proposal.label.clone()),
@@ -943,6 +965,22 @@ fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
             engine.overlay.pill = Some(proposal.label.clone());
             engine.overlay.pill_tone = PillTone::Cobalt;
         }
+    }
+}
+
+fn do_active_overlay(prev: &OverlayState) -> OverlayState {
+    let (x, y) = fallback_coord(prev.x, prev.y);
+    OverlayState {
+        visual: OverlayVisualState::Preview,
+        cursor_visible: true,
+        x,
+        y,
+        origin_x: prev.origin_x,
+        origin_y: prev.origin_y,
+        pill: Some("Do · Active".into()),
+        pill_tone: PillTone::Cobalt,
+        target_ring: None,
+        typing_caret: None,
     }
 }
 

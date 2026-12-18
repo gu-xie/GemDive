@@ -132,7 +132,11 @@ pub enum ActionKind {
     DoubleClick { at: Point },
     Scroll { dx: i32, dy: i32 },
     TypeText { text: String },
-    KeyChord { key: String, modifiers: Vec<String> },
+    KeyChord {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
     Wait { ms: u64 },
 }
 
