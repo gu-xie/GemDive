@@ -79,6 +79,10 @@ impl MemoryStore {
                  input_tokens INTEGER NOT NULL,
                  output_tokens INTEGER NOT NULL,
                  recorded_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
              );",
         )?;
         Ok(Self {
@@ -175,6 +179,26 @@ impl MemoryStore {
         Ok(())
     }
 
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<(), MemoryError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_all(&self) -> Result<(), MemoryError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch("DELETE FROM task_checkpoints; DELETE FROM usage_ledger;")?;
@@ -232,8 +256,12 @@ mod tests {
             }
         );
 
+        store.set_setting("onboarding_dismissed", "1").unwrap();
+        assert_eq!(store.get_setting("onboarding_dismissed").as_deref(), Some("1"));
         store.clear_all().unwrap();
         assert!(store.list_checkpoints(10).unwrap().is_empty());
         assert_eq!(store.usage_totals().unwrap(), UsageTotals::default());
+        // Settings survive history clear.
+        assert_eq!(store.get_setting("onboarding_dismissed").as_deref(), Some("1"));
     }
 }

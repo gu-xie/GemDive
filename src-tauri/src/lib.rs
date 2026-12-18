@@ -19,8 +19,8 @@ use gemdive_core::guard::{
 use gemdive_core::{
     parse_local_command, ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind,
     EngineStatus, Event, InterruptReason, LocalCommand, MemoryStore, Mode, OverlayVisualState,
-    Proposal, StopLatch, TaskBrief, TaskCheckpoint, TaskController, TaskHandle, TaskSnapshot,
-    UsageEntry, UsageTotals,
+    Proposal, StopLatch, TaskBrief, TaskCheckpoint, TaskController, TaskHandle, TaskPhase,
+    TaskSnapshot, UsageEntry, UsageTotals,
 };
 use gemdive_gemini::decision::{
     rank_candidates, CandidateControl, CandidateSet, Verdict, DEFAULT_BLOCKED_THRESHOLD,
@@ -232,6 +232,20 @@ impl CommandHandler for ShellHandler {
                 &state.overlay_origin,
             );
         }
+        if let Some(tray) = self.app.tray_by_id("gemdive-tray") {
+            let label = if enriched.standby {
+                "GemDive · Standby"
+            } else if enriched.phase == TaskPhase::Paused {
+                "GemDive · Paused"
+            } else {
+                match enriched.mode {
+                    Mode::Talk => "GemDive · Talk",
+                    Mode::Watch => "GemDive · Watch",
+                    Mode::Do => "GemDive · Do",
+                }
+            };
+            let _ = tray.set_tooltip(Some(label));
+        }
         let _ = self.app.emit(SNAPSHOT_EVENT, &enriched);
     }
 }
@@ -277,6 +291,18 @@ fn try_start_monitor(
     let cb_acp_ui = Arc::clone(acp_ui);
     match TakeoverMonitor::start(latch, move |ev| match ev {
         MonitorEvent::Interrupt { reason, epoch } => {
+            if reason == InterruptReason::Escape {
+                let snap = cb_handle.snapshot();
+                let acp_active = cb_acp_ui.lock().is_ok_and(|u| u.running);
+                let active_task = !snap.standby
+                    && matches!(
+                        snap.phase,
+                        TaskPhase::Running | TaskPhase::Paused | TaskPhase::Ready
+                    );
+                if !active_task && snap.pending_consent.is_none() && !acp_active {
+                    return;
+                }
+            }
             cb_handle.send(Event::Interrupt {
                 reason,
                 latch_epoch: Some(epoch),
@@ -320,8 +346,10 @@ fn enrich_snapshot(
     }
     let ls = live.status();
     snap.live_connected = ls.connected;
+    snap.live_connecting = ls.connecting;
     snap.live_model = ls.model.clone();
     snap.live_error = ls.error;
+    snap.api_key_configured = keychain::has_api_key();
     if let Some(card) = snap.engines.iter_mut().find(|e| e.id == "duplex-1") {
         if ls.connected {
             card.status = EngineStatus::Active;
@@ -421,6 +449,12 @@ fn toggle_standby(state: State<'_, AppState>) {
     let was_standby = state.handle.snapshot().standby;
     state.handle.send(Event::ToggleStandby);
     maybe_autoconnect_live(state.live.clone(), state.handle.clone(), !was_standby);
+}
+
+#[tauri::command]
+fn pause_run(state: State<'_, AppState>) {
+    state.handle.interrupt_now(InterruptReason::PauseButton);
+    state.live.flush_audio();
 }
 
 #[tauri::command]
@@ -589,7 +623,8 @@ fn open_onboarding(app: AppHandle) {
 }
 
 #[tauri::command]
-fn hide_onboarding(app: AppHandle) {
+fn hide_onboarding(app: AppHandle, state: State<'_, AppState>) {
+    let _ = state.memory.set_setting("onboarding_dismissed", "1");
     if let Some(win) = app.get_webview_window("onboarding") {
         let _ = win.hide();
     }
@@ -691,14 +726,17 @@ async fn verify_api_key(key: Option<String>) -> VerifyKeyResult {
 }
 
 #[tauri::command]
-fn save_api_key(key: String) -> Result<ApiKeyStatus, String> {
+fn save_api_key(state: State<'_, AppState>, key: String) -> Result<ApiKeyStatus, String> {
     keychain::save_api_key(&key)?;
+    state.handle.send(Event::RefreshSnapshot);
     Ok(keychain::api_key_status())
 }
 
 #[tauri::command]
-fn delete_api_key() -> Result<(), String> {
-    keychain::delete_api_key()
+fn delete_api_key(state: State<'_, AppState>) -> Result<(), String> {
+    keychain::delete_api_key()?;
+    state.handle.send(Event::RefreshSnapshot);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1046,8 +1084,8 @@ fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, S
         }
         LocalCommand::OpenApp(app_name) => {
             let snap = state.handle.snapshot();
-            if snap.mode != Mode::Do {
-                return Err("Switch to Do mode to open apps".into());
+            if snap.mode != Mode::Do || !snap.gate_open {
+                return Err("Switch to Do mode and approve a task before opening apps".into());
             }
             if !app_name.chars().all(|c| c.is_alphanumeric() || c == ' ') {
                 return Err("Invalid application name".into());
@@ -1067,6 +1105,11 @@ fn run_local_command(state: State<'_, AppState>, text: String) -> Result<bool, S
             effect,
         } => {
             let snap = state.handle.snapshot();
+            if snap.mode != Mode::Do || !snap.gate_open {
+                return Err(format!(
+                    "Switch to Do mode and approve a task before running “{label}”"
+                ));
+            }
             state.handle.send(Event::SubmitProposal {
                 proposal: Proposal {
                     task_id: format!("local-{}", snap.revision),
@@ -1376,6 +1419,9 @@ fn build_windows(
             let _ = onboard_ref.hide();
         }
     });
+    if show_onboarding {
+        let _ = onboarding.set_focus();
+    }
 
     Ok(())
 }
@@ -1506,6 +1552,8 @@ pub fn run() {
                     && !is_secure_event_input_enabled()
             });
 
+            let dismissed = memory.get_setting("onboarding_dismissed").as_deref() == Some("1");
+            let has_key = keychain::has_api_key();
             let acp_available = is_agy_installed();
             let overlay_origin = Arc::new(Mutex::new((0.0, 0.0)));
             app.manage(AppState {
@@ -1522,10 +1570,9 @@ pub fn run() {
                 overlay_origin: Arc::clone(&overlay_origin),
             });
 
-            let needs_onboarding = !keychain::has_api_key()
-                || !perms.accessibility
-                || !perms.screen_recording
-                || !perms.microphone;
+            let needs_onboarding = !has_key
+                || (!dismissed
+                    && (!perms.accessibility || !perms.screen_recording || !perms.microphone));
             build_windows(app.handle(), needs_onboarding, overlay_origin)?;
             setup_tray(app.handle())?;
             Ok(())
@@ -1534,6 +1581,7 @@ pub fn run() {
             get_snapshot,
             set_mode,
             toggle_standby,
+            pause_run,
             stop_run,
             approve_brief,
             set_dock_height,

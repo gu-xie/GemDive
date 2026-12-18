@@ -9,7 +9,7 @@ brandLogo.src = brandWhite;
 const enginesEl = document.getElementById("engines")!;
 const permAx = document.getElementById("permAx") as HTMLButtonElement;
 const permScreen = document.getElementById("permScreen") as HTMLButtonElement;
-const permMic = document.getElementById("permMic")!;
+const permMic = document.getElementById("permMic") as HTMLButtonElement;
 const liveLabel = document.getElementById("liveLabel")!;
 const liveToggleBtn = document.getElementById("liveToggleBtn") as HTMLButtonElement;
 const hydrogenForm = document.getElementById("hydrogenForm") as HTMLFormElement;
@@ -27,6 +27,12 @@ const modeButtons = Array.from(
 );
 
 let isConnected = false;
+let confirmClearTimer: number | null = null;
+
+function setToolStatus(text: string): void {
+  toolStatus.textContent = text;
+  toolStatus.title = text;
+}
 
 async function refreshUsage(): Promise<void> {
   try {
@@ -45,10 +51,19 @@ function render(snap: TaskSnapshot): void {
 
   liveLabel.textContent = snap.liveConnected
     ? `Live · ${snap.liveModel === "gemini-live-1" ? "Live 1" : "Duplex 1"}`
-    : snap.liveError
-      ? `Live · Error`
-      : "Live · Offline";
-  liveToggleBtn.textContent = snap.liveConnected ? "Disconnect" : "Connect";
+    : snap.liveConnecting
+      ? "Live · Connecting…"
+      : !snap.apiKeyConfigured
+        ? "Live · No API key"
+        : snap.liveError
+          ? "Live · Error"
+          : "Live · Offline";
+  liveToggleBtn.disabled = snap.liveConnecting;
+  liveToggleBtn.textContent = snap.liveConnected
+    ? "Disconnect"
+    : snap.liveConnecting
+      ? "Connecting…"
+      : "Connect";
   liveToggleBtn.classList.toggle("connected", snap.liveConnected);
 
   enginesEl.replaceChildren(
@@ -71,15 +86,14 @@ function render(snap: TaskSnapshot): void {
   permAx.classList.toggle("ok", snap.permissions.accessibility);
   permScreen.textContent = snap.permissions.screenRecording ? "Granted" : "Grant";
   permScreen.classList.toggle("ok", snap.permissions.screenRecording);
-  permMic.textContent = snap.permissions.microphone ? "Granted" : "Not set";
+  permMic.textContent = snap.permissions.microphone ? "Granted" : "Grant";
   permMic.classList.toggle("ok", snap.permissions.microphone);
   acpCancelBtn.hidden = !snap.acpRunning;
   if (snap.acpStatusText && snap.acpRunning) {
-    toolStatus.textContent = `ACP: ${snap.acpStatusText}`;
+    setToolStatus(`ACP: ${snap.acpStatusText}`);
   }
 
   devPanel.hidden = !snap.devMode;
-  void refreshUsage();
 }
 
 for (const btn of modeButtons) {
@@ -137,9 +151,37 @@ acpCancelBtn.addEventListener("click", async () => {
 });
 
 clearMemBtn.addEventListener("click", async () => {
-  await bridge.clearMemory();
-  await refreshUsage();
-  toolStatus.textContent = "History cleared";
+  if (confirmClearTimer === null) {
+    clearMemBtn.textContent = "Confirm?";
+    confirmClearTimer = window.setTimeout(() => {
+      confirmClearTimer = null;
+      clearMemBtn.textContent = "Clear";
+    }, 3000);
+    return;
+  }
+  window.clearTimeout(confirmClearTimer);
+  confirmClearTimer = null;
+  clearMemBtn.textContent = "Clear";
+  try {
+    await bridge.clearMemory();
+    await refreshUsage();
+    setToolStatus("History cleared");
+  } catch (err) {
+    setToolStatus(String(err));
+  }
+});
+
+permMic.addEventListener("click", async () => {
+  const ok = await bridge.requestMicrophone();
+  await bridge.refreshPermissions();
+  if (!ok) {
+    void bridge.openPrivacySettings("microphone");
+  }
+});
+
+window.addEventListener("focus", () => {
+  void refreshUsage();
+  void bridge.refreshPermissions();
 });
 
 permAx.addEventListener("click", async () => {
@@ -186,4 +228,5 @@ document.getElementById("quitBtn")?.addEventListener("click", () => {
   void bridge.quitApp();
 });
 
+void refreshUsage();
 void subscribeSnapshot(render);

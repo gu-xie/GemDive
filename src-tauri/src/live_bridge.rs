@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,7 @@ fn now_ms() -> u64 {
 #[derive(Debug, Clone, Default)]
 pub struct LiveStatus {
     pub connected: bool,
+    pub connecting: bool,
     pub model: Option<String>,
     pub error: Option<String>,
 }
@@ -34,6 +36,7 @@ pub struct LiveRuntime {
     frames: Arc<Mutex<FrameCache>>,
     memory: MemoryStore,
     inner: Arc<Mutex<Option<ActiveSession>>>,
+    connecting: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -51,6 +54,7 @@ impl LiveRuntime {
             frames: Arc::new(Mutex::new(FrameCache::new())),
             memory,
             inner: Arc::new(Mutex::new(None)),
+            connecting: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(None)),
         }
     }
@@ -58,14 +62,17 @@ impl LiveRuntime {
     pub fn status(&self) -> LiveStatus {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let error = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let connecting = self.connecting.load(Ordering::Acquire);
         match guard.as_ref() {
             Some(active) => LiveStatus {
                 connected: true,
+                connecting: false,
                 model: Some(active.session.model().as_str().to_string()),
                 error: None,
             },
             None => LiveStatus {
                 connected: false,
+                connecting,
                 model: None,
                 error,
             },
@@ -86,6 +93,7 @@ impl LiveRuntime {
     }
 
     pub fn stop(&self) {
+        self.connecting.store(false, Ordering::Release);
         self.flush_audio();
         let prev = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(active) = prev {
@@ -124,6 +132,8 @@ impl LiveRuntime {
         seed_context: Option<String>,
     ) -> Result<String, String> {
         self.stop();
+        self.connecting.store(true, Ordering::Release);
+        handle.send(Event::RefreshSnapshot);
 
         let cfg = LiveConfig {
             model,
@@ -134,12 +144,14 @@ impl LiveRuntime {
         let (session, inbound) = match LiveSession::connect(cfg).await {
             Ok(pair) => pair,
             Err(e) => {
+                self.connecting.store(false, Ordering::Release);
                 let msg = e.to_string();
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
                 handle.send(Event::RefreshSnapshot);
                 return Err(msg);
             }
         };
+        self.connecting.store(false, Ordering::Release);
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let interaction_id = session.interaction_id().to_string();
 

@@ -15,6 +15,7 @@ export const bridge = {
   getSnapshot: () => invoke<TaskSnapshot>("get_snapshot"),
   setMode: (mode: Mode) => invoke<void>("set_mode", { mode }),
   toggleStandby: () => invoke<void>("toggle_standby"),
+  pauseRun: () => invoke<void>("pause_run"),
   stopRun: () => invoke<void>("stop_run"),
   approveBrief: (revision: number) => invoke<void>("approve_brief", { revision }),
   setDockHeight: (height: number) => invoke<void>("set_dock_height", { height }),
