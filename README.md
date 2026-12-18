@@ -32,9 +32,9 @@ Live sessions send audio to Gemini. Watch and Do also send screen images. Switch
 
 Gem lives in a translucent island centred under the menu bar, out of the way of your apps and the macOS Dock. It follows four rules:
 
-- **One surface.** Status, captions, plans and progress share one frosted-glass card that grows only as tall as it needs to.
+- **One surface, one turn.** Status, plans, progress and the conversation share one frosted-glass card that grows only as tall as it needs to. Captions show only the current turn, labelled **You** or **Gem**, trimmed to its latest two lines.
 - **Privacy you can see.** When Watch or Do is sending your screen, the island shows **Screen shared** and a glow frames the display.
-- **Controls when you need them.** Mode, typing (**⌘K**) and Settings appear when you hover over the island. The outline turns cyan while live, blue after Gem speaks, amber when paused and green while a plan waits for approval.
+- **Controls when you need them.** Mode, typing (**⌘K**) and Settings appear when you hover over the island. A solid status orb and a two-tone edge make the island easy to find over light and dark windows. The edge turns cyan while live, blue while Gem replies, amber when paused and green while a plan waits for approval.
 - **Safety stays solid.** Stop, Pause and Approve are solid buttons that stay readable over any window.
 
 <p align="center">

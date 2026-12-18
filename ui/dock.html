@@ -8,8 +8,10 @@
   <body>
     <div class="island" id="island">
       <div class="cap" data-tauri-drag-region>
-        <div class="wave idle" id="wave" aria-hidden="true" data-tauri-drag-region>
-          <i></i><i></i><i></i><i></i>
+        <div class="orb" aria-hidden="true" data-tauri-drag-region>
+          <div class="wave idle" id="wave" data-tauri-drag-region>
+            <i></i><i></i><i></i><i></i>
+          </div>
         </div>
         <div class="dock-copy" role="status" aria-live="polite" data-tauri-drag-region>
           <span class="dock-mode" id="modeTitle" data-tauri-drag-region>Standby · ⌃ Space</span>
@@ -28,7 +30,10 @@
         <div class="task-track" aria-hidden="true"><span class="task-fill" id="taskFill"></span></div>
       </div>
 
-      <div class="captions" id="captions" role="log" aria-label="Live captions" hidden></div>
+      <div class="captions" id="captions" role="status" aria-label="Live caption" hidden>
+        <span class="speaker mono" id="captionSpeaker">You</span>
+        <p class="caption-text" id="captionText"></p>
+      </div>
 
       <section class="brief-card" id="briefCard" aria-label="Review proposed task scope" hidden>
         <span class="mono brief-tag" id="briefTag">Review plan</span>

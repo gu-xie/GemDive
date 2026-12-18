@@ -2178,7 +2178,8 @@ fn build_windows(
         .position(log_x + (log_w - dock_w) / 2.0, work_top + DOCK_TOP_GAP)
         .transparent(true)
         .decorations(false)
-        .shadow(false)
+        // The system shadow follows the rounded glass and lifts it off the page.
+        .shadow(true)
         .resizable(false)
         .always_on_top(true)
         .skip_taskbar(true)

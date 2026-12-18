@@ -6,6 +6,17 @@ import type { Mode, TaskSnapshot } from "./types";
 const wave = document.getElementById("wave")!;
 const modeTitle = document.getElementById("modeTitle")!;
 const captions = document.getElementById("captions")!;
+const captionSpeaker = document.getElementById("captionSpeaker")!;
+const captionText = document.getElementById("captionText")!;
+
+// Show only the current turn, trimmed to its latest words so it fits two lines.
+const CAPTION_MAX_CHARS = 150;
+function latestWords(text: string): string {
+  if (text.length <= CAPTION_MAX_CHARS) return text;
+  const tail = text.slice(-CAPTION_MAX_CHARS);
+  const space = tail.indexOf(" ");
+  return `…${space > 0 && space < 30 ? tail.slice(space + 1) : tail}`;
+}
 const voiceTip = document.getElementById("voiceTip")!;
 const voiceExamples = document.getElementById("voiceExamples")!;
 const planTip = document.getElementById("planTip")!;
@@ -145,11 +156,21 @@ function render(snap: TaskSnapshot): void {
 
   const caption = !snap.standby && snap.liveConnected && !isReady ? snap.transcript : null;
   captions.hidden = !caption;
-  if (captions.textContent !== (caption ?? "")) {
-    const atEnd = captions.scrollHeight - captions.scrollTop - captions.clientHeight < 6;
-    const newSpeaker = captions.textContent?.startsWith("Gem:") !== caption?.startsWith("Gem:");
-    captions.textContent = caption ?? "";
-    if (atEnd || newSpeaker) captions.scrollTop = captions.scrollHeight;
+  // The bridge sends one speaker's current turn as "You: …" or "Gem: …".
+  const turn = (caption ?? "").split("\n").filter(Boolean).pop() ?? "";
+  const fromGem = turn.startsWith("Gem:");
+  const words = latestWords(turn.replace(/^(You|Gem):\s*/, ""));
+  captions.classList.toggle("gem", fromGem);
+  captionSpeaker.textContent = fromGem ? "Gem" : "You";
+  if (captionText.textContent !== words) {
+    captionText.textContent = words;
+    captionText.title = turn;
+  }
+  // The caption is the conversation, so drop the status subtitle while one
+  // shows, and say whose turn it is in the title.
+  modeSub.hidden = Boolean(caption) && !isRunning && !isPaused;
+  if (fromGem && caption) {
+    modeTitle.textContent = modeTitle.textContent.replace("Listening", "Gem replying");
   }
 
   const isLiveWave = snap.liveConnected && !snap.standby && !isPaused && !isStopped;
@@ -197,7 +218,7 @@ function render(snap: TaskSnapshot): void {
   const sharing = !snap.standby && snap.liveConnected &&
     (snap.mode === "watch" || snap.mode === "do") && snap.permissions.screenRecording;
   shareChip.hidden = !sharing;
-  const lastLine = caption?.split("\n").filter(Boolean).pop() ?? "";
+  const lastLine = turn;
   island.classList.toggle("live", isLiveWave || isPaused || isReady || Boolean(snap.liveConnecting));
   island.classList.toggle("speaking", isLiveWave && lastLine.startsWith("Gem:"));
   island.classList.toggle("paused", isPaused);
