@@ -12,6 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64.workspace = true
 gemdive-acp.workspace = true
 gemdive-audio.workspace = true
 gemdive-capture.workspace = true

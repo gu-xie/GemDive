@@ -1,9 +1,15 @@
 //! Local display capture, bounded 30-frame ring buffer, 180 ms frame reuse
 //! cache, 1 FPS deduplicated JPEG encoding, and pixel-patch verification.
 
+pub mod annotate;
+
 use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use annotate::{crop_jpeg, render_marked_copy, MarkedBox};
 
 use gemdive_core::{Point, Rect};
 use image::codecs::jpeg::JpegEncoder;
@@ -239,6 +245,58 @@ impl LiveFrameGate {
     }
 }
 
+/// Dedicated background capture worker that keeps `FrameCache` warm while
+/// `should_capture` returns `true` (e.g. `Watch` / `Do` mode, non-secure input).
+pub struct CaptureWorker {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CaptureWorker {
+    pub fn start<F>(
+        cache: Arc<Mutex<FrameCache>>,
+        interval_ms: u64,
+        should_capture: F,
+    ) -> Self
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let interval = Duration::from_millis(interval_ms.max(33));
+        let thread = std::thread::Builder::new()
+            .name("gemdive-capture".into())
+            .spawn(move || {
+                let mut seq = 0u64;
+                while !stop_flag.load(Ordering::Acquire) {
+                    if should_capture() {
+                        seq += 1;
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        if let Ok(frame) = capture_main_display(format!("warm-{seq}"), ts) {
+                            if let Ok(mut guard) = cache.lock() {
+                                guard.push(frame);
+                            }
+                        }
+                    }
+                    std::thread::sleep(interval);
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for CaptureWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Captures a snapshot of the primary display at `now_ms`.
 pub fn capture_main_display(frame_id: String, now_ms: u64) -> Result<CapturedFrame, CaptureError> {
     #[cfg(target_os = "macos")]
@@ -264,7 +322,14 @@ mod macos {
     pub fn capture_main(frame_id: String, now_ms: u64) -> Result<CapturedFrame, CaptureError> {
         let display = CGDisplay::main();
         let bounds = display.bounds();
-        let image = display.image().ok_or(CaptureError::Unavailable)?;
+        let Some(image) = display.image() else {
+            return capture_via_screencapture(frame_id, now_ms, display.id, Rect {
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+            });
+        };
         let width = image.width() as u32;
         let height = image.height() as u32;
         let bpp = image.bits_per_pixel() / 8;
@@ -314,6 +379,52 @@ mod macos {
             width,
             height,
             rgba: Arc::new(rgba),
+        })
+    }
+
+    /// Fallback when `CGDisplay::image()` returns `None` on newer macOS SDKs.
+    fn capture_via_screencapture(
+        frame_id: String,
+        now_ms: u64,
+        display_id: u32,
+        crop: Rect,
+    ) -> Result<CapturedFrame, CaptureError> {
+        let tmp = std::env::temp_dir().join(format!(
+            "gemdive-cap-{}-{now_ms}.png",
+            std::process::id()
+        ));
+        let status = std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-m", "-t", "png"])
+            .arg(&tmp)
+            .status()
+            .map_err(|_| CaptureError::Unavailable)?;
+        let bytes = std::fs::read(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        if !status.success() {
+            return Err(CaptureError::Unavailable);
+        }
+        let bytes = bytes.map_err(|_| CaptureError::Unavailable)?;
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| CaptureError::Encode(e.to_string()))?
+            .to_rgba8();
+        let width = img.width();
+        let height = img.height();
+        let scale = if crop.width > 0.0 {
+            width as f64 / crop.width
+        } else {
+            1.0
+        };
+        Ok(CapturedFrame {
+            meta: FrameMeta {
+                frame_id,
+                captured_at_ms: now_ms,
+                display_id,
+                crop,
+                scale,
+            },
+            width,
+            height,
+            rgba: Arc::new(img.into_raw()),
         })
     }
 }

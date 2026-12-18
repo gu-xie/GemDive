@@ -81,6 +81,7 @@ impl LiveRuntime {
 
     pub fn flush_audio(&self) {
         self.playback.flush();
+        self.playback.set_ducked(false);
     }
 
     pub fn frames(&self) -> Arc<Mutex<FrameCache>> {
@@ -290,7 +291,8 @@ impl LiveRuntime {
                         let snap = handle.snapshot();
                         let should_share = !snap.standby
                             && matches!(snap.mode, Mode::Watch | Mode::Do)
-                            && snap.permissions.screen_recording;
+                            && snap.permissions.screen_recording
+                            && !gemdive_input::is_secure_event_input_enabled();
                         if !should_share {
                             continue;
                         }

@@ -1198,6 +1198,7 @@ dependencies = [
 name = "gemdive"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gemdive-acp",
  "gemdive-audio",
  "gemdive-capture",
@@ -1280,6 +1281,7 @@ dependencies = [
  "core-foundation",
  "core-graphics",
  "gemdive-core",
+ "objc2",
  "serde",
  "thiserror 2.0.21",
 ]

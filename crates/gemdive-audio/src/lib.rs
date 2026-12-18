@@ -2,6 +2,7 @@
 //! Gemini Live (`16 kHz` PCM in, `24 kHz` PCM out, `20 ms` frames).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -107,12 +108,20 @@ impl EnergyVad {
     /// Processes one block of mono `f32` samples. Returns `true` on the exact
     /// transition from silence to speech (speech onset).
     pub fn process(&mut self, samples: &[f32]) -> bool {
+        self.process_with_echo_floor(samples, 0.0)
+    }
+
+    /// Playback-aware variant that raises the onset threshold proportionally
+    /// above `playback_rms` so Gemini's own speaker output does not false-trigger
+    /// `SpeechOnset`, while louder user barge-in still trips the gate.
+    pub fn process_with_echo_floor(&mut self, samples: &[f32], playback_rms: f32) -> bool {
         if samples.is_empty() {
             return false;
         }
         let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
         let rms = (sum_sq / samples.len() as f32).sqrt();
-        if rms >= self.threshold_rms {
+        let effective_threshold = self.threshold_rms.max(playback_rms * 1.8);
+        if rms >= effective_threshold {
             self.quiet_streak = 0;
             self.loud_streak = self.loud_streak.saturating_add(1);
             if !self.speaking && self.loud_streak >= self.onset_blocks {
@@ -136,16 +145,27 @@ impl EnergyVad {
     }
 }
 
-/// Bounded 24 kHz PCM playback buffer supporting instant flush on stop.
-#[derive(Debug, Clone, Default)]
+/// Bounded 24 kHz PCM playback buffer supporting instant flush, ducking, and
+/// recent RMS tracking for playback-aware echo suppression.
+#[derive(Debug, Clone)]
 pub struct PlaybackQueue {
     buf: Arc<Mutex<VecDeque<i16>>>,
+    recent_rms_bits: Arc<AtomicU32>,
+    ducked: Arc<AtomicBool>,
+}
+
+impl Default for PlaybackQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PlaybackQueue {
     pub fn new() -> Self {
         Self {
             buf: Arc::new(Mutex::new(VecDeque::with_capacity(OUTPUT_SAMPLE_RATE as usize))),
+            recent_rms_bits: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            ducked: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -162,11 +182,43 @@ impl PlaybackQueue {
     pub fn pop_samples(&self, count: usize) -> Vec<i16> {
         let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         let n = count.min(q.len());
-        q.drain(..n).collect()
+        let out: Vec<i16> = q.drain(..n).collect();
+        let rms = if out.is_empty() {
+            0.0_f32
+        } else {
+            let sum_sq: f32 = out
+                .iter()
+                .map(|&s| {
+                    let v = s as f32 / i16::MAX as f32;
+                    v * v
+                })
+                .sum();
+            (sum_sq / out.len() as f32).sqrt()
+        };
+        self.recent_rms_bits.store(rms.to_bits(), Ordering::Relaxed);
+        out
+    }
+
+    pub fn recent_rms(&self) -> f32 {
+        f32::from_bits(self.recent_rms_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_ducked(&self, ducked: bool) {
+        self.ducked.store(ducked, Ordering::Relaxed);
+    }
+
+    pub fn gain(&self) -> f32 {
+        if self.ducked.load(Ordering::Relaxed) {
+            0.25
+        } else {
+            1.0
+        }
     }
 
     pub fn flush(&self) {
         self.buf.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.recent_rms_bits
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
 
     pub fn len(&self) -> usize {
@@ -219,6 +271,7 @@ where
         let vad = Arc::new(Mutex::new(EnergyVad::default()));
         let latch_cb = latch.clone();
         let onset_cb = Arc::clone(&on_onset);
+        let pb_for_in = playback.clone();
         let tx = mic_tx.clone();
 
         let err_fn = |err| warn!(%err, "audio input stream error");
@@ -228,8 +281,10 @@ where
                     &config,
                     move |data: &[f32], _| {
                         let mono: Vec<f32> = data.iter().step_by(channels.max(1)).copied().collect();
+                        let echo_rms = pb_for_in.recent_rms();
                         if let Ok(mut v) = vad.lock() {
-                            if v.process(&mono) && latch_cb.is_open() {
+                            if v.process_with_echo_floor(&mono, echo_rms) && latch_cb.is_open() {
+                                pb_for_in.set_ducked(true);
                                 let epoch = latch_cb.trip();
                                 onset_cb(epoch);
                             }
@@ -269,8 +324,9 @@ where
                             return;
                         }
                         let mono = resample_i16_to_f32(&samples, OUTPUT_SAMPLE_RATE, to_hz);
+                        let gain = pb.gain();
                         for (i, frame) in data.chunks_mut(channels.max(1)).enumerate() {
-                            let v = mono.get(i).copied().unwrap_or(0.0);
+                            let v = mono.get(i).copied().unwrap_or(0.0) * gain;
                             frame.fill(v);
                         }
                     },
@@ -323,5 +379,20 @@ mod tests {
         assert_eq!(q.len(), 160);
         q.flush();
         assert!(q.is_empty());
+        assert_eq!(q.recent_rms(), 0.0);
+    }
+
+    #[test]
+    fn playback_echo_suppresses_false_vad_while_barge_in_triggers() {
+        let mut vad = EnergyVad::new(0.02, 2, 3);
+        let echo = vec![0.12_f32; 320];
+        let barge_in = vec![0.35_f32; 320];
+        // Speaker playing at 0.15 RMS → threshold raised to 0.27; 0.12 echo ignored.
+        assert!(!vad.process_with_echo_floor(&echo, 0.15));
+        assert!(!vad.process_with_echo_floor(&echo, 0.15));
+        assert!(!vad.is_speaking());
+        // Loud user barge-in (0.35 >= 0.27) triggers on 2nd block.
+        assert!(!vad.process_with_echo_floor(&barge_in, 0.15));
+        assert!(vad.process_with_echo_floor(&barge_in, 0.15));
     }
 }

@@ -38,6 +38,8 @@ export const bridge = {
   hasApiKey: () => invoke<boolean>("has_api_key"),
   saveApiKey: (key: string) => invoke<void>("save_api_key", { key }),
   deleteApiKey: () => invoke<void>("delete_api_key"),
+  selectTargetWithDecision2: (goal: string) =>
+    invoke<string>("select_target_with_decision2", { goal }),
   escalateHydrogen: (goal: string, context?: string) =>
     invoke<number>("escalate_hydrogen", { goal, context }),
   acpStatus: () => invoke<boolean>("acp_status"),
