@@ -990,7 +990,7 @@ pub(crate) async fn route_and_execute_do_prompt(
     telemetry: &Arc<TelemetryLog>,
     instruction: &str,
     force_execute: bool,
-    on_claim: impl FnOnce(),
+    on_claim: impl FnOnce() -> bool,
     cancel: &CancellationToken,
 ) -> DoRouteOutcome {
     let run = handle.begin_planning();
@@ -1019,7 +1019,7 @@ pub(crate) async fn route_and_execute_do_prompt(
             telemetry.record("decision2", "Route", Some(ms), false, Some(err.to_string()));
             let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
             return if force_execute {
-                on_claim();
+                if !on_claim() { return DoRouteOutcome::Ignored; }
                 DoRouteOutcome::GoalLoop(
                     run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 8, cancel).await,
                 )
@@ -1072,7 +1072,7 @@ pub(crate) async fn route_and_execute_do_prompt(
             if (res.confidence >= 0.55 && res.margin >= 0.25)
                 || res.needs_planning_prob >= 0.55 =>
         {
-            on_claim();
+            if !on_claim() { return DoRouteOutcome::Ignored; }
             let planned = tokio::select! {
                 biased;
                 _ = run.cancelled() => return DoRouteOutcome::Ignored,
@@ -1103,13 +1103,13 @@ pub(crate) async fn route_and_execute_do_prompt(
             outcome
         }
         DoRoute::GoalLoop if res.confidence >= 0.60 => {
-            on_claim();
+            if !on_claim() { return DoRouteOutcome::Ignored; }
             DoRouteOutcome::GoalLoop(
                 run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 8, cancel).await,
             )
         }
         DoRoute::Execute if force_execute => {
-            on_claim();
+            if !on_claim() { return DoRouteOutcome::Ignored; }
             DoRouteOutcome::GoalLoop(
                 run_decision_goal_loop(app, api_key, handle, memory, telemetry, instruction, 1, cancel).await,
             )

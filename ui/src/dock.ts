@@ -212,11 +212,16 @@ function render(snap: TaskSnapshot): void {
     modeSub.title = modeSub.textContent;
   }
   if (working && snap.activeBrief) {
-    taskGoal.textContent = snap.activeBrief.goal;
-    taskGoal.title = snap.activeBrief.goal;
+    const action = isRunning && snap.overlay.pill !== "Do · Active"
+      ? snap.overlay.pill?.trim()
+      : null;
+    taskGoal.textContent = action || snap.activeBrief.goal;
+    taskGoal.title = action
+      ? `${action} · Approved plan: ${snap.activeBrief.goal}`
+      : snap.activeBrief.goal;
     taskStep.textContent = isPaused
       ? `Paused · step ${snap.completedSteps + 1}`
-      : `Step ${snap.completedSteps + 1}`;
+      : `${snap.completedSteps} completed`;
   }
   const sharing = !snap.standby && snap.liveConnected &&
     (snap.mode === "watch" || snap.mode === "do") && snap.permissions.screenRecording;

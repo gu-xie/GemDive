@@ -108,7 +108,9 @@ function render(snap: TaskSnapshot): void {
   cursorImg.hidden = !ov.cursorVisible;
 
   if (ov.pill) {
-    cursorPill.hidden = false;
+    // Leave the highlighted content unobstructed. The same label remains
+    // visible in the Do island while the ring identifies the subject.
+    cursorPill.hidden = Boolean(ov.targetRing && snap.mode === "do" && snap.phase === "running");
     cursorPill.textContent = ov.pill;
     cursorPill.className = `cursor-pill${ov.pillTone === "cobalt" ? "" : ` ${ov.pillTone}`}`;
   } else {
