@@ -390,6 +390,9 @@ struct AppState {
     last_approved_ms: Arc<AtomicU64>,
     overlay_origin: Arc<Mutex<(f64, f64)>>,
     overlay_bounds: Arc<Mutex<gemdive_core::Rect>>,
+    mcp: gemdive_mcp::McpHub,
+    step_outputs: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
+    ui_elements: Arc<Mutex<Vec<gemdive_input::AxControl>>>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -426,6 +429,129 @@ struct ShellHandler {
 
 // Event taps must never wait for a main-thread window query.
 static DOCK_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// Executes one non-pointer capability action (`OpenUrl`, `OpenApp`,
+/// `ClipboardWrite`, `RunCommand`, `InvokeTool`) after reducer + guard approval.
+fn execute_capability_action(
+    action: &ActionKind,
+    mcp: &gemdive_mcp::McpHub,
+) -> Result<serde_json::Value, String> {
+    match action {
+        ActionKind::OpenUrl { url } => {
+            #[cfg(target_os = "macos")]
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(url)
+                .status()
+                .map_err(|e| format!("failed to open URL: {e}"))?;
+            #[cfg(not(target_os = "macos"))]
+            let status = std::process::Command::new("xdg-open")
+                .arg(url)
+                .status()
+                .map_err(|e| format!("failed to open URL: {e}"))?;
+            if status.success() {
+                Ok(serde_json::json!({ "opened_url": url }))
+            } else {
+                Err(format!("open URL exited with {status}"))
+            }
+        }
+        ActionKind::OpenApp { name } => {
+            #[cfg(target_os = "macos")]
+            let status = std::process::Command::new("/usr/bin/open")
+                .args(["-a", name])
+                .status()
+                .map_err(|e| format!("failed to open app `{name}`: {e}"))?;
+            #[cfg(not(target_os = "macos"))]
+            let status = std::process::Command::new(name)
+                .status()
+                .map_err(|e| format!("failed to launch `{name}`: {e}"))?;
+            if status.success() {
+                Ok(serde_json::json!({ "opened_app": name }))
+            } else {
+                Err(format!("open app `{name}` exited with {status}"))
+            }
+        }
+        ActionKind::ClipboardWrite { text } => {
+            use std::io::Write;
+            #[cfg(target_os = "macos")]
+            let mut child = std::process::Command::new("/usr/bin/pbcopy")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("pbcopy failed: {e}"))?;
+            #[cfg(not(target_os = "macos"))]
+            let mut child = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("clipboard failed: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("clipboard write failed: {e}"))?;
+            }
+            let status = child
+                .wait()
+                .map_err(|e| format!("clipboard wait failed: {e}"))?;
+            if status.success() {
+                Ok(serde_json::json!({ "copied_bytes": text.len() }))
+            } else {
+                Err(format!("clipboard write exited with {status}"))
+            }
+        }
+        ActionKind::RunCommand { command, cwd } => {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", command]);
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("command execution failed: {e}"))?;
+            let truncate = |bytes: &[u8]| {
+                let s = String::from_utf8_lossy(bytes);
+                if s.chars().count() > 4096 {
+                    format!("{}… [truncated]", s.chars().take(4096).collect::<String>())
+                } else {
+                    s.into_owned()
+                }
+            };
+            let stdout = truncate(&out.stdout);
+            let stderr = truncate(&out.stderr);
+            let code = out.status.code().unwrap_or(-1);
+            if out.status.success() {
+                Ok(serde_json::json!({
+                    "exit_code": code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                }))
+            } else {
+                Err(format!("command exited {code}: {stderr}"))
+            }
+        }
+        ActionKind::InvokeTool {
+            server,
+            tool,
+            arguments,
+        } => {
+            let res = tauri::async_runtime::block_on(mcp.call_tool(
+                server,
+                tool,
+                arguments.clone(),
+            ))
+            .map_err(|e| e.to_string())?;
+            if res.is_error {
+                Err(res.text)
+            } else {
+                Ok(serde_json::json!({
+                    "server": server,
+                    "tool": tool,
+                    "text": res.text,
+                    "result": res.raw,
+                }))
+            }
+        }
+        _ => Err("not a capability action".into()),
+    }
+}
 
 /// Returns `true` when an action should capture a synchronous post-action frame
 /// before returning `ActionVerified`. Fast routine gestures (`Move`, `Wait`,
@@ -500,6 +626,58 @@ impl CommandHandler for ShellHandler {
                         POST_APPROVAL_PAUSE_MS - elapsed,
                     ));
                 }
+            }
+
+            if stale() {
+                return;
+            }
+
+            // Execute non-pointer native OS / shell / MCP capabilities directly
+            // under StopLatch + validate_batch without hijacking the mouse.
+            if matches!(
+                proposal.action,
+                ActionKind::OpenUrl { .. }
+                    | ActionKind::OpenApp { .. }
+                    | ActionKind::ClipboardWrite { .. }
+                    | ActionKind::RunCommand { .. }
+                    | ActionKind::InvokeTool { .. }
+            ) {
+                let state = app.state::<AppState>();
+                let mcp = state.mcp.clone();
+                let outputs = Arc::clone(&state.step_outputs);
+                let cap_res = execute_capability_action(&proposal.action, &mcp);
+                if stale() {
+                    return;
+                }
+                handle.send(Event::ActionDispatched {
+                    epoch,
+                    step_id: step_id.clone(),
+                });
+                match cap_res {
+                    Ok(payload) => {
+                        if let Ok(mut map) = outputs.lock() {
+                            if map.len() > 64 {
+                                map.clear();
+                            }
+                            map.insert(step_id.clone(), payload);
+                        }
+                        handle.send(Event::ActionVerified {
+                            epoch,
+                            step_id,
+                            summary: proposal.expected_result.clone(),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(%step_id, %err, "capability action failed");
+                        if let Ok(mut map) = outputs.lock() {
+                            map.insert(step_id, serde_json::json!({ "error": err }));
+                        }
+                        if !stale() {
+                            handle.interrupt_now(InterruptReason::VerificationFailed);
+                        }
+                    }
+                }
+                return;
             }
 
             let active_display = match active_display_id.load(Ordering::Acquire) {
@@ -3739,6 +3917,15 @@ pub fn run() {
                 &hotkey_status,
             );
 
+            let mcp = gemdive_mcp::McpHub::new();
+            let mcp_boot = mcp.clone();
+            tauri::async_runtime::spawn(async move {
+                let n = mcp_boot.load_default().await;
+                if n > 0 {
+                    info!(servers = n, "connected configured MCP servers");
+                }
+            });
+
             app.manage(AppState {
                 working: Mutex::default(),
                 handle: handle.clone(),
@@ -3760,6 +3947,9 @@ pub fn run() {
                 last_approved_ms,
                 overlay_origin: Arc::clone(&overlay_origin),
                 overlay_bounds: Arc::clone(&overlay_bounds),
+                mcp,
+                step_outputs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                ui_elements: Arc::new(Mutex::new(Vec::new())),
             });
 
             let needs_onboarding = !has_key

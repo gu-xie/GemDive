@@ -8,6 +8,7 @@ license.workspace = true
 futures-util.workspace = true
 gemdive-core.workspace = true
 gemdive-gemini.workspace = true
+gemdive-mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

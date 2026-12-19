@@ -1598,12 +1598,23 @@ impl LiveRuntime {
                                         let snapshots = handle.subscribe();
                                         let h=handle.clone();
                                         let frames = Arc::clone(&runtime.frames);
+                                        let step_id_key = step_id.clone();
                                         tokio::spawn(async move {
                                             tokio::select! {
                                                 biased;
                                                 _ = cancel.cancelled() => (),
-                                                output = step_result(snapshots, epoch, step_id, Duration::from_millis(timeout_ms)) => {
+                                                mut output = step_result(snapshots, epoch, step_id, Duration::from_millis(timeout_ms)) => {
                                                     if !cancel.is_cancelled() {
+                                                        if let Some(extra) = runtime
+                                                            .app
+                                                            .state::<crate::AppState>()
+                                                            .step_outputs
+                                                            .lock()
+                                                            .ok()
+                                                            .and_then(|mut m| m.remove(&step_id_key))
+                                                        {
+                                                            output["output"] = extra;
+                                                        }
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
                                                         if is_error && h.latch().allows(epoch){h.interrupt_now(InterruptReason::VerificationFailed);}
@@ -1639,6 +1650,28 @@ impl LiveRuntime {
                                                         }).await;
                                                     }
                                                 }
+                                            }
+                                        });
+                                    }
+                                    ToolOutcome::ListMcpTools => {
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let mcp = runtime.app.state::<crate::AppState>().mcp.clone();
+                                        tokio::spawn(async move {
+                                            let tools = mcp.list_tools().await;
+                                            if !cancel.is_cancelled() {
+                                                let _ = session
+                                                    .send(LiveOutbound::ToolResult {
+                                                        call_id,
+                                                        name,
+                                                        is_error: false,
+                                                        output: json!({
+                                                            "ok": true,
+                                                            "count": tools.len(),
+                                                            "tools": tools,
+                                                        }),
+                                                    })
+                                                    .await;
                                             }
                                         });
                                     }
@@ -2067,6 +2100,7 @@ enum ToolOutcome {
         goal: String,
         max_steps: usize,
     },
+    ListMcpTools,
     SetMode {
         mode: Mode,
     },
@@ -2309,6 +2343,11 @@ fn action_summary(action: &ActionKind) -> String {
         ActionKind::KeyChord { key, modifiers } if modifiers.is_empty() => format!("key:{key}"),
         ActionKind::KeyChord { key, modifiers } => format!("key:{}+{key}", modifiers.join("+")),
         ActionKind::Wait { ms } => format!("wait:{ms}ms"),
+        ActionKind::OpenUrl { url } => format!("open_url:{url}"),
+        ActionKind::OpenApp { name } => format!("open_app:{name}"),
+        ActionKind::ClipboardWrite { .. } => "clipboard_write".into(),
+        ActionKind::RunCommand { command, .. } => format!("cmd:{command}"),
+        ActionKind::InvokeTool { server, tool, .. } => format!("mcp:{server}/{tool}"),
     }
 }
 
@@ -2369,6 +2408,234 @@ fn handle_tool_call(
                     immediate(json!({"ok":store.note(text,op=="rewrite")}))
                 }
                 _ => immediate(json!({"ok":false})),
+            }
+        }
+        "list_mcp_tools" => ToolOutcome::ListMcpTools,
+        "list_ui_elements" => {
+            if snap.standby || snap.mode == Mode::Talk || !snap.permissions.accessibility {
+                return immediate(json!({"ok": false, "error": "UI element inspection unavailable in Talk/Standby or without Accessibility"}));
+            }
+            let controls = gemdive_input::collect_visible_controls(40);
+            let markers: Vec<gemdive_core::ElementMarker> = controls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| gemdive_core::ElementMarker {
+                    id: i + 1,
+                    label: c.title.clone(),
+                    rect: c.rect,
+                })
+                .collect();
+            let list: Vec<Value> = controls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    json!({
+                        "id": i + 1,
+                        "role": c.role,
+                        "title": c.title,
+                        "x": c.rect.center().x.round(),
+                        "y": c.rect.center().y.round(),
+                    })
+                })
+                .collect();
+            if let Ok(mut slot) = app.state::<crate::AppState>().ui_elements.lock() {
+                *slot = controls;
+            }
+            handle.send(Event::SetElementMarkers(markers));
+            immediate(json!({"ok": true, "count": list.len(), "elements": list}))
+        }
+        "click_element" => {
+            if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
+            }
+            let Some(brief) = snap.active_brief.as_ref() else {
+                return immediate(json!({"ok": false, "error": "No active approved brief"}));
+            };
+            let controls = app
+                .state::<crate::AppState>()
+                .ui_elements
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let chosen = args
+                .get("element_id")
+                .and_then(Value::as_u64)
+                .and_then(|id| id.checked_sub(1).and_then(|i| controls.get(i as usize)))
+                .or_else(|| {
+                    let wanted = args.get("label").and_then(Value::as_str)?.to_ascii_lowercase();
+                    controls
+                        .iter()
+                        .find(|c| c.title.to_ascii_lowercase().contains(&wanted))
+                })
+                .cloned();
+            let Some(ctrl) = chosen else {
+                return immediate(json!({"ok": false, "error": "Element not found; call list_ui_elements first"}));
+            };
+            let effect: EffectKind = args
+                .get("effect")
+                .and_then(Value::as_str)
+                .and_then(|e| serde_json::from_value(Value::String(e.to_ascii_lowercase())).ok())
+                .unwrap_or(EffectKind::Navigate);
+            let expected_result = args
+                .get("expected_result")
+                .and_then(Value::as_str)
+                .unwrap_or("Control activated")
+                .to_string();
+            let step_id = format!("live-el-{}-{}", call_id, now_ms());
+            let label = format!("Click “{}”", ctrl.title);
+            handle.send(Event::SubmitProposal {
+                proposal: Proposal {
+                    task_id: brief.task_id.clone(),
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    step_id: step_id.clone(),
+                    observation_id: format!("ax-el-{}", snap.epoch),
+                    label: label.clone(),
+                    target: Some(ctrl.rect),
+                    action: ActionKind::Click { at: ctrl.rect.center() },
+                    effect,
+                    expected_result,
+                },
+                now_ms: now_ms(),
+                target_context: ctrl.role,
+            });
+            ToolOutcome::WaitStep {
+                epoch: snap.epoch,
+                step_id,
+                timeout_ms: 65_000,
+                detail: label,
+            }
+        }
+        "clipboard" => {
+            match args.get("operation").and_then(Value::as_str) {
+                Some("read") => {
+                    if snap.standby || snap.mode == Mode::Talk {
+                        return immediate(json!({"ok": false, "error": "Clipboard read requires Watch or Do mode"}));
+                    }
+                    #[cfg(target_os = "macos")]
+                    let out = std::process::Command::new("/usr/bin/pbpaste").output();
+                    #[cfg(not(target_os = "macos"))]
+                    let out = std::process::Command::new("xclip").args(["-o", "-selection", "clipboard"]).output();
+                    match out {
+                        Ok(o) if o.status.success() => {
+                            let txt = String::from_utf8_lossy(&o.stdout);
+                            let bounded: String = txt.chars().take(4096).collect();
+                            immediate(json!({"ok": true, "text": bounded}))
+                        }
+                        _ => immediate(json!({"ok": false, "error": "Failed to read clipboard"})),
+                    }
+                }
+                Some("write") => {
+                    if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                        return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
+                    }
+                    let Some(brief) = snap.active_brief.as_ref() else {
+                        return immediate(json!({"ok": false, "error": "No active approved brief"}));
+                    };
+                    let text = args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let step_id = format!("live-clip-{}-{}", call_id, now_ms());
+                    handle.send(Event::SubmitProposal {
+                        proposal: Proposal {
+                            task_id: brief.task_id.clone(),
+                            revision: snap.revision,
+                            epoch: snap.epoch,
+                            step_id: step_id.clone(),
+                            observation_id: format!("cap-clip-{}", snap.epoch),
+                            label: "Copy text to clipboard".into(),
+                            target: None,
+                            action: ActionKind::ClipboardWrite { text },
+                            effect: EffectKind::Edit,
+                            expected_result: "Clipboard updated".into(),
+                        },
+                        now_ms: now_ms(),
+                        target_context: "macOS Clipboard".into(),
+                    });
+                    ToolOutcome::WaitStep {
+                        epoch: snap.epoch,
+                        step_id,
+                        timeout_ms: 15_000,
+                        detail: "clipboard_write".into(),
+                    }
+                }
+                _ => immediate(json!({"ok": false, "error": "operation must be 'read' or 'write'"})),
+            }
+        }
+        "open_url" | "run_command" | "invoke_mcp_tool" => {
+            if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
+            }
+            let Some(brief) = snap.active_brief.as_ref() else {
+                return immediate(json!({"ok": false, "error": "No active approved brief"}));
+            };
+            let (action, label, context, expected_result, effect) = match name {
+                "open_url" => {
+                    let url = args.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
+                    if !gemdive_core::guard::is_safe_http_url(&url) {
+                        return immediate(json!({"ok": false, "error": "Only valid http:// or https:// URLs are allowed"}));
+                    }
+                    let exp = args.get("expected_result").and_then(Value::as_str).unwrap_or("Page opened").to_string();
+                    (
+                        ActionKind::OpenUrl { url: url.clone() },
+                        format!("Open {url}"),
+                        "Default Browser".to_string(),
+                        exp,
+                        EffectKind::Navigate,
+                    )
+                }
+                "run_command" => {
+                    let command = args.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let cwd = args.get("cwd").and_then(Value::as_str).map(ToString::to_string);
+                    let label = args.get("label").and_then(Value::as_str).map(ToString::to_string).unwrap_or_else(|| format!("Run `{command}`"));
+                    let exp = args.get("expected_result").and_then(Value::as_str).unwrap_or("Command completed").to_string();
+                    let eff = gemdive_core::guard::classify_command(&command);
+                    (
+                        ActionKind::RunCommand { command, cwd },
+                        label,
+                        "Local Shell".to_string(),
+                        exp,
+                        eff,
+                    )
+                }
+                _ => {
+                    let server = args.get("server").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let tool = args.get("tool").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let label = args.get("label").and_then(Value::as_str).map(ToString::to_string).unwrap_or_else(|| format!("MCP {server}/{tool}"));
+                    let exp = args.get("expected_result").and_then(Value::as_str).unwrap_or("Tool completed").to_string();
+                    let eff = gemdive_core::guard::classify_mcp_tool(&server, &tool);
+                    (
+                        ActionKind::InvokeTool { server: server.clone(), tool: tool.clone(), arguments: tool_args },
+                        label,
+                        format!("MCP · {server}"),
+                        exp,
+                        eff,
+                    )
+                }
+            };
+            let step_id = format!("live-cap-{}-{}", call_id, now_ms());
+            let detail = action_summary(&action);
+            handle.send(Event::SubmitProposal {
+                proposal: Proposal {
+                    task_id: brief.task_id.clone(),
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    step_id: step_id.clone(),
+                    observation_id: format!("cap-{}", snap.epoch),
+                    label,
+                    target: None,
+                    action,
+                    effect,
+                    expected_result,
+                },
+                now_ms: now_ms(),
+                target_context: context,
+            });
+            ToolOutcome::WaitStep {
+                epoch: snap.epoch,
+                step_id,
+                timeout_ms: 65_000,
+                detail,
             }
         }
         "get_status" => {

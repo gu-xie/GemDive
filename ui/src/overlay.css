@@ -141,3 +141,35 @@ body,
   color: var(--gd-ink);
   box-shadow: 0 4px 12px rgba(245, 176, 65, 0.35);
 }
+
+/* Set-of-Mark semantic UI element badges */
+.som-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.som-box {
+  position: fixed;
+  border-radius: 6px;
+  border: 1.5px solid rgba(56, 189, 248, 0.85);
+  background: rgba(14, 165, 233, 0.12);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.25);
+  pointer-events: none;
+}
+
+.som-tag {
+  position: absolute;
+  top: -11px;
+  left: -4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  background: #0ea5e9;
+  color: #031525;
+  box-shadow: 0 2px 8px rgba(14, 165, 233, 0.55);
+  white-space: nowrap;
+}

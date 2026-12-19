@@ -2,9 +2,9 @@ use gemdive_executor::{Scheduler, Status};
 use std::collections::HashSet;
 
 use crate::state::{
-    ActionKind, ApprovalChannel, ConsentRequest, EngineCard, EngineStatus, InterruptReason, Mode,
-    OverlayState, OverlayVisualState, PermissionsState, PillTone, Point, Proposal, Rect, TaskBrief,
-    TaskPhase, TaskSnapshot,
+    ActionKind, ApprovalChannel, ConsentRequest, ElementMarker, EngineCard, EngineStatus,
+    InterruptReason, Mode, OverlayState, OverlayVisualState, PermissionsState, PillTone, Point,
+    Proposal, Rect, TaskBrief, TaskPhase, TaskSnapshot,
 };
 
 /// Default consent expiry window (60 seconds).
@@ -86,6 +86,8 @@ pub enum Event {
     /// Silently records the latest cursor coordinate so subsequent snapshots
     /// and pause pills stay aligned with the smoothly glided overlay cursor.
     SyncCursor(Point),
+    /// Publishes indexed Set-of-Mark semantic UI element badges onto the overlay.
+    SetElementMarkers(Vec<ElementMarker>),
     RefreshSnapshot,
     /// Dev-only visual preview trigger for cycling the 6 mockup overlay states.
     SetOverlayPreview(OverlayVisualState),
@@ -301,6 +303,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             | Event::UpdatePermissions(_)
             | Event::SetTranscript(_)
             | Event::SyncCursor(_)
+            | Event::SetElementMarkers(_)
     ) {
         engine.status_override = None;
     }
@@ -354,6 +357,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     pill_tone: PillTone::Glacier,
                     target_ring: None,
                     typing_caret: None,
+                    element_markers: Vec::new(),
                 },
                 Mode::Do => OverlayState {
                     visual: if engine.phase == TaskPhase::Running {
@@ -402,6 +406,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                         pill_tone: PillTone::Glacier,
                         target_ring: None,
                         typing_caret: None,
+                        element_markers: Vec::new(),
                     },
                     Mode::Do => OverlayState::default(),
                 };
@@ -537,6 +542,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 pill_tone: PillTone::Cobalt,
                 target_ring: Some(rect),
                 typing_caret: None,
+                element_markers: engine.overlay.element_markers.clone(),
             };
             cmds.push(Command::PublishSnapshot);
         }
@@ -821,6 +827,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     origin_y: engine.overlay.origin_y,
                     target_ring: None,
                     typing_caret: None,
+                    element_markers: Vec::new(),
                 };
                 cmds.push(Command::PublishSnapshot);
                 return cmds;
@@ -855,6 +862,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 origin_y: engine.overlay.origin_y,
                 target_ring: None,
                 typing_caret: None,
+                element_markers: Vec::new(),
             };
             if engine.mode == Mode::Do {
                 engine.gate_open = true;
@@ -891,6 +899,13 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
         Event::SyncCursor(pt) => {
             engine.overlay.x = pt.x;
             engine.overlay.y = pt.y;
+        }
+
+        Event::SetElementMarkers(markers) => {
+            if !engine.standby && engine.mode != Mode::Talk {
+                engine.overlay.element_markers = markers.into_iter().take(48).collect();
+                cmds.push(Command::PublishSnapshot);
+            }
         }
 
         Event::RefreshSnapshot => {
@@ -996,6 +1011,7 @@ fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
                 pill_tone: PillTone::Cobalt,
                 target_ring: proposal.target,
                 typing_caret: Some(pt),
+                element_markers: engine.overlay.element_markers.clone(),
             };
         }
         ActionKind::Move { .. }
@@ -1016,6 +1032,7 @@ fn apply_action_overlay(engine: &mut TaskEngine, proposal: &Proposal) {
                 pill_tone: PillTone::Cobalt,
                 target_ring: proposal.target,
                 typing_caret: None,
+                element_markers: engine.overlay.element_markers.clone(),
             };
         }
         _ => {
@@ -1038,6 +1055,7 @@ fn do_active_overlay(prev: &OverlayState) -> OverlayState {
         pill_tone: PillTone::Cobalt,
         target_ring: None,
         typing_caret: None,
+        element_markers: prev.element_markers.clone(),
     }
 }
 
@@ -1065,6 +1083,7 @@ fn paused_overlay(prev: &OverlayState, label: &str) -> OverlayState {
         pill_tone: PillTone::Paused,
         target_ring: None,
         typing_caret: None,
+        element_markers: Vec::new(),
     }
 }
 

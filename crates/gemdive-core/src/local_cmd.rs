@@ -474,6 +474,11 @@ pub fn action_fingerprint(action: &ActionKind) -> String {
         ActionKind::DoubleClick { .. } => "double_click".into(),
         ActionKind::TypeText { text } => format!("type:{}", text.len()),
         ActionKind::Wait { ms } => format!("wait:{ms}"),
+        ActionKind::OpenUrl { url } => format!("url:{url}"),
+        ActionKind::OpenApp { name } => format!("app:{}", name.trim().to_ascii_lowercase()),
+        ActionKind::ClipboardWrite { .. } => "clipboard:write".into(),
+        ActionKind::RunCommand { command, .. } => format!("cmd:{}", command.trim()),
+        ActionKind::InvokeTool { server, tool, .. } => format!("mcp:{server}/{tool}"),
     }
 }
 

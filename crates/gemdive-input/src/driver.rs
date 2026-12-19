@@ -146,6 +146,13 @@ impl InputDriver {
                 Ok(())
             }
             ActionKind::KeyChord { key, modifiers } => self.key_chord(epoch, key, modifiers),
+            ActionKind::OpenUrl { .. }
+            | ActionKind::OpenApp { .. }
+            | ActionKind::ClipboardWrite { .. }
+            | ActionKind::RunCommand { .. }
+            | ActionKind::InvokeTool { .. } => Err(InputError::Unsupported(
+                "non-pointer capability action must be dispatched by capability executor",
+            )),
         }
     }
 
