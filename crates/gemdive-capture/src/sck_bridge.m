@@ -390,30 +390,58 @@ size_t gd_windows(GDWindow *out, size_t limit) {
     }
 }
 
+static bool gd_is_system_chrome_owner(NSString *owner) {
+    if (!owner || owner.length == 0) return true;
+    return [owner caseInsensitiveCompare:@"Window Server"] == NSOrderedSame ||
+           [owner caseInsensitiveCompare:@"loginwindow"] == NSOrderedSame ||
+           [owner caseInsensitiveCompare:@"Dock"] == NSOrderedSame ||
+           [owner caseInsensitiveCompare:@"Wallpaper"] == NSOrderedSame ||
+           [owner caseInsensitiveCompare:@"WindowManager"] == NSOrderedSame ||
+           [owner caseInsensitiveCompare:@"ScreenSaverEngine"] == NSOrderedSame ||
+           [owner caseInsensitiveCompare:@"Control Center"] == NSOrderedSame ||
+           [owner caseInsensitiveCompare:@"Notification Center"] == NSOrderedSame;
+}
+
+// Resolves the frontmost normal (layer 0) application PID using pure CoreGraphics
+// SkyLight IPC — NEVER calling AXUIElementCreateSystemWide() or AppKit on a
+// background thread. Returns 0 if GemDive itself is frontmost or no external app is visible.
+static pid_t gd_frontmost_external_pid(pid_t self_pid) {
+    @autoreleasepool {
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID));
+        if (!windows) return 0;
+        for (NSDictionary *item in windows) {
+            if ([item[(id)kCGWindowAlpha] doubleValue] <= 0.01) continue;
+            if ([item[(id)kCGWindowLayer] intValue] != 0) continue;
+            CGRect box;
+            if (!CGRectMakeWithDictionaryRepresentation(
+                    (__bridge CFDictionaryRef)item[(id)kCGWindowBounds], &box)) continue;
+            if (box.size.width < 50.0 || box.size.height < 50.0) continue;
+            NSString *owner = item[(id)kCGWindowOwnerName];
+            if (gd_is_system_chrome_owner(owner)) continue;
+            pid_t pid = (pid_t)[item[(id)kCGWindowOwnerPID] intValue];
+            if (pid <= 0 || pid == self_pid) return 0;
+            return pid;
+        }
+        return 0;
+    }
+}
+
 uint64_t gd_focus(void) {
     pid_t self_pid = getpid();
-    AXUIElementRef system = AXUIElementCreateSystemWide();
-    if (!system) return 0;
-    AXUIElementSetMessagingTimeout(system, 0.1);
-    CFTypeRef app = NULL;
-    AXError app_err = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute, &app);
-    CFRelease(system);
-    if (app_err != kAXErrorSuccess || !app || CFGetTypeID(app) != AXUIElementGetTypeID()) {
-        if (app) CFRelease(app);
-        return 0;
-    }
-    pid_t app_pid = 0;
-    AXError pid_err = AXUIElementGetPid((AXUIElementRef)app, &app_pid);
-    // CRITICAL: Never query kAXFocusedUIElementAttribute on our own process
-    // from a background thread. HIServices short-circuits in-process into
-    // AppKit/WKWebView and crashes with _dispatch_assert_queue_fail (SIGTRAP).
-    if (pid_err != kAXErrorSuccess || app_pid <= 0 || app_pid == self_pid) {
-        CFRelease(app);
-        return 0;
-    }
-    AXUIElementSetMessagingTimeout((AXUIElementRef)app, 0.1);
+    // CRITICAL: Never call AXUIElementCreateSystemWide() from a background thread.
+    // On macOS, HIServices can synchronously dispatch into our own NSApplication /
+    // WKWebView on the caller's background thread even for kAXFocusedApplicationAttribute,
+    // causing _dispatch_assert_queue_fail (SIGTRAP). Target only a verified external PID.
+    pid_t app_pid = gd_frontmost_external_pid(self_pid);
+    if (app_pid <= 0 || app_pid == self_pid) return 0;
+
+    AXUIElementRef app = AXUIElementCreateApplication(app_pid);
+    if (!app) return 0;
+    AXUIElementSetMessagingTimeout(app, 0.1);
     CFTypeRef field = NULL, role = NULL;
-    AXError field_err = AXUIElementCopyAttributeValue((AXUIElementRef)app, kAXFocusedUIElementAttribute, &field);
+    AXError field_err = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &field);
     CFRelease(app);
     if (field_err != kAXErrorSuccess || !field || CFGetTypeID(field) != AXUIElementGetTypeID()) {
         if (field) CFRelease(field);

@@ -203,6 +203,8 @@ export interface IpsReportSummary {
   exceptionType: string | null;
   signal: string | null;
   faultingThread: number | null;
+  faultingThreadName?: string | null;
+  faultingFrames?: string[];
   terminationReason: string | null;
   modifiedMs: number;
 }
