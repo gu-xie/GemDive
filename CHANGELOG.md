@@ -2,6 +2,14 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.26]
+
+### More precise clicks and fewer repeated actions
+- Simple navigation requests now skip the multi-step planner. Gem limits repeated clicks and Back shortcuts from a single spoken command.
+- For named buttons like “New Game,” Gem checks the current window for a unique match and skips the click if it cannot find one.
+- Follow-ups like “click it” keep the previous image in context. Gem distinguishes coordinates in a close-up from coordinates on the full screen and limits inspection retries.
+- The island reports actions sent. A delivered click alone no longer reads as a completed task.
+
 ## [0.1.25]
 
 ### More reliable voice commands and image clicks
