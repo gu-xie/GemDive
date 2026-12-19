@@ -24,6 +24,7 @@ use tracing::warn;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OUTPUT_CHARS: usize = 8_192;
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -158,6 +159,65 @@ fn parse_jsonrpc_envelope(v: &Value) -> Result<Value, McpError> {
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
+fn is_valid_http_mcp_url(url: &str) -> bool {
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.starts_with('.') && (host.contains('.') || host.starts_with("localhost") || host.starts_with("127.0.0.1") || host.starts_with("[::1]"))
+}
+
+/// Attempts to extract a JSON-RPC result envelope from a buffered `text/event-stream`
+/// payload, joining multi-line `data:` blocks per the SSE specification.
+fn try_extract_sse_result(buf: &str, expected_id: u64, eof: bool) -> Result<Option<Value>, McpError> {
+    let mut last_match: Option<Value> = None;
+    let normalized = buf.replace("\r\n", "\n");
+    let blocks: Vec<&str> = normalized.split("\n\n").collect();
+    let complete_count = if eof { blocks.len() } else { blocks.len().saturating_sub(1) };
+
+    for block in &blocks[..complete_count] {
+        let mut data_lines = Vec::new();
+        for line in block.lines() {
+            if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.trim_start());
+            }
+        }
+        if data_lines.is_empty() {
+            continue;
+        }
+        let payload = data_lines.join("\n");
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if v.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            return parse_jsonrpc_envelope(&v).map(Some);
+        }
+        if v.get("result").is_some() || v.get("error").is_some() {
+            last_match = Some(v);
+        }
+    }
+    if eof {
+        match last_match {
+            Some(v) => parse_jsonrpc_envelope(&v).map(Some),
+            None => Err(McpError::Protocol(
+                "SSE response contained no JSON-RPC result frame".into(),
+            )),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
 /// Parses either a direct JSON-RPC response body or a `text/event-stream` SSE
 /// response containing `data: { ... }` JSON-RPC frames.
 fn parse_http_rpc_body(content_type: &str, body: &str, expected_id: u64) -> Result<Value, McpError> {
@@ -173,32 +233,8 @@ fn parse_http_rpc_body(content_type: &str, body: &str, expected_id: u64) -> Resu
             serde_json::from_str(trimmed).map_err(|e| McpError::Protocol(e.to_string()))?;
         return parse_jsonrpc_envelope(&v);
     }
-    let mut last_match: Option<Value> = None;
-    for line in body.lines() {
-        let line = line.trim();
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = data.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        if v.get("id").and_then(Value::as_u64) == Some(expected_id) {
-            return parse_jsonrpc_envelope(&v);
-        }
-        if v.get("result").is_some() || v.get("error").is_some() {
-            last_match = Some(v);
-        }
-    }
-    match last_match {
-        Some(v) => parse_jsonrpc_envelope(&v),
-        None => Err(McpError::Protocol(
-            "SSE response contained no JSON-RPC result frame".into(),
-        )),
-    }
+    try_extract_sse_result(body, expected_id, true)?
+        .ok_or_else(|| McpError::Protocol("SSE response contained no JSON-RPC result frame".into()))
 }
 
 impl McpConnection {
@@ -244,13 +280,14 @@ impl McpConnection {
         url: &str,
         headers: &HashMap<String, String>,
     ) -> Result<Arc<Self>, McpError> {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        if !is_valid_http_mcp_url(url) {
             return Err(McpError::InvalidConfig {
                 server: name,
-                reason: "HTTP MCP url must start with http:// or https://".into(),
+                reason: "HTTP MCP url must be a valid http:// or https:// URL with a host".into(),
             });
         }
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(DEFAULT_CALL_TIMEOUT)
             .build()
             .map_err(|e| McpError::Io(e.to_string()))?;
@@ -359,19 +396,34 @@ impl McpConnection {
                 let mut req = h
                     .client
                     .post(&h.url)
+                    .timeout(DEFAULT_CALL_TIMEOUT)
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
                 for (k, v) in &h.headers {
+                    if k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("accept") {
+                        continue;
+                    }
                     req = req.header(k, v);
                 }
                 if let Some(sid) = h.session_id.lock().await.clone() {
                     req = req.header("Mcp-Session-Id", sid);
                 }
-                let resp = req
-                    .json(&frame)
-                    .send()
-                    .await
-                    .map_err(|e| McpError::Io(e.to_string()))?;
+                let resp = req.json(&frame).send().await.map_err(|e| {
+                    if e.is_timeout() {
+                        McpError::Timeout(DEFAULT_CALL_TIMEOUT)
+                    } else {
+                        McpError::Io(e.to_string())
+                    }
+                })?;
+                if let Some(sid) = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *h.session_id.lock().await = Some(sid.to_string());
+                }
                 if !resp.status().is_success() && resp.status().as_u16() != 202 {
                     return Err(McpError::Protocol(format!(
                         "HTTP MCP notify `{method}` failed with {}",
@@ -435,12 +487,15 @@ impl McpConnection {
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
                 for (k, v) in &h.headers {
+                    if k.eq_ignore_ascii_case("content-type") || k.eq_ignore_ascii_case("accept") {
+                        continue;
+                    }
                     req = req.header(k, v);
                 }
                 if let Some(sid) = h.session_id.lock().await.clone() {
                     req = req.header("Mcp-Session-Id", sid);
                 }
-                let resp = req
+                let mut resp = req
                     .json(&frame)
                     .send()
                     .await
@@ -467,10 +522,41 @@ impl McpConnection {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("application/json")
                     .to_string();
-                let text = resp
-                    .text()
-                    .await
-                    .map_err(|e| McpError::Io(e.to_string()))?;
+                let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream");
+                let mut raw = Vec::new();
+                let deadline = tokio::time::Instant::now() + timeout;
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(McpError::Timeout(timeout));
+                    }
+                    let chunk = tokio::time::timeout(remaining, resp.chunk())
+                        .await
+                        .map_err(|_| McpError::Timeout(timeout))?
+                        .map_err(|e| {
+                            if e.is_timeout() {
+                                McpError::Timeout(timeout)
+                            } else {
+                                McpError::Io(e.to_string())
+                            }
+                        })?;
+                    let Some(bytes) = chunk else {
+                        break;
+                    };
+                    if raw.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+                        return Err(McpError::Protocol("HTTP MCP response exceeded 4 MiB limit".into()));
+                    }
+                    raw.extend_from_slice(&bytes);
+                    // Return immediately for keep-alive SSE streams as soon as the
+                    // matching JSON-RPC id event completes.
+                    if is_sse && status.is_success() {
+                        let text_so_far = String::from_utf8_lossy(&raw);
+                        if let Some(val) = try_extract_sse_result(&text_so_far, id, false)? {
+                            return Ok(val);
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
                 if !status.is_success() {
                     return Err(McpError::Protocol(format!("HTTP {status}: {text}")));
                 }

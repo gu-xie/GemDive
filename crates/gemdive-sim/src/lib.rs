@@ -18,8 +18,8 @@ use gemdive_core::{
     Rect, SavedSkill, StopLatch, TaskBrief, TaskController, TaskHandle, TaskPhase, TaskSnapshot,
 };
 use gemdive_gemini::live::{
-    gemdive_tool_declarations_with_external, parse_mcp_tool_name, ExternalTool, LiveInbound,
-    LiveModel, LiveOutbound, LiveSession,
+    encode_mcp_tool_name, gemdive_tool_declarations_with_external, parse_mcp_tool_name,
+    ExternalTool, LiveInbound, LiveModel, LiveOutbound, LiveSession,
 };
 use gemdive_mcp::{McpHub, McpServerConfig};
 use serde::{Deserialize, Serialize};
@@ -391,26 +391,51 @@ impl CommandHandler for SimCommandHandler {
                             .stdout(std::process::Stdio::piped())
                             .stderr(std::process::Stdio::piped())
                             .kill_on_drop(true);
+                        #[cfg(unix)]
+                        {
+                            cmd.process_group(0);
+                        }
                         if let Some(dir) = cwd {
                             cmd.current_dir(dir);
                         }
                         let spawned = cmd.spawn().map_err(|e| e.to_string());
                         match spawned {
                             Ok(child) => {
+                                let pgid = child.id();
+                                let kill_pg = |pid: Option<u32>| {
+                                    #[cfg(unix)]
+                                    if let Some(id) = pid.filter(|&p| p > 1) {
+                                        extern "C" {
+                                            fn kill(pid: i32, sig: i32) -> i32;
+                                        }
+                                        unsafe {
+                                            let _ = kill(-(id as i32), 9);
+                                        }
+                                    }
+                                    #[cfg(not(unix))]
+                                    let _ = pid;
+                                };
                                 let waited = tokio::select! {
                                     biased;
                                     _ = token.cancelled() => {
+                                        kill_pg(pgid);
                                         let _ = events_tx.send(SimEvent::Protocol {
                                             direction: "guard".into(),
-                                            summary: format!("Killed shell `{command}` on StopLatch/Esc"),
+                                            summary: format!("Killed shell process group `{command}` on StopLatch/Esc"),
                                         });
                                         Err("command cancelled".to_string())
                                     }
                                     res = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()) => {
                                         match res {
                                             Ok(Ok(o)) => Ok(o),
-                                            Ok(Err(e)) => Err(e.to_string()),
-                                            Err(_) => Err("command timed out".to_string()),
+                                            Ok(Err(e)) => {
+                                                kill_pg(pgid);
+                                                Err(e.to_string())
+                                            }
+                                            Err(_) => {
+                                                kill_pg(pgid);
+                                                Err("command timed out".to_string())
+                                            }
                                         }
                                     }
                                 };
@@ -470,6 +495,7 @@ impl CommandHandler for SimCommandHandler {
                             epoch,
                             step_id,
                             summary: proposal.expected_result.clone(),
+                            now_ms: now_ms(),
                         });
                     }
                     Err(err) => {
@@ -574,6 +600,7 @@ impl CommandHandler for SimCommandHandler {
                         epoch,
                         step_id,
                         summary: proposal.expected_result.clone(),
+                        now_ms: now_ms(),
                     });
                 }
             } else {
@@ -605,6 +632,7 @@ impl CommandHandler for SimCommandHandler {
                             epoch,
                             step_id,
                             summary: proposal.expected_result.clone(),
+                            now_ms: now_ms(),
                         });
                     }
                     Some(false) => {
@@ -1605,6 +1633,9 @@ async fn execute_live_tool(
             if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
                 return json!({"ok": false, "error": "gate closed"});
             }
+            if snap.executing || snap.queued_steps > 0 || snap.pending_consent.is_some() {
+                return json!({"ok": false, "error": "Another action or batch is already in progress; wait for it to finish"});
+            }
             let elems = desktop.ui_elements.lock().unwrap().clone();
             let task_id = snap
                 .active_brief
@@ -1660,11 +1691,19 @@ async fn execute_live_tool(
             };
             submit_and_await_batch(handle, desktop, obs_seq, proposals, &context_label).await
         }
-        other if parse_mcp_tool_name(other).is_some() => {
+        other if other.starts_with("mcp__") => {
             if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
                 return json!({"ok": false, "error": "gate closed"});
             }
-            let (server, tool) = parse_mcp_tool_name(other).unwrap();
+            let tools = mcp.list_tools().await;
+            let resolved = tools
+                .iter()
+                .find(|t| encode_mcp_tool_name(&t.server, &t.name) == other)
+                .map(|t| (t.server.clone(), t.name.clone()))
+                .or_else(|| parse_mcp_tool_name(other));
+            let Some((server, tool)) = resolved else {
+                return json!({"ok": false, "error": format!("MCP tool `{other}` not found")});
+            };
             let step_id = format!("mcp-{call_id}");
             let proposal = Proposal {
                 task_id: snap

@@ -795,6 +795,7 @@ pub fn run_seed(seed: u64, steps: usize) -> Result<SimReport, InvariantViolation
                         epoch: ep,
                         step_id: sid,
                         summary: "ok".into(),
+                        now_ms,
                     },
                 }
             }
@@ -1007,6 +1008,7 @@ pub async fn run_controller_chaos(seed: u64, iterations: usize) -> Result<usize,
                 epoch: snap.epoch,
                 step_id: sid,
                 summary: "ok".into(),
+                now_ms: i as u64,
             });
         }
         if i % 8 == 0 {
@@ -1061,12 +1063,17 @@ mod tests {
 
         let secret_samples = [
             "AIzaSyDemoKey1234567890abcdef",
+            "export GEM_KEY=AIzaSyDemoKey1234567890abcdef",
+            "TOKEN=ghp_1234567890abcdef1234567890abcdef",
+            "https://user:ghp_1234567890abcdef1234567890abcdef@github.com/repo",
             "ghp_1234567890abcdef1234567890abcdef",
             "sk-proj-1234567890abcdef1234567890",
             "sk_live_1234567890abcdef1234",
             "xoxb-1234567890-1234567890-abcdef",
             "AKIAIOSFODNN7EXAMPLE",
             "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "Bearer {{placeholder}} and Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "my password field: password=supersecretvalue123",
             "password=supersecretvalue123",
             "api_key: my-secret-token-value",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
@@ -1080,6 +1087,11 @@ mod tests {
                 "secret sample `{sample}` was not rejected: {err:?}"
             );
         }
+        // Secret inside tag must also be rejected (never silently dropped).
+        assert!(matches!(
+            store.save_memory("safe-key", "safe value", &["ghp_1234567890abcdef1234567890abcdef".into()], 99),
+            Err(MemoryError::SecretRejected)
+        ));
         assert!(store.list_memories(50).unwrap().is_empty());
 
         // Safe memory persists and recalls cleanly.

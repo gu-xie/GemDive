@@ -63,6 +63,7 @@ fn replay(trace: &str) -> usize {
                 epoch,
                 step_id: id.into(),
                 summary: String::new(),
+                now_ms: 0,
             },
             "pause" => Event::Interrupt {
                 reason: InterruptReason::PhysicalMouse,

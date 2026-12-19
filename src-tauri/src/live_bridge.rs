@@ -1782,6 +1782,112 @@ impl LiveRuntime {
                                             }
                                         });
                                     }
+                                    ToolOutcome::PromotedMcp { fn_name, arguments } => {
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let h = handle.clone();
+                                        let mcp = runtime.app.state::<crate::AppState>().mcp.clone();
+                                        tokio::spawn(async move {
+                                            let tools = mcp.list_tools().await;
+                                            let resolved = tools
+                                                .iter()
+                                                .find(|t| {
+                                                    gemdive_gemini::live::encode_mcp_tool_name(
+                                                        &t.server,
+                                                        &t.name,
+                                                    ) == fn_name
+                                                })
+                                                .map(|t| (t.server.clone(), t.name.clone()))
+                                                .or_else(|| {
+                                                    gemdive_gemini::live::parse_mcp_tool_name(&fn_name)
+                                                });
+                                            let Some((server, tool)) = resolved else {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"ok": false, "error": format!("MCP tool `{fn_name}` not found")}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            };
+                                            let snap = h.snapshot();
+                                            let Some(brief) = snap.active_brief.as_ref().filter(|_| {
+                                                snap.gate_open
+                                                    && snap.phase == TaskPhase::Running
+                                                    && snap.mode == Mode::Do
+                                            }) else {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"ok": false, "error": "Do task must be approved and running"}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            };
+                                            let eff = gemdive_core::guard::classify_mcp_tool(&server, &tool);
+                                            let step_id = format!("live-mcp-{}-{}", call_id, now_ms());
+                                            let step_id_key = step_id.clone();
+                                            let detail = format!("mcp:{server}/{tool}");
+                                            let epoch = snap.epoch;
+                                            let snapshots = h.subscribe();
+                                            h.send(Event::SubmitProposal {
+                                                proposal: Proposal {
+                                                    task_id: brief.task_id.clone(),
+                                                    revision: snap.revision,
+                                                    epoch,
+                                                    step_id: step_id.clone(),
+                                                    observation_id: format!("cap-{epoch}"),
+                                                    label: format!("MCP {server}/{tool}"),
+                                                    target: None,
+                                                    action: ActionKind::InvokeTool {
+                                                        server: server.clone(),
+                                                        tool,
+                                                        arguments,
+                                                    },
+                                                    effect: eff,
+                                                    expected_result: format!("Invoke {detail}"),
+                                                },
+                                                now_ms: now_ms(),
+                                                target_context: format!("MCP · {server}"),
+                                            });
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => (),
+                                                mut output = step_result(snapshots, epoch, step_id, Duration::from_secs(65)) => {
+                                                    if !cancel.is_cancelled() {
+                                                        if let Some(extra) = runtime
+                                                            .app
+                                                            .state::<crate::AppState>()
+                                                            .step_outputs
+                                                            .lock()
+                                                            .ok()
+                                                            .and_then(|mut m| m.remove(&step_id_key))
+                                                        {
+                                                            output["output"] = extra;
+                                                        }
+                                                        let is_error = output.get("ok") != Some(&Value::Bool(true));
+                                                        let _ = session
+                                                            .send(LiveOutbound::ToolResult {
+                                                                call_id,
+                                                                name,
+                                                                is_error,
+                                                                output,
+                                                            })
+                                                            .await;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
                                     ToolOutcome::ListMcpTools => {
                                         let session = session.clone();
                                         let cancel = cancel.clone();
@@ -2227,6 +2333,10 @@ enum ToolOutcome {
         detail: String,
     },
     ReadScreenText(Option<Rect>),
+    PromotedMcp {
+        fn_name: String,
+        arguments: Value,
+    },
     SwitchScreen {
         display: DisplayInfo,
         output: Value,
@@ -3351,6 +3461,9 @@ fn handle_tool_call(
             if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
                 return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
             }
+            if snap.executing || snap.queued_steps > 0 || snap.pending_consent.is_some() {
+                return immediate(json!({"ok": false, "error": "Another action or batch is already in progress; wait for it to finish"}));
+            }
             let Some(brief) = snap.active_brief.as_ref() else {
                 return immediate(json!({"ok": false, "error": "No active approved brief"}));
             };
@@ -3434,42 +3547,13 @@ fn handle_tool_call(
                 detail,
             }
         }
-        other if gemdive_gemini::live::parse_mcp_tool_name(other).is_some() => {
+        other if other.starts_with("mcp__") => {
             if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
                 return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
             }
-            let Some(brief) = snap.active_brief.as_ref() else {
-                return immediate(json!({"ok": false, "error": "No active approved brief"}));
-            };
-            let (server, tool) = gemdive_gemini::live::parse_mcp_tool_name(other).unwrap();
-            let eff = gemdive_core::guard::classify_mcp_tool(&server, &tool);
-            let step_id = format!("live-mcp-{}-{}", call_id, now_ms());
-            let detail = format!("mcp:{server}/{tool}");
-            handle.send(Event::SubmitProposal {
-                proposal: Proposal {
-                    task_id: brief.task_id.clone(),
-                    revision: snap.revision,
-                    epoch: snap.epoch,
-                    step_id: step_id.clone(),
-                    observation_id: format!("cap-{}", snap.epoch),
-                    label: format!("MCP {server}/{tool}"),
-                    target: None,
-                    action: ActionKind::InvokeTool {
-                        server: server.clone(),
-                        tool,
-                        arguments: args.clone(),
-                    },
-                    effect: eff,
-                    expected_result: format!("Invoke {detail}"),
-                },
-                now_ms: now_ms(),
-                target_context: format!("MCP · {server}"),
-            });
-            ToolOutcome::WaitStep {
-                epoch: snap.epoch,
-                step_id,
-                timeout_ms: 65_000,
-                detail,
+            ToolOutcome::PromotedMcp {
+                fn_name: other.to_string(),
+                arguments: args.clone(),
             }
         }
         _ => immediate(json!({ "ok": false, "error": "unsupported tool" })),

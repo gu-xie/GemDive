@@ -65,6 +65,13 @@ pub fn contains_secret_material(text: &str) -> bool {
     if lower.contains("-----begin") && lower.contains("private key") {
         return true;
     }
+    let is_delim = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | '(' | '}' | '{' | '=' | ':' | '@' | '/' | '[' | ']' | '&' | '?'
+            )
+    };
     // Well-known high-entropy provider key prefixes.
     for prefix in [
         "aiza",       // Google / Gemini API keys (AIza...)
@@ -87,39 +94,58 @@ pub fn contains_secret_material(text: &str) -> bool {
         "akia",       // AWS access key ID
         "asia",       // AWS STS access key ID
     ] {
-        for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '}' | '{')) {
+        for token in text.split(is_delim) {
             let t_lower = token.to_ascii_lowercase();
             if let Some(rest) = t_lower.strip_prefix(prefix) {
-                if rest.len() >= 10 && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+                if rest.len() >= 10
+                    && rest
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                {
                     return true;
                 }
             }
         }
     }
     // Generic `sk-<20+ alnum>` secret tokens.
-    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';')) {
+    for token in text.split(is_delim) {
         if let Some(rest) = token.strip_prefix("sk-") {
-            if rest.len() >= 20 && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+            if rest.len() >= 20
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            {
                 return true;
             }
         }
     }
-    // `Bearer <token>` authorization header values.
-    if let Some(idx) = lower.find("bearer ") {
+    // Check ALL `Bearer <token>` authorization header occurrences (not just the first).
+    for (idx, _) in lower.match_indices("bearer ") {
         let after = text[idx + 7..].trim_start();
-        let tok = after.split_whitespace().next().unwrap_or("");
+        let tok = after.split(is_delim).next().unwrap_or("");
         if tok.len() >= 16 && !tok.starts_with("{{") {
             return true;
         }
     }
-    // Inline credential assignments like `api_key=...`, `password=...`, `secret: ...`.
-    for kw in ["api_key", "apikey", "password", "passwd", "client_secret", "access_token", "refresh_token", "auth_token"] {
-        if let Some(pos) = lower.find(kw) {
+    // Check ALL inline credential assignments (`api_key=...`, `password=...`, etc.).
+    for kw in [
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+    ] {
+        for (pos, _) in lower.match_indices(kw) {
             let after = lower[pos + kw.len()..].trim_start();
             if let Some(rest) = after.strip_prefix('=').or_else(|| after.strip_prefix(':')) {
                 let val = rest
                     .trim_start_matches([' ', '"', '\''])
-                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}'))
+                    .split(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | '&')
+                    })
                     .next()
                     .unwrap_or("");
                 if val.len() >= 6 && !val.starts_with("{{") {
@@ -355,13 +381,16 @@ impl MemoryStore {
         if value.is_empty() || value.len() > 2048 || value.contains('\0') {
             return Err(MemoryError::InvalidInput("memory value must be 1..=2048 chars".into()));
         }
-        if contains_secret_material(key) || contains_secret_material(value) {
+        if contains_secret_material(key)
+            || contains_secret_material(value)
+            || tags.iter().any(|t| contains_secret_material(t))
+        {
             return Err(MemoryError::SecretRejected);
         }
         let clean_tags: Vec<String> = tags
             .iter()
             .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty() && t.len() <= 48 && !contains_secret_material(t))
+            .filter(|t| !t.is_empty() && t.len() <= 48)
             .take(8)
             .collect();
         let tags_json = serde_json::to_string(&clean_tags).unwrap_or_else(|_| "[]".into());

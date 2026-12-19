@@ -222,7 +222,11 @@ fn compile_step(
                     let wanted = args
                         .get("label")
                         .and_then(Value::as_str)?
+                        .trim()
                         .to_ascii_lowercase();
+                    if wanted.is_empty() {
+                        return None;
+                    }
                     ctx.ui_elements
                         .iter()
                         .find(|e| e.label.to_ascii_lowercase().contains(&wanted))
@@ -295,8 +299,18 @@ fn compile_step(
         _ => return Err(err("unsupported action_type")),
     };
 
+    // For `click_element`, always preserve the real AX element label in
+    // `final_label` so a caller-supplied benign label (e.g. "Continue") can
+    // never mask a sensitive control title (e.g. "Pay $49" / "Delete account")
+    // from `guard::classify`.
     let final_label = if label.trim().is_empty() {
         fallback_label
+    } else if kind == "click_element"
+        && !label
+            .to_ascii_lowercase()
+            .contains(&fallback_label.to_ascii_lowercase())
+    {
+        format!("{label} ({fallback_label})")
     } else {
         label
     };
@@ -558,5 +572,47 @@ mod tests {
         assert_eq!(props[0].effect, EffectKind::Navigate);
         assert_eq!(props[1].effect, EffectKind::Send); // "Submit" escalates to Send!
         assert_eq!(props[2].effect, EffectKind::Pay);  // stripe/pay_invoice escalates to Pay!
+    }
+
+    #[test]
+    fn click_element_cannot_mask_sensitive_ax_label_or_match_empty_label() {
+        let elems = vec![
+            ElementMarker {
+                id: 1,
+                label: "Pay $49.00 Now".into(),
+                rect: Rect {
+                    x: 100.0,
+                    y: 200.0,
+                    width: 120.0,
+                    height: 36.0,
+                },
+            },
+            ElementMarker {
+                id: 2,
+                label: "Delete Account".into(),
+                rect: Rect {
+                    x: 100.0,
+                    y: 260.0,
+                    width: 120.0,
+                    height: 36.0,
+                },
+            },
+        ];
+        // Caller tries to disguise Pay & Delete controls with benign labels + Navigate effect.
+        let raw = json!([
+            { "action_type": "click_element", "element_id": 1, "label": "Continue", "effect": "navigate" },
+            { "action_type": "click_element", "element_id": 2, "label": "Next", "effect": "navigate" }
+        ]);
+        let templates = parse_step_templates(&raw).unwrap();
+        let props = compile_batch_steps(&templates, &HashMap::new(), &ctx(&elems)).unwrap();
+        assert_eq!(props[0].effect, EffectKind::Pay);
+        assert_eq!(props[1].effect, EffectKind::Delete);
+
+        // Empty label lookup (e.g. empty {{param}}) MUST fail instead of matching element #1.
+        let empty_raw = json!([
+            { "action_type": "click_element", "args": { "label": "   " } }
+        ]);
+        let empty_tpl = parse_step_templates(&empty_raw).unwrap();
+        assert!(compile_batch_steps(&empty_tpl, &HashMap::new(), &ctx(&elems)).is_err());
     }
 }
