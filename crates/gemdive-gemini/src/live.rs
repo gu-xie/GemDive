@@ -323,12 +323,12 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
         json!({
             "type": "function",
             "name": "run_goal",
-            "description": "Execute a multi-step click/navigation goal rapidly using Gemini Decision 2 (~150 ms per click, silent, zero output tokens). Prefer this over calling request_step repeatedly when navigating menus, settings, Finder, or clicking a sequence of named controls. Hands back control if typing is needed or it is unsure.",
+            "description": "Drive a requested task all the way to visually verified completion using multimodal Gemini Decision 2 (live screenshot + Accessibility controls) with automatic follow-up actions (AX clicks, scroll, Enter, and visual planner escalation when typing or web navigation is needed). Re-verifies the screen after every step until done.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "goal": { "type": "string", "description": "Desired end state (e.g. 'The Bluetooth page is open in System Settings')." },
-                    "max_steps": { "type": "integer", "description": "Optional max clicks (default 8, max 12)." }
+                    "goal": { "type": "string", "description": "Desired end state (e.g. 'Chrome is open to github.com' or 'The Bluetooth page is open in System Settings')." },
+                    "max_steps": { "type": "integer", "description": "Optional max verify-and-act cycles (default 8, max 12)." }
                 },
                 "required": ["goal"]
             }

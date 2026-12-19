@@ -75,6 +75,14 @@ pub enum Event {
         summary: String,
         now_ms: u64,
     },
+    /// Marks a routine in-flight step as failed without pausing the task or
+    /// closing the input gate, freeing the scheduler and cancelling any queued
+    /// tail steps in the same batch so the caller can re-observe and recover.
+    ActionFailed {
+        epoch: u64,
+        step_id: String,
+        reason: String,
+    },
     BeginVerification {
         epoch: u64,
         completed: usize,
@@ -132,6 +140,7 @@ pub struct TaskEngine {
     pub pending_consent: Option<ConsentRequest>,
     pub permissions: PermissionsState,
     pub completed_steps: usize,
+    pub last_step_error: Option<String>,
     pub status_override: Option<(String, String)>,
     pub transcript: Option<String>,
     pub dev_mode: bool,
@@ -164,6 +173,7 @@ impl TaskEngine {
             pending_consent: None,
             permissions: PermissionsState::default(),
             completed_steps: 0,
+            last_step_error: None,
             status_override: None,
             transcript: None,
             dev_mode,
@@ -177,6 +187,7 @@ impl TaskEngine {
 
     fn bump_epoch(&mut self, floor: Option<u64>) -> u64 {
         self.scheduler.cancel();
+        self.last_step_error = None;
         let next = self.epoch + 1;
         self.epoch = floor.map_or(next, |f| f.max(next));
         self.epoch
@@ -253,6 +264,8 @@ impl TaskEngine {
 
         TaskSnapshot {
             acknowledged: self.scheduler.acknowledgements(),
+            failed_steps: self.scheduler.refused(),
+            last_step_error: self.last_step_error.clone(),
             executing: self.scheduler.busy(),
             mode: self.mode,
             phase: self.phase,
@@ -791,6 +804,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 return cmds;
             }
             engine.completed_steps += 1;
+            engine.last_step_error = None;
             engine.overlay.target_ring = None;
             engine.overlay.typing_caret = None;
             if engine.mode == Mode::Do && engine.gate_open {
@@ -809,6 +823,23 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 }
                 cmds.extend(reduce(engine, next));
             }
+        }
+
+        Event::ActionFailed {
+            epoch,
+            step_id,
+            reason,
+        } => {
+            if epoch != engine.epoch || !engine.scheduler.fail(&step_id) {
+                return cmds;
+            }
+            engine.last_step_error = Some(reason);
+            engine.overlay.target_ring = None;
+            engine.overlay.typing_caret = None;
+            if engine.mode == Mode::Do && engine.gate_open {
+                engine.overlay.cursor_visible = true;
+            }
+            cmds.push(Command::PublishSnapshot);
         }
 
         Event::BeginVerification { epoch, completed } => {
@@ -1845,5 +1876,59 @@ mod tests {
         assert_eq!(e.phase, TaskPhase::Running);
         assert!(e.gate_open);
         assert!(e.snapshot().session_approved);
+    }
+
+    #[test]
+    fn action_failed_keeps_run_armed_cancels_batch_tail_and_allows_retry() {
+        let mut e = armed_engine();
+        let rev = e.revision;
+        let epoch = e.epoch;
+        let p1 = sample_proposal(rev, epoch, "s-1", EffectKind::Navigate);
+        let p2 = sample_proposal(rev, epoch, "s-2", EffectKind::Navigate);
+        let cmds = reduce(
+            &mut e,
+            Event::SubmitBatch {
+                proposals: vec![p1, p2],
+                now_ms: 1_000,
+                target_context: "Chrome".into(),
+            },
+        );
+        assert!(cmds.iter().any(|c| matches!(c, Command::DispatchAction(_))));
+        assert!(e.scheduler.busy());
+        assert_eq!(e.scheduler.pending_len(), 1);
+
+        // Routine failure must NOT pause or close the gate, must cancel s-2, and must free scheduler.
+        let fail_cmds = reduce(
+            &mut e,
+            Event::ActionFailed {
+                epoch,
+                step_id: "s-1".into(),
+                reason: "Target shifted while page loaded".into(),
+            },
+        );
+        assert_eq!(fail_cmds, vec![Command::PublishSnapshot]);
+        assert_eq!(e.phase, TaskPhase::Running);
+        assert!(e.gate_open);
+        assert_eq!(e.epoch, epoch);
+        assert!(!e.scheduler.busy());
+        assert_eq!(e.scheduler.pending_len(), 0);
+        let snap = e.snapshot();
+        assert!(snap.failed_steps.contains(&"s-1".to_string()));
+        assert_eq!(
+            snap.last_step_error.as_deref(),
+            Some("Target shifted while page loaded")
+        );
+
+        // Subsequent retry on the same epoch dispatches cleanly without needing Resume.
+        let p3 = sample_proposal(rev, epoch, "s-3", EffectKind::Navigate);
+        let retry_cmds = reduce(
+            &mut e,
+            Event::SubmitProposal {
+                proposal: p3,
+                now_ms: 1_200,
+                target_context: "Chrome".into(),
+            },
+        );
+        assert!(retry_cmds.iter().any(|c| matches!(c, Command::DispatchAction(_))));
     }
 }

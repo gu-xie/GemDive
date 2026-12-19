@@ -7,7 +7,7 @@ mod telemetry;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -42,7 +42,11 @@ use gemdive_input::{
 };
 use keychain::ApiKeyStatus;
 use live_bridge::{LiveRuntime, VoicePrefs};
-use telemetry::{TelemetryLog, TelemetrySnapshot};
+use telemetry::{
+    DiagnosticsExportResult, DiagnosticsStatus, TelemetryLog, TelemetrySnapshot,
+};
+
+static PANIC_TELEMETRY: OnceLock<Arc<TelemetryLog>> = OnceLock::new();
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 #[cfg(target_os = "macos")]
@@ -110,6 +114,8 @@ pub struct AppSettings {
     pub auto_hide_delay_ms: u64,
     #[serde(default)]
     pub allow_screenshots: bool,
+    #[serde(default = "default_persist_telemetry")]
+    pub persist_telemetry: bool,
     pub voice_enabled: bool,
     pub voice_volume: f32,
     pub voice_name: String,
@@ -124,6 +130,10 @@ pub struct AppSettings {
 
 fn default_hotkey_shortcut() -> String {
     "Control+Space".into()
+}
+
+fn default_persist_telemetry() -> bool {
+    true
 }
 
 fn format_shortcut_label(shortcut: &str) -> String {
@@ -145,6 +155,7 @@ impl Default for AppSettings {
             auto_hide_dock: true,
             auto_hide_delay_ms: 4_000,
             allow_screenshots: false,
+            persist_telemetry: true,
             voice_enabled: true,
             voice_volume: 1.0,
             voice_name: "Fola".into(),
@@ -185,6 +196,9 @@ impl AppSettings {
         }
         if let Some(v) = memory.get_setting("allow_screenshots") {
             s.allow_screenshots = v == "1";
+        }
+        if let Some(v) = memory.get_setting("persist_telemetry") {
+            s.persist_telemetry = v != "0";
         }
         if let Some(v) = memory.get_setting("voice_enabled") {
             s.voice_enabled = v != "0";
@@ -239,6 +253,10 @@ impl AppSettings {
         let _ = memory.set_setting(
             "allow_screenshots",
             if self.allow_screenshots { "1" } else { "0" },
+        );
+        let _ = memory.set_setting(
+            "persist_telemetry",
+            if self.persist_telemetry { "1" } else { "0" },
         );
         let _ = memory.set_setting("voice_enabled", if self.voice_enabled { "1" } else { "0" });
         let _ = memory.set_setting("voice_volume", &format!("{:.2}", self.voice_volume));
@@ -633,9 +651,29 @@ fn needs_sync_post_capture(proposal: &Proposal) -> bool {
 }
 
 /// Only consent-gated actions or explicit `target` patches require a blocking
-/// pre-action capture and strict `VerificationFailed` pause on unchanged pixels.
+/// pre-action capture and strict verification check.
 fn needs_strict_verification(proposal: &Proposal) -> bool {
     proposal.effect.requires_consent() || proposal.target.is_some()
+}
+
+/// Routine non-consent actions fail cleanly via `Event::ActionFailed` so the
+/// task stays `Running` (no spurious pause during Chrome navigation or dynamic
+/// UI transitions). Sensitive consent-gated actions always fail closed and pause.
+fn fail_or_pause_step(
+    handle: &TaskHandle,
+    proposal: &Proposal,
+    reason: InterruptReason,
+    message: impl Into<String>,
+) {
+    if proposal.effect.requires_consent() {
+        handle.interrupt_now(reason);
+    } else {
+        handle.send(Event::ActionFailed {
+            epoch: proposal.epoch,
+            step_id: proposal.step_id.clone(),
+            reason: message.into(),
+        });
+    }
 }
 
 impl CommandHandler for ShellHandler {
@@ -667,7 +705,12 @@ impl CommandHandler for ShellHandler {
                     validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision)
                 {
                     warn!(%err, "proposal rejected by guard validator");
-                    handle.interrupt_now(InterruptReason::VerificationFailed);
+                    fail_or_pause_step(
+                        &handle,
+                        &proposal,
+                        InterruptReason::VerificationFailed,
+                        format!("Action rejected by guard: {err}"),
+                    );
                     return;
                 }
                 let state = app.state::<AppState>();
@@ -700,10 +743,15 @@ impl CommandHandler for ShellHandler {
                     Err(err) => {
                         warn!(%step_id, %err, "capability action failed");
                         if let Ok(mut map) = outputs.lock() {
-                            map.insert(step_id, serde_json::json!({ "error": err }));
+                            map.insert(step_id.clone(), serde_json::json!({ "error": err }));
                         }
                         if !stale() {
-                            handle.interrupt_now(InterruptReason::VerificationFailed);
+                            fail_or_pause_step(
+                                &handle,
+                                &proposal,
+                                InterruptReason::VerificationFailed,
+                                err,
+                            );
                         }
                     }
                 }
@@ -733,7 +781,12 @@ impl CommandHandler for ShellHandler {
 
             if let Err(err) = validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision) {
                 warn!(%err, "proposal rejected by guard validator");
-                handle.interrupt_now(InterruptReason::VerificationFailed);
+                fail_or_pause_step(
+                    &handle,
+                    &proposal,
+                    InterruptReason::VerificationFailed,
+                    format!("Action rejected by guard: {err}"),
+                );
                 return;
             }
 
@@ -773,14 +826,29 @@ impl CommandHandler for ShellHandler {
                 || proposal.observation_id.starts_with("audio-")
             {
                 let Some(seen) = pinned.as_ref() else {
-                    handle.interrupt_now(InterruptReason::TargetShifted);
+                    fail_or_pause_step(
+                        &handle,
+                        &proposal,
+                        InterruptReason::TargetShifted,
+                        "Observation expired before action ran; retry with the latest screenshot",
+                    );
                     return;
                 };
-                if !is_screen_recording_granted()
-                    || is_secure_event_input_enabled()
-                    || active_display.is_some_and(|id| id != seen.frame.meta.display_id)
-                {
-                    handle.interrupt_now(InterruptReason::VerificationFailed);
+                if is_secure_event_input_enabled() {
+                    handle.interrupt_now(InterruptReason::FocusLost);
+                    return;
+                }
+                if !is_screen_recording_granted() {
+                    handle.interrupt_now(InterruptReason::PermissionLost);
+                    return;
+                }
+                if active_display.is_some_and(|id| id != seen.frame.meta.display_id) {
+                    fail_or_pause_step(
+                        &handle,
+                        &proposal,
+                        InterruptReason::TargetShifted,
+                        "Active display changed before action ran; retry on the active display",
+                    );
                     return;
                 }
             }
@@ -791,8 +859,12 @@ impl CommandHandler for ShellHandler {
                 if stale() {
                     return;
                 }
-                if !is_screen_recording_granted() || is_secure_event_input_enabled() {
-                    handle.interrupt_now(InterruptReason::VerificationFailed);
+                if is_secure_event_input_enabled() {
+                    handle.interrupt_now(InterruptReason::FocusLost);
+                    return;
+                }
+                if !is_screen_recording_granted() {
+                    handle.interrupt_now(InterruptReason::PermissionLost);
                     return;
                 }
                 let ts = now_ms();
@@ -808,9 +880,14 @@ impl CommandHandler for ShellHandler {
                     Some(f) => (f, true),
                     None => match capture_display(active_display, format!("pre-{step_id}"), ts) {
                         Ok(f) => (Arc::new(f), false),
-                        Err(_) => {
+                        Err(err) => {
                             if !stale() {
-                                handle.interrupt_now(InterruptReason::VerificationFailed);
+                                fail_or_pause_step(
+                                    &handle,
+                                    &proposal,
+                                    InterruptReason::VerificationFailed,
+                                    format!("Screen capture failed before action: {err}"),
+                                );
                             }
                             return;
                         }
@@ -830,7 +907,12 @@ impl CommandHandler for ShellHandler {
                     if let Some(prev_frame) = prev {
                         if !patch_matches(&prev_frame, &fresh, scaled, DEFAULT_PATCH_MAX_DIFF) {
                             if !stale() {
-                                handle.interrupt_now(InterruptReason::TargetShifted);
+                                fail_or_pause_step(
+                                    &handle,
+                                    &proposal,
+                                    InterruptReason::TargetShifted,
+                                    "Target region changed before action ran; retry with the latest screenshot",
+                                );
                             }
                             return;
                         }
@@ -847,9 +929,15 @@ impl CommandHandler for ShellHandler {
                 if let Some(ax) = probe_element_at(target.center()) {
                     if !matches_expected(&ax, &proposal.label) {
                         warn!(%step_id, ?ax, label = %proposal.label, "AX identity mismatch; blocking");
-                        app.state::<AppState>()
-                            .handle
-                            .interrupt_now(InterruptReason::TargetShifted);
+                        fail_or_pause_step(
+                            &handle,
+                            &proposal,
+                            InterruptReason::TargetShifted,
+                            format!(
+                                "Control under target no longer matches '{}'; retry with updated screen",
+                                proposal.label
+                            ),
+                        );
                         return;
                     }
                 }
@@ -859,7 +947,7 @@ impl CommandHandler for ShellHandler {
                 return;
             }
             if strict_verify && !is_screen_recording_granted() {
-                handle.interrupt_now(InterruptReason::VerificationFailed);
+                handle.interrupt_now(InterruptReason::PermissionLost);
                 return;
             }
             // Snapshot the FrameCache version before actuating so SCStream callers
@@ -879,7 +967,12 @@ impl CommandHandler for ShellHandler {
                 let allowed = current.as_ref().is_some_and(|f| seen.permits(&proposal, f));
                 if !allowed {
                     if !stale() {
-                        handle.interrupt_now(InterruptReason::TargetShifted);
+                        fail_or_pause_step(
+                            &handle,
+                            &proposal,
+                            InterruptReason::TargetShifted,
+                            "Window or focus changed before action ran; retry with updated screen",
+                        );
                     }
                     return;
                 }
@@ -914,7 +1007,12 @@ impl CommandHandler for ShellHandler {
                             Some(proposal.label.clone()),
                         );
                         if !stale() {
-                            handle.interrupt_now(InterruptReason::TargetShifted);
+                            fail_or_pause_step(
+                                &handle,
+                                &proposal,
+                                InterruptReason::TargetShifted,
+                                "Blocked click on empty desktop wallpaper; target a window control instead",
+                            );
                         }
                         return;
                     }
@@ -1057,13 +1155,23 @@ impl CommandHandler for ShellHandler {
                                 Some(proposal.label.clone()),
                             );
                             if !stale() {
-                                handle.interrupt_now(InterruptReason::TargetShifted);
+                                fail_or_pause_step(
+                                    &handle,
+                                    &proposal,
+                                    InterruptReason::TargetShifted,
+                                    "Click triggered macOS Show Desktop; windows restored — retry on target window",
+                                );
                             }
                             return;
                         }
                     }
                     if !observed {
-                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                        fail_or_pause_step(
+                            &handle,
+                            &proposal,
+                            InterruptReason::VerificationFailed,
+                            "Screen did not visibly change after action; re-check target",
+                        );
                         return;
                     }
                     let state = app.state::<AppState>();
@@ -1120,7 +1228,12 @@ impl CommandHandler for ShellHandler {
                 Err(err) => {
                     warn!(%err, "action dispatch aborted");
                     if !stale() {
-                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                        fail_or_pause_step(
+                            &handle,
+                            &proposal,
+                            InterruptReason::VerificationFailed,
+                            format!("Input dispatch failed: {err}"),
+                        );
                     }
                 }
             }
@@ -2026,6 +2139,7 @@ fn update_settings(
         .live
         .set_audio_output(settings.voice_enabled, settings.voice_volume);
     state.live.set_voice_prefs(settings.to_voice_prefs());
+    state.telemetry.set_persist_enabled(settings.persist_telemetry);
     apply_content_protection(&app, settings.allow_screenshots);
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     let snap = state.handle.snapshot();
@@ -2049,6 +2163,37 @@ fn get_telemetry(state: State<'_, AppState>) -> TelemetrySnapshot {
 fn clear_telemetry(app: AppHandle, state: State<'_, AppState>) {
     state.telemetry.clear();
     let _ = app.emit(TELEMETRY_EVENT, &state.telemetry.snapshot());
+}
+
+#[tauri::command]
+fn get_diagnostics_status(state: State<'_, AppState>) -> DiagnosticsStatus {
+    state.telemetry.diagnostics_status()
+}
+
+#[tauri::command]
+fn export_diagnostics_bundle(
+    state: State<'_, AppState>,
+) -> Result<DiagnosticsExportResult, String> {
+    state
+        .telemetry
+        .export_diagnostics_bundle(env!("CARGO_PKG_VERSION"))
+}
+
+#[tauri::command]
+fn reveal_diagnostics_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state
+        .telemetry
+        .log_dir()
+        .unwrap_or_else(telemetry::default_app_log_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open logs folder: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2186,7 +2331,8 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle) {
+fn quit_app(app: AppHandle, state: State<'_, AppState>) {
+    state.telemetry.mark_clean_exit();
     app.exit(0);
 }
 
@@ -2709,11 +2855,6 @@ pub(crate) async fn run_hydrogen_plan(
                 live_bridge::step_result(rx, snap.epoch, id, Duration::from_secs(timeout)).await;
             if result["ok"] != true {
                 report.failed += 1;
-                if state.handle.latch().allows(snap.epoch) {
-                    state
-                        .handle
-                        .interrupt_now(InterruptReason::VerificationFailed);
-                }
                 return Ok(report);
             }
             report.acknowledged += 1;
@@ -3901,22 +4042,35 @@ fn setup_tray(
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Ok(home) = std::env::var("HOME") {
-            let path = std::path::PathBuf::from(home)
-                .join("Library/Application Support/com.guxie.gemdive/crash.log");
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                use std::io::Write;
-                let thread = std::thread::current();
-                let name = thread.name().unwrap_or("<unnamed>");
-                let bt = std::backtrace::Backtrace::force_capture();
-                let _ = writeln!(file, "\n=== PANIC at ms={} thread={name} ===\n{info}\n{bt}", now_ms());
+        let log_dir = PANIC_TELEMETRY
+            .get()
+            .and_then(|t| t.log_dir())
+            .unwrap_or_else(telemetry::default_app_log_dir);
+        let path = log_dir.join("crash.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let bt = std::backtrace::Backtrace::force_capture();
+        let summary = format!("thread={name}: {info}");
+        let flight_recorder = PANIC_TELEMETRY
+            .get()
+            .map(|t| t.format_panic_flight_recorder(&summary, 40));
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                file,
+                "\n=== PANIC at ms={} version={} thread={name} ===\n{info}\n{bt}",
+                now_ms(),
+                env!("CARGO_PKG_VERSION")
+            );
+            if let Some(fr) = flight_recorder {
+                let _ = write!(file, "{fr}");
             }
         }
         prev(info);
@@ -3951,7 +4105,16 @@ pub fn run() {
                 });
 
             let initial_settings = AppSettings::load(&memory);
-            let telemetry = Arc::new(TelemetryLog::new());
+            let log_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| telemetry::default_app_log_dir());
+            let telemetry = Arc::new(TelemetryLog::with_storage(
+                log_dir,
+                env!("CARGO_PKG_VERSION"),
+                initial_settings.persist_telemetry,
+            ));
+            let _ = PANIC_TELEMETRY.set(Arc::clone(&telemetry));
             let settings = Arc::new(Mutex::new(initial_settings.clone()));
             let hold_mode = Arc::new(AtomicBool::new(
                 initial_settings.hotkey_mode == HotkeyMode::Hold,
@@ -4218,6 +4381,9 @@ pub fn run() {
             test_live_voice,
             get_telemetry,
             clear_telemetry,
+            get_diagnostics_status,
+            export_diagnostics_bundle,
+            reveal_diagnostics_folder,
             open_settings,
             set_dock_pinned,
             dismiss_dock,
@@ -4253,8 +4419,15 @@ pub fn run() {
             dev_trigger_consent_demo,
             dev_input_proof_of_life,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running GemDive");
+        .build(tauri::generate_context!())
+        .expect("error while building GemDive")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.telemetry.mark_clean_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

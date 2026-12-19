@@ -68,6 +68,19 @@ impl<T> Scheduler<T> {
         self.active = None;
         true
     }
+    /// Marks the active step as refused without pausing the task, clears the
+    /// active slot, and cancels any queued tail steps so dependent actions in a
+    /// batch never run after an earlier step failed.
+    pub fn fail(&mut self, id: &str) -> bool {
+        if !self.mark(id, Status::Refused) {
+            return false;
+        }
+        self.active = None;
+        while let Some((queued_id, _)) = self.queue.pop_front() {
+            self.record(&queued_id, Status::Cancelled);
+        }
+        true
+    }
     pub fn next_pending(&mut self) -> Option<T> {
         self.queue.pop_front().map(|(_, v)| v)
     }
@@ -83,6 +96,13 @@ impl<T> Scheduler<T> {
         self.history
             .iter()
             .filter(|(_, s)| *s == Status::Acknowledged)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+    pub fn refused(&self) -> Vec<String> {
+        self.history
+            .iter()
+            .filter(|(_, s)| *s == Status::Refused)
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -105,5 +125,23 @@ mod tests {
         assert!(!q.finish("a"));
         assert_eq!(q.next_pending(), None);
         assert_eq!(q.history().last().unwrap().1, Status::Cancelled);
+    }
+
+    #[test]
+    fn fail_discards_queued_tail_and_frees_scheduler() {
+        let mut q = Scheduler::default();
+        q.start("step-1");
+        assert!(q.defer("step-2".into(), 2));
+        assert!(q.defer("step-3".into(), 3));
+        assert!(!q.fail("step-2"));
+        assert!(q.fail("step-1"));
+        assert!(!q.busy());
+        assert_eq!(q.pending_len(), 0);
+        assert_eq!(q.refused(), vec!["step-1".to_string()]);
+        assert!(q.acknowledgements().is_empty());
+        assert!(!q.finish("step-1"));
+        q.start("step-4");
+        assert!(q.finish("step-4"));
+        assert_eq!(q.acknowledgements(), vec!["step-4".to_string()]);
     }
 }

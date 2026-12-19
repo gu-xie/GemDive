@@ -284,6 +284,36 @@
 
         <!-- Telemetry Tab -->
         <section class="panel" id="tab-telemetry" role="tabpanel" hidden>
+          <div class="group diag-group">
+            <div class="row">
+              <div class="copy">
+                <strong>Save telemetry &amp; crash logs to disk</strong>
+                <small>Continuously appends scrubbed telemetry events (under 1 MB, rotated automatically) so crashes and stalls can be diagnosed after restart.</small>
+              </div>
+              <label class="switch">
+                <input id="persistTelemetryToggle" type="checkbox" checked />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="crash-banner" id="crashBanner" hidden>
+              <div class="crash-banner-head">
+                <strong id="crashBannerTitle">Previous crash or macOS report detected</strong>
+                <span class="mono" id="crashBannerMeta"></span>
+              </div>
+              <small class="mono" id="crashBannerDetail"></small>
+            </div>
+            <div class="row sub-row">
+              <div class="copy">
+                <strong>Crash &amp; telemetry diagnostics bundle</strong>
+                <small class="mono" id="diagStatusText">Checking local diagnostics…</small>
+              </div>
+              <div class="tel-actions">
+                <button class="btn-secondary" id="exportDiagBtn" type="button">Save Diagnostics…</button>
+                <button class="btn-sm" id="revealLogsBtn" type="button">Open Logs Folder</button>
+              </div>
+            </div>
+          </div>
+
           <div class="tel-toolbar">
             <div class="mono usage-chip" id="telUsage">0s Duplex · 0 in / 0 out</div>
             <div class="tel-actions">
