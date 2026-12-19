@@ -173,6 +173,8 @@ pub fn classify_command(command: &str) -> crate::EffectKind {
     let tokens: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
         .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches('-'))
+        .filter(|s| !s.is_empty())
         .collect();
     let has_token = |list: &[&str]| tokens.iter().any(|t| list.contains(t));
 
@@ -181,9 +183,12 @@ pub fn classify_command(command: &str) -> crate::EffectKind {
     }
     if has_token(&[
         "rm", "rmdir", "unlink", "dd", "mkfs", "kill", "killall", "pkill", "diskutil", "sudo",
-        "chmod", "chown", "truncate", "shred", "drop",
+        "chmod", "chown", "truncate", "shred", "drop", "delete",
     ]) || lower.contains("git reset")
         || lower.contains("git clean")
+        || lower.contains("git branch -d")
+        || lower.contains("git branch -m")
+        || lower.contains("git branch -c")
         || lower.contains("--force")
     {
         return Delete;
@@ -199,10 +204,16 @@ pub fn classify_command(command: &str) -> crate::EffectKind {
 
     let has_shell_meta = command.contains([';', '|', '&', '>', '<', '`', '\n', '\r'])
         || command.contains("$(");
-    if !has_shell_meta {
+    let has_dangerous_flag = has_token(&[
+        "exec", "execdir", "ok", "okdir", "output", "out", "fprint", "fprintf", "fls", "in-place",
+    ]) || lower.contains(" -o ")
+        || lower.contains(" -i ")
+        || lower.contains("--output=");
+    if !has_shell_meta && !has_dangerous_flag {
         let mut parts = command.split_whitespace();
         let bin = parts.next().unwrap_or("");
         let sub = parts.next().unwrap_or("");
+        let rest_count = parts.count();
         let safe_read = matches!(
             bin,
             "ls" | "pwd"
@@ -224,7 +235,8 @@ pub fn classify_command(command: &str) -> crate::EffectKind {
                 | "stat"
                 | "file"
         ) || (bin == "git"
-            && matches!(sub, "status" | "log" | "diff" | "branch" | "show" | "rev-parse"))
+            && (matches!(sub, "status" | "log" | "diff" | "show" | "rev-parse")
+                || (sub == "branch" && rest_count == 0)))
             || (matches!(bin, "cargo" | "rustc" | "node" | "npm" | "python3")
                 && matches!(sub, "--version" | "-v" | "-V"));
         if safe_read {
@@ -257,14 +269,49 @@ pub fn classify_mcp_tool(server: &str, tool: &str) -> crate::EffectKind {
     }
 
     let tool_lower = tool.to_ascii_lowercase();
-    let is_read = [
-        "get_", "list_", "search_", "read_", "find_", "query_", "fetch_", "describe_", "inspect_",
-        "next_", "status", "lookup_",
-    ]
-    .iter()
-    .any(|p| tool_lower.starts_with(p) || tool_lower.contains(&format!("_{p}")))
-        || matches!(words.first().copied(), Some("get" | "list" | "search" | "read" | "find" | "query" | "fetch" | "status"))
-        || words.iter().any(|w| matches!(*w, "list" | "search" | "read" | "get" | "next" | "query" | "status"));
+    let tool_words: Vec<&str> = tool_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_mutating_verb = tool_words.iter().any(|w| {
+        matches!(
+            *w,
+            "create"
+                | "update"
+                | "write"
+                | "set"
+                | "edit"
+                | "modify"
+                | "put"
+                | "patch"
+                | "overwrite"
+                | "install"
+                | "uninstall"
+                | "add"
+                | "append"
+                | "replace"
+                | "exec"
+                | "run"
+                | "eval"
+                | "apply"
+                | "move"
+                | "rename"
+                | "copy"
+                | "upload"
+                | "download"
+                | "approve"
+                | "close"
+                | "archive"
+        )
+    });
+    let is_read = !has_mutating_verb
+        && (["get_", "list_", "search_", "read_", "find_", "query_", "fetch_", "describe_", "inspect_", "next_", "status", "lookup_"]
+            .iter()
+            .any(|p| tool_lower.starts_with(p) || tool_lower.contains(&format!("_{p}")))
+            || matches!(
+                tool_words.first().copied(),
+                Some("get" | "list" | "search" | "read" | "find" | "query" | "fetch" | "status")
+            ));
 
     if is_read {
         Read
@@ -393,12 +440,19 @@ mod tests {
         assert_eq!(classify_command("ls -la"), EffectKind::Read);
         assert_eq!(classify_command("rm -rf /tmp/demo"), EffectKind::Delete);
         assert_eq!(classify_command("sudo reboot"), EffectKind::Delete);
+        assert_eq!(classify_command("find . -delete"), EffectKind::Delete);
+        assert_eq!(classify_command("find . -exec id \\;"), EffectKind::Confirm);
+        assert_eq!(classify_command("git branch -D feature"), EffectKind::Delete);
+        assert_eq!(classify_command("git branch new-branch"), EffectKind::Confirm);
+        assert_eq!(classify_command("git log --output=/tmp/out"), EffectKind::Confirm);
         assert_eq!(classify_command("git push origin main"), EffectKind::Send);
         assert_eq!(classify_command("ls && echo hi"), EffectKind::Confirm);
         assert_eq!(classify_command("python3 script.py"), EffectKind::Confirm);
 
         assert_eq!(classify_mcp_tool("github", "list_prs"), EffectKind::Read);
         assert_eq!(classify_mcp_tool("calendar", "next_event"), EffectKind::Read);
+        assert_eq!(classify_mcp_tool("config", "update_list_item"), EffectKind::Confirm);
+        assert_eq!(classify_mcp_tool("config", "get_and_overwrite"), EffectKind::Confirm);
         assert_eq!(classify_mcp_tool("slack", "send_message"), EffectKind::Send);
         assert_eq!(classify_mcp_tool("stripe", "pay_invoice"), EffectKind::Pay);
         assert_eq!(classify_mcp_tool("github", "delete_repo"), EffectKind::Delete);
