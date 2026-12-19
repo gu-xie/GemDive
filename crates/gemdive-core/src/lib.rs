@@ -14,7 +14,7 @@ pub use local_cmd::{parse_local_command, LocalCommand};
 pub use memory::{MemoryError, MemoryStore, TaskCheckpoint, UsageEntry, UsageTotals};
 pub use reducer::{reduce, Command, Event, TaskEngine};
 pub use state::{
-    ActionKind, ApprovalChannel, ConsentRequest, EffectKind, EngineCard, EngineStatus,
-    InterruptReason, Mode, OverlayState, OverlayVisualState, PermissionsState, PillTone, Point,
-    Proposal, Rect, TaskBrief, TaskPhase, TaskSnapshot,
+    ActionKind, ApprovalChannel, ConsentRequest, EffectKind, ElementMarker, EngineCard,
+    EngineStatus, InterruptReason, Mode, OverlayState, OverlayVisualState, PermissionsState,
+    PillTone, Point, Proposal, Rect, TaskBrief, TaskPhase, TaskSnapshot,
 };

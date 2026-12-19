@@ -1245,6 +1245,7 @@ dependencies = [
  "gemdive-core",
  "gemdive-gemini",
  "gemdive-input",
+ "gemdive-mcp",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -1305,6 +1306,7 @@ dependencies = [
  "gemdive-executor",
  "rusqlite",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1343,12 +1345,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "gemdive-mcp"
+version = "0.1.18"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "gemdive-sim"
 version = "0.1.18"
 dependencies = [
  "futures-util",
  "gemdive-core",
  "gemdive-gemini",
+ "gemdive-mcp",
  "serde",
  "serde_json",
  "tokio",

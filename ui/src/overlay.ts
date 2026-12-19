@@ -34,6 +34,7 @@ const cursorWrap = document.getElementById("cursorWrap")!;
 const cursorImg = document.getElementById("cursorImg") as HTMLImageElement;
 const cursorPill = document.getElementById("cursorPill")!;
 const targetRing = document.getElementById("targetRing")!;
+const somLayer = document.getElementById("somLayer")!;
 const typingCaret = document.getElementById("typingCaret")!;
 const edgeGlow = document.getElementById("edgeGlow")!;
 
@@ -137,6 +138,22 @@ function render(snap: TaskSnapshot): void {
     typingCaret.style.top = `${ov.typingCaret.y - originY - 9}px`;
   } else {
     typingCaret.hidden = true;
+  }
+
+  const markers = ov.elementMarkers ?? [];
+  somLayer.replaceChildren();
+  for (const m of markers) {
+    const box = document.createElement("div");
+    box.className = "som-box";
+    box.style.left = `${m.rect.x - originX}px`;
+    box.style.top = `${m.rect.y - originY}px`;
+    box.style.width = `${m.rect.width}px`;
+    box.style.height = `${m.rect.height}px`;
+    const tag = document.createElement("span");
+    tag.className = "som-tag";
+    tag.textContent = `#${m.id}`;
+    box.appendChild(tag);
+    somLayer.appendChild(box);
   }
 }
 

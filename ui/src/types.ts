@@ -36,6 +36,12 @@ export interface Rect {
   height: number;
 }
 
+export interface ElementMarker {
+  id: number;
+  label: string;
+  rect: Rect;
+}
+
 export interface OverlayState {
   visual: OverlayVisualState;
   cursorVisible: boolean;
@@ -47,6 +53,7 @@ export interface OverlayState {
   pillTone: PillTone;
   targetRing: Rect | null;
   typingCaret: Point | null;
+  elementMarkers?: ElementMarker[];
 }
 
 export interface EngineCard {

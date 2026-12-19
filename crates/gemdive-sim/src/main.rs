@@ -464,6 +464,56 @@ const WORKBENCH_HTML: &str = r##"<!doctype html>
     }
 
     window.__gemdiveWorkbench = {
+      setTitle(text) {
+        const el = document.querySelector(".menubar-left strong");
+        if (el) el.textContent = text;
+      },
+      setScenarios(items) {
+        const list = document.getElementById("scenarioList");
+        list.replaceChildren();
+        for (const it of items) {
+          const row = document.createElement("div");
+          row.className = "sc-item pending";
+          row.dataset.sc = it.id;
+          const name = document.createElement("span");
+          name.className = "sc-name";
+          name.textContent = it.label;
+          const status = document.createElement("span");
+          status.className = "sc-status";
+          status.textContent = "PENDING";
+          row.append(name, status);
+          list.appendChild(row);
+        }
+      },
+      collectArenaElements() {
+        const rect = arenaFrame.getBoundingClientRect();
+        const doc = arenaFrame.contentDocument;
+        if (!doc) return [];
+        const out = [];
+        const pushEl = (el, label) => {
+          const br = el.getBoundingClientRect();
+          out.push({
+            id: out.length + 1,
+            label,
+            rect: {
+              x: Math.round(rect.left + br.left),
+              y: Math.round(rect.top + br.top),
+              width: Math.round(br.width),
+              height: Math.round(br.height),
+            },
+          });
+        };
+        const restart = doc.querySelector("#restart");
+        if (restart) pushEl(restart, "Restart");
+        const target = doc.querySelector("main button.target");
+        if (target) pushEl(target, "Green Target (Hit)");
+        const buttons = Array.from(doc.querySelectorAll("main button"));
+        for (let i = 0; i < buttons.length && out.length < 10; i++) {
+          if (buttons[i] === target) continue;
+          if (i % 7 === 0) pushEl(buttons[i], `Cell ${i + 1}`);
+        }
+        return out;
+      },
       setOccluder(visible) {
         document.getElementById("occluder").classList.toggle("visible", Boolean(visible));
       },
@@ -772,6 +822,36 @@ async fn handle_conn(
         )
         .await;
         return write_json(&mut stream, 200, &json!({"ok": true, "mode": mode})).await;
+    }
+
+    if method == "POST" && path == "/api/sim/connect_mcp" {
+        let payload: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let name = payload.get("name").and_then(Value::as_str).unwrap_or("workspace");
+        let command = payload.get("command").and_then(Value::as_str).unwrap_or("node");
+        let args: Vec<String> = payload
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        return match rt.connect_mcp_server(name, command, args).await {
+            Ok(count) => write_json(&mut stream, 200, &json!({"ok": true, "tools": count})).await,
+            Err(err) => write_json(&mut stream, 200, &json!({"ok": false, "error": err})).await,
+        };
+    }
+
+    if method == "POST" && path == "/api/sim/ui_elements" {
+        let payload: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let elems: Vec<gemdive_core::ElementMarker> = payload
+            .get("elements")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        *rt.desktop.ui_elements.lock().unwrap() = elems;
+        return write_json(&mut stream, 200, &json!({"ok": true})).await;
     }
 
     if method == "POST" && path == "/api/sim/scenario" {

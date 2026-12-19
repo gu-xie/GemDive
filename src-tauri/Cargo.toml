@@ -19,6 +19,7 @@ gemdive-capture.workspace = true
 gemdive-core.workspace = true
 gemdive-gemini.workspace = true
 gemdive-input.workspace = true
+gemdive-mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png"] }

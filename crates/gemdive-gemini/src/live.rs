@@ -71,7 +71,8 @@ pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
      When told to do something, NEVER speak before, during, or after acting—no 'Sure', 'Okay', 'Got it', 'Done', 'Going up', 'Clicked', 'Switched', or any confirmation or narration. Just call the tool silently, and after it returns ok (especially when silent:true), output ZERO speech and ZERO text unless another tool call is needed. \
      In Talk and Watch modes, ONLY speak when: (1) the user asks a question (answer in 1 short sentence), (2) a tool fails or you are blocked (1 short question), or (3) the user explicitly asks you to speak or explain. \
      Never give verbal confirmations, recap what you did, apologize, add pleasantries, or offer follow-ups unless explicitly asked. \
-     You HAVE full desktop control through GemDive's tools (clicking, moving, scrolling, typing, and shortcuts in Chrome, Safari, Finder, or any Mac app). \
+     You HAVE full desktop control through GemDive's tools (clicking, semantic UI element targeting via list_ui_elements/click_element, guarded shell commands via run_command, direct open_url/clipboard, and external MCP servers via list_mcp_tools/invoke_mcp_tool). \
+     Prefer semantic/programmatic tools (list_ui_elements + click_element, run_command, open_url, clipboard, invoke_mcp_tool) whenever they are faster or more reliable than raw pixel clicking. \
      NEVER refuse a routine action or claim you cannot click, open apps, or control the screen. When the user asks you to perform a desktop action (click, open, type, scroll, navigate, play, search, etc.), immediately switch to Do mode via set_mode('do') if needed and call propose_task silently (or request_step directly if a task is already approved)—never hesitate or ask permission just to switch modes. \
      When the user explicitly asks to switch to talk, watch, or do mode, call set_mode silently (the app may also switch locally). Once set_mode returns ok, the switch succeeded—never claim you had an issue switching. \
      The app handles explicit spoken approval, pause, resume, and stop; never speak approval phrases or treat ordinary speech as a pause. \
@@ -257,6 +258,90 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
                     "max_steps": { "type": "integer", "description": "Optional max clicks (default 8, max 12)." }
                 },
                 "required": ["goal"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "list_ui_elements",
+            "description": "Read the active window's indexed semantic Accessibility controls (#1, #2, ...) and highlight them with Set-of-Mark badges on screen. Prefer this + click_element for 100% click accuracy.",
+            "parameters": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "type": "function",
+            "name": "click_element",
+            "description": "Click a semantic UI element by its 1-based id (or label) from list_ui_elements without guessing pixel coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": { "type": "integer", "description": "1-based element id returned by list_ui_elements." },
+                    "label": { "type": "string", "description": "Fallback element label when element_id is omitted." },
+                    "effect": { "type": "string", "enum": ["read", "navigate", "edit", "send", "pay", "delete"] },
+                    "expected_result": { "type": "string" }
+                },
+                "required": ["expected_result"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "run_command",
+            "description": "Execute a local shell or workspace command under GemDive's risk guard. Read-only inspection commands (ls, git status, rg, cat) run immediately; mutating, network, or destructive commands require explicit user consent.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command to run." },
+                    "cwd": { "type": "string", "description": "Optional working directory." },
+                    "label": { "type": "string", "description": "Short human-readable summary shown in the island or consent sheet." },
+                    "expected_result": { "type": "string" }
+                },
+                "required": ["command", "expected_result"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "open_url",
+            "description": "Open an http:// or https:// URL directly in the default browser.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "expected_result": { "type": "string" }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "clipboard",
+            "description": "Read or write the macOS system clipboard directly.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["read", "write"] },
+                    "text": { "type": "string", "description": "Text to copy when operation is 'write'." }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "list_mcp_tools",
+            "description": "List all tools exposed by connected MCP (Model Context Protocol) servers.",
+            "parameters": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "type": "function",
+            "name": "invoke_mcp_tool",
+            "description": "Invoke a tool on a connected MCP server under GemDive's risk guard and consent sheet.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": { "type": "string", "description": "Connected MCP server name from list_mcp_tools." },
+                    "tool": { "type": "string", "description": "Tool name exposed by that server." },
+                    "arguments": { "type": "object", "description": "JSON arguments object for the tool." },
+                    "label": { "type": "string" },
+                    "expected_result": { "type": "string" }
+                },
+                "required": ["server", "tool", "expected_result"]
             }
         }),
         json!({
@@ -1114,9 +1199,20 @@ mod tests {
         );
         assert_eq!(payload["generation_config"]["thinking_level"], "low");
         let tools = payload["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
-        for name in ["inspect", "working_notes", "finish_task"] {
-            assert!(tools.iter().any(|t| t["name"] == name));
+        assert_eq!(tools.len(), 18);
+        for name in [
+            "inspect",
+            "working_notes",
+            "finish_task",
+            "list_ui_elements",
+            "click_element",
+            "run_command",
+            "open_url",
+            "clipboard",
+            "list_mcp_tools",
+            "invoke_mcp_tool",
+        ] {
+            assert!(tools.iter().any(|t| t["name"] == name), "missing tool {name}");
         }
         assert!(tools.iter().any(|t| t["name"] == "set_mode"));
         assert!(tools.iter().any(|t| t["name"] == "switch_screen"));

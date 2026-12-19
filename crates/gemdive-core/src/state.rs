@@ -151,6 +151,25 @@ pub enum ActionKind {
         modifiers: Vec<String>,
     },
     Wait { ms: u64 },
+    /// Open an `http://` or `https://` URL directly in the default browser.
+    OpenUrl { url: String },
+    /// Launch or focus a local application by name.
+    OpenApp { name: String },
+    /// Write plain text directly to the system clipboard.
+    ClipboardWrite { text: String },
+    /// Execute a bounded shell/workspace command under the risk classifier.
+    RunCommand {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    /// Invoke a tool exposed by a connected MCP (Model Context Protocol) server.
+    InvokeTool {
+        server: String,
+        tool: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+    },
 }
 
 /// Stamped action proposal bound to the task revision and cancellation epoch.
@@ -234,6 +253,15 @@ pub enum PillTone {
     Paused,
 }
 
+/// Indexed semantic UI control rendered as a Set-of-Mark badge on the overlay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementMarker {
+    pub id: usize,
+    pub label: String,
+    pub rect: Rect,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayState {
@@ -253,6 +281,8 @@ pub struct OverlayState {
     pub pill_tone: PillTone,
     pub target_ring: Option<Rect>,
     pub typing_caret: Option<Point>,
+    #[serde(default)]
+    pub element_markers: Vec<ElementMarker>,
 }
 
 impl Default for OverlayState {
@@ -268,6 +298,7 @@ impl Default for OverlayState {
             pill_tone: PillTone::Cobalt,
             target_ring: None,
             typing_caret: None,
+            element_markers: Vec::new(),
         }
     }
 }

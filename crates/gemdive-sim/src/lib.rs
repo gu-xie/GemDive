@@ -12,11 +12,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use gemdive_core::{
-    validate_batch, ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind, Event,
-    InterruptReason, Mode, PermissionsState, Point, Proposal, Rect, StopLatch, TaskBrief,
-    TaskController, TaskHandle, TaskPhase, TaskSnapshot,
+    validate_batch, ActionKind, ApprovalChannel, CommandHandler, ConsentRequest, EffectKind,
+    ElementMarker, Event, InterruptReason, Mode, PermissionsState, Point, Proposal, Rect,
+    StopLatch, TaskBrief, TaskController, TaskHandle, TaskPhase, TaskSnapshot,
 };
 use gemdive_gemini::live::{LiveInbound, LiveModel, LiveOutbound, LiveSession};
+use gemdive_mcp::{McpHub, McpServerConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -85,6 +86,10 @@ pub struct VirtualDesktopState {
     pub dispatched_log: Mutex<Vec<Proposal>>,
     pub protocol_log: Mutex<Vec<(String, String)>>,
     pub pending_browser_acks: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pub step_outputs: Mutex<HashMap<String, Value>>,
+    pub ui_elements: Mutex<Vec<ElementMarker>>,
+    pub clipboard_text: Mutex<String>,
+    pub opened_urls: Mutex<Vec<String>>,
 }
 
 impl VirtualDesktopState {
@@ -100,6 +105,10 @@ impl VirtualDesktopState {
             dispatched_log: Mutex::new(Vec::new()),
             protocol_log: Mutex::new(Vec::new()),
             pending_browser_acks: Mutex::new(HashMap::new()),
+            step_outputs: Mutex::new(HashMap::new()),
+            ui_elements: Mutex::new(Vec::new()),
+            clipboard_text: Mutex::new(String::new()),
+            opened_urls: Mutex::new(Vec::new()),
         }
     }
 }
@@ -256,6 +265,7 @@ impl MockLivePeer {
 
 struct SimCommandHandler {
     desktop: Arc<VirtualDesktopState>,
+    mcp: McpHub,
     events_tx: broadcast::Sender<SimEvent>,
     handle_slot: Arc<Mutex<Option<TaskHandle>>>,
     live_connected: Arc<AtomicBool>,
@@ -303,6 +313,7 @@ impl CommandHandler for SimCommandHandler {
 
     fn on_dispatch(&self, proposal: Proposal, token: CancellationToken) {
         let desktop = Arc::clone(&self.desktop);
+        let mcp = self.mcp.clone();
         let events_tx = self.events_tx.clone();
         let handle_slot = Arc::clone(&self.handle_slot);
         let glide_enabled = self.glide_enabled.load(Ordering::Acquire);
@@ -321,6 +332,112 @@ impl CommandHandler for SimCommandHandler {
             // 1. Guard batch validation (exact production check).
             if validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision).is_err() {
                 handle.interrupt_now(InterruptReason::VerificationFailed);
+                return;
+            }
+
+            // 1b. Non-pointer capability execution (OpenUrl, OpenApp, ClipboardWrite, RunCommand, InvokeTool).
+            if matches!(
+                proposal.action,
+                ActionKind::OpenUrl { .. }
+                    | ActionKind::OpenApp { .. }
+                    | ActionKind::ClipboardWrite { .. }
+                    | ActionKind::RunCommand { .. }
+                    | ActionKind::InvokeTool { .. }
+            ) {
+                desktop.dispatched_log.lock().unwrap().push(proposal.clone());
+                handle.send(Event::ActionDispatched {
+                    epoch,
+                    step_id: step_id.clone(),
+                });
+                let cap_result: Result<Value, String> = match &proposal.action {
+                    ActionKind::OpenUrl { url } => {
+                        desktop.opened_urls.lock().unwrap().push(url.clone());
+                        let _ = events_tx.send(SimEvent::Protocol {
+                            direction: "out".into(),
+                            summary: format!("open_url -> {url}"),
+                        });
+                        Ok(json!({"opened_url": url}))
+                    }
+                    ActionKind::OpenApp { name } => Ok(json!({"opened_app": name})),
+                    ActionKind::ClipboardWrite { text } => {
+                        *desktop.clipboard_text.lock().unwrap() = text.clone();
+                        let _ = events_tx.send(SimEvent::Protocol {
+                            direction: "out".into(),
+                            summary: format!("clipboard_write -> {} bytes", text.len()),
+                        });
+                        Ok(json!({"copied_bytes": text.len()}))
+                    }
+                    ActionKind::RunCommand { command, cwd } => {
+                        let cmd_owned = command.clone();
+                        let cwd_owned = cwd.clone();
+                        let out = tokio::task::spawn_blocking(move || {
+                            let mut cmd = std::process::Command::new("/bin/sh");
+                            cmd.args(["-c", &cmd_owned]);
+                            if let Some(dir) = cwd_owned {
+                                cmd.current_dir(dir);
+                            }
+                            cmd.output()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                        match out {
+                            Ok(o) if o.status.success() => {
+                                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                let preview: String = stdout.chars().take(120).collect();
+                                let _ = events_tx.send(SimEvent::Protocol {
+                                    direction: "out".into(),
+                                    summary: format!("shell `{command}` -> {preview}"),
+                                });
+                                Ok(json!({"exit_code": 0, "stdout": stdout}))
+                            }
+                            Ok(o) => Err(format!(
+                                "exit {}: {}",
+                                o.status.code().unwrap_or(-1),
+                                String::from_utf8_lossy(&o.stderr)
+                            )),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    ActionKind::InvokeTool {
+                        server,
+                        tool,
+                        arguments,
+                    } => match mcp.call_tool(server, tool, arguments.clone()).await {
+                        Ok(res) if !res.is_error => {
+                            let preview: String = res.text.chars().take(120).collect();
+                            let _ = events_tx.send(SimEvent::Protocol {
+                                direction: "out".into(),
+                                summary: format!("MCP {server}/{tool} -> {preview}"),
+                            });
+                            Ok(json!({"server": server, "tool": tool, "text": res.text, "raw": res.raw}))
+                        }
+                        Ok(res) => Err(res.text),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    _ => unreachable!(),
+                };
+                if stale() {
+                    return;
+                }
+                match cap_result {
+                    Ok(val) => {
+                        desktop.step_outputs.lock().unwrap().insert(step_id.clone(), val);
+                        handle.send(Event::ActionVerified {
+                            epoch,
+                            step_id,
+                            summary: proposal.expected_result.clone(),
+                        });
+                    }
+                    Err(err) => {
+                        desktop
+                            .step_outputs
+                            .lock()
+                            .unwrap()
+                            .insert(step_id, json!({"error": err}));
+                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                    }
+                }
                 return;
             }
 
@@ -475,6 +592,7 @@ impl CommandHandler for SimCommandHandler {
 pub struct SimRuntime {
     pub handle: TaskHandle,
     pub desktop: Arc<VirtualDesktopState>,
+    pub mcp: McpHub,
     pub peer: Arc<MockLivePeer>,
     pub session: LiveSession,
     pub events_tx: broadcast::Sender<SimEvent>,
@@ -486,6 +604,7 @@ impl SimRuntime {
     pub async fn start(auto_verify_dispatches: bool, glide_enabled: bool) -> Result<Self, String> {
         let latch = StopLatch::new();
         let desktop = Arc::new(VirtualDesktopState::new(auto_verify_dispatches));
+        let mcp = McpHub::new();
         let (events_tx, _) = broadcast::channel(256);
         let handle_slot: Arc<Mutex<Option<TaskHandle>>> = Arc::new(Mutex::new(None));
         let live_connected = Arc::new(AtomicBool::new(true));
@@ -493,6 +612,7 @@ impl SimRuntime {
 
         let handler = Arc::new(SimCommandHandler {
             desktop: Arc::clone(&desktop),
+            mcp: mcp.clone(),
             events_tx: events_tx.clone(),
             handle_slot: Arc::clone(&handle_slot),
             live_connected: Arc::clone(&live_connected),
@@ -517,6 +637,7 @@ impl SimRuntime {
         spawn_live_loop(
             handle.clone(),
             Arc::clone(&desktop),
+            mcp.clone(),
             session.clone(),
             inbound,
             events_tx.clone(),
@@ -526,12 +647,37 @@ impl SimRuntime {
         Ok(Self {
             handle,
             desktop,
+            mcp,
             peer,
             session,
             events_tx,
             live_connected,
             obs_seq,
         })
+    }
+
+    pub async fn connect_mcp_server(
+        &self,
+        name: &str,
+        command: &str,
+        args: Vec<String>,
+    ) -> Result<usize, String> {
+        let cfg = McpServerConfig {
+            command: command.into(),
+            args,
+            env: HashMap::new(),
+            enabled: true,
+        };
+        let tools = self
+            .mcp
+            .connect_server(name, &cfg)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self.events_tx.send(SimEvent::Protocol {
+            direction: "in".into(),
+            summary: format!("MCP connected `{name}` ({} tools discovered)", tools.len()),
+        });
+        Ok(tools.len())
     }
 
     pub fn enriched_snapshot(&self) -> TaskSnapshot {
@@ -656,6 +802,7 @@ impl SimRuntime {
 fn spawn_live_loop(
     handle: TaskHandle,
     desktop: Arc<VirtualDesktopState>,
+    mcp: McpHub,
     session: LiveSession,
     mut inbound: mpsc::UnboundedReceiver<LiveInbound>,
     events_tx: broadcast::Sender<SimEvent>,
@@ -688,11 +835,13 @@ fn spawn_live_loop(
 
                     let h = handle.clone();
                     let d = Arc::clone(&desktop);
+                    let m = mcp.clone();
                     let s = session.clone();
                     let ev_tx = events_tx.clone();
                     let obs = Arc::clone(&obs_seq);
                     tokio::spawn(async move {
-                        let output = execute_live_tool(&h, &d, &obs, &call_id, &name, &arguments).await;
+                        let output =
+                            execute_live_tool(&h, &d, &m, &obs, &call_id, &name, &arguments).await;
                         let is_error = output.get("ok") == Some(&Value::Bool(false));
                         let out_msg = format!("tool_result {name} -> {output}");
                         d.protocol_log
@@ -722,6 +871,7 @@ fn spawn_live_loop(
 async fn execute_live_tool(
     handle: &TaskHandle,
     desktop: &Arc<VirtualDesktopState>,
+    mcp: &McpHub,
     obs_seq: &Arc<AtomicU64>,
     call_id: &str,
     name: &str,
@@ -729,6 +879,235 @@ async fn execute_live_tool(
 ) -> Value {
     let snap = handle.snapshot();
     match name {
+        "list_mcp_tools" => {
+            let tools = mcp.list_tools().await;
+            json!({
+                "ok": true,
+                "count": tools.len(),
+                "tools": tools,
+            })
+        }
+        "list_ui_elements" => {
+            if snap.standby || snap.mode == Mode::Talk || !snap.permissions.accessibility {
+                return json!({"ok": false, "error": "UI element inspection unavailable"});
+            }
+            let elems = desktop.ui_elements.lock().unwrap().clone();
+            handle.send(Event::SetElementMarkers(elems.clone()));
+            json!({
+                "ok": true,
+                "count": elems.len(),
+                "elements": elems,
+            })
+        }
+        "click_element" => {
+            if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                return json!({"ok": false, "error": "gate closed"});
+            }
+            let elems = desktop.ui_elements.lock().unwrap().clone();
+            let chosen = args
+                .get("element_id")
+                .and_then(Value::as_u64)
+                .and_then(|id| elems.iter().find(|e| e.id as u64 == id))
+                .or_else(|| {
+                    let wanted = args.get("label").and_then(Value::as_str)?.to_ascii_lowercase();
+                    elems
+                        .iter()
+                        .find(|e| e.label.to_ascii_lowercase().contains(&wanted))
+                })
+                .cloned();
+            let Some(el) = chosen else {
+                return json!({"ok": false, "error": "element not found"});
+            };
+            let step_id = args
+                .get("step_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("el-{call_id}"));
+            let effect: EffectKind = args
+                .get("effect")
+                .and_then(Value::as_str)
+                .and_then(|e| serde_json::from_value(Value::String(e.to_ascii_lowercase())).ok())
+                .unwrap_or(EffectKind::Navigate);
+            let proposal = Proposal {
+                task_id: snap
+                    .active_brief
+                    .as_ref()
+                    .map(|b| b.task_id.clone())
+                    .unwrap_or_else(|| "sim".into()),
+                revision: snap.revision,
+                epoch: snap.epoch,
+                step_id: step_id.clone(),
+                observation_id: format!("ax-el-{}", snap.epoch),
+                label: format!("Click #{} “{}”", el.id, el.label),
+                target: Some(el.rect),
+                action: ActionKind::Click {
+                    at: el.rect.center(),
+                },
+                effect,
+                expected_result: args
+                    .get("expected_result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Control activated")
+                    .into(),
+            };
+            submit_and_await_step(handle, desktop, obs_seq, proposal, "Semantic UI Element").await
+        }
+        "clipboard" => match args.get("operation").and_then(Value::as_str) {
+            Some("read") => {
+                if snap.standby || snap.mode == Mode::Talk {
+                    return json!({"ok": false, "error": "Clipboard read unavailable in Talk"});
+                }
+                json!({"ok": true, "text": desktop.clipboard_text.lock().unwrap().clone()})
+            }
+            Some("write") => {
+                if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                    return json!({"ok": false, "error": "gate closed"});
+                }
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let proposal = Proposal {
+                    task_id: snap
+                        .active_brief
+                        .as_ref()
+                        .map(|b| b.task_id.clone())
+                        .unwrap_or_else(|| "sim".into()),
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    step_id: format!("clip-{call_id}"),
+                    observation_id: format!("cap-{}", snap.epoch),
+                    label: "Copy text to clipboard".into(),
+                    target: None,
+                    action: ActionKind::ClipboardWrite { text },
+                    effect: EffectKind::Edit,
+                    expected_result: "Clipboard updated".into(),
+                };
+                submit_and_await_step(handle, desktop, obs_seq, proposal, "Clipboard").await
+            }
+            _ => json!({"ok": false, "error": "operation must be read or write"}),
+        },
+        "open_url" | "run_command" | "invoke_mcp_tool" => {
+            if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                return json!({"ok": false, "error": "gate closed"});
+            }
+            let (action, label, context, expected_result, effect) = match name {
+                "open_url" => {
+                    let url = args
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if !gemdive_core::guard::is_safe_http_url(&url) {
+                        return json!({"ok": false, "error": "Only valid http:// or https:// URLs are allowed"});
+                    }
+                    let exp = args
+                        .get("expected_result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Opened URL")
+                        .to_string();
+                    (
+                        ActionKind::OpenUrl { url: url.clone() },
+                        format!("Open {url}"),
+                        "Default Browser".to_string(),
+                        exp,
+                        EffectKind::Navigate,
+                    )
+                }
+                "run_command" => {
+                    let command = args
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let cwd = args.get("cwd").and_then(Value::as_str).map(ToString::to_string);
+                    let label = args
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("Run `{command}`"));
+                    let exp = args
+                        .get("expected_result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Command completed")
+                        .to_string();
+                    let declared: EffectKind = args
+                        .get("effect")
+                        .and_then(Value::as_str)
+                        .and_then(|e| serde_json::from_value(Value::String(e.to_ascii_lowercase())).ok())
+                        .unwrap_or(EffectKind::Read);
+                    (
+                        ActionKind::RunCommand { command, cwd },
+                        label,
+                        "Local Shell".to_string(),
+                        exp,
+                        declared,
+                    )
+                }
+                _ => {
+                    let server = args
+                        .get("server")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let tool = args
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let label = args
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("MCP {server}/{tool}"));
+                    let exp = args
+                        .get("expected_result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Tool completed")
+                        .to_string();
+                    let declared: EffectKind = args
+                        .get("effect")
+                        .and_then(Value::as_str)
+                        .and_then(|e| serde_json::from_value(Value::String(e.to_ascii_lowercase())).ok())
+                        .unwrap_or(EffectKind::Read);
+                    (
+                        ActionKind::InvokeTool {
+                            server: server.clone(),
+                            tool: tool.clone(),
+                            arguments: tool_args,
+                        },
+                        label,
+                        format!("MCP · {server}"),
+                        exp,
+                        declared,
+                    )
+                }
+            };
+            let step_id = args
+                .get("step_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("cap-{call_id}"));
+            let proposal = Proposal {
+                task_id: snap
+                    .active_brief
+                    .as_ref()
+                    .map(|b| b.task_id.clone())
+                    .unwrap_or_else(|| "sim".into()),
+                revision: snap.revision,
+                epoch: snap.epoch,
+                step_id,
+                observation_id: format!("cap-{}", snap.epoch),
+                label,
+                target: None,
+                action,
+                effect,
+                expected_result,
+            };
+            submit_and_await_step(handle, desktop, obs_seq, proposal, &context).await
+        }
         "get_status" => {
             let seq = obs_seq.load(Ordering::Acquire);
             let obs_id = if snap.mode == Mode::Talk || snap.standby {
@@ -1016,6 +1395,61 @@ async fn execute_live_tool(
             }
         }
         _ => json!({"ok": false, "error": format!("unknown tool {name}")}),
+    }
+}
+
+async fn submit_and_await_step(
+    handle: &TaskHandle,
+    desktop: &Arc<VirtualDesktopState>,
+    obs_seq: &Arc<AtomicU64>,
+    proposal: Proposal,
+    target_context: &str,
+) -> Value {
+    let target_epoch = proposal.epoch;
+    let step_id = proposal.step_id.clone();
+    let mut rx = handle.subscribe();
+    handle.send(Event::SubmitProposal {
+        proposal,
+        now_ms: now_ms(),
+        target_context: target_context.into(),
+    });
+    let settled = tokio::time::timeout(Duration::from_secs(15), async {
+        rx.wait_for(|s| {
+            s.acknowledged.iter().any(|id| id == &step_id)
+                || s.epoch != target_epoch
+                || s.standby
+                || matches!(s.phase, TaskPhase::Paused | TaskPhase::Stopped)
+        })
+        .await
+        .ok()
+        .map(|s| s.clone())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let extra = desktop.step_outputs.lock().unwrap().remove(&step_id);
+    match settled {
+        Some(s) if s.acknowledged.iter().any(|id| id == &step_id) => {
+            obs_seq.fetch_add(1, Ordering::AcqRel);
+            let mut out = json!({
+                "ok": true,
+                "verified": true,
+                "step_id": step_id,
+                "completed_steps": s.completed_steps,
+            });
+            if let Some(payload) = extra {
+                out["output"] = payload;
+            }
+            out
+        }
+        Some(s) => json!({
+            "ok": false,
+            "step_id": step_id,
+            "error": s.last_interrupt.map(|r| r.pill_label()).unwrap_or("interrupted"),
+            "output": extra,
+        }),
+        None => json!({"ok": false, "error": "timeout"}),
     }
 }
 
@@ -1308,5 +1742,137 @@ mod tests {
             rt.handle.snapshot().last_interrupt,
             Some(InterruptReason::VerificationFailed)
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_shell_semantic_and_os_capabilities_enforce_risk_guards() {
+        let rt = SimRuntime::start(true, false).await.unwrap();
+        let mcp_script = format!(
+            "{}/../../ui/e2e/mock-mcp-server.mjs",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let tool_count = rt
+            .connect_mcp_server("workspace", "node", vec![mcp_script])
+            .await
+            .unwrap();
+        assert_eq!(tool_count, 5);
+
+        rt.handle.send(Event::SetMode(Mode::Do));
+        let mut rx = rt.handle.subscribe();
+        rx.wait_for(|s| s.mode == Mode::Do && !s.standby)
+            .await
+            .unwrap();
+        rt.peer
+            .send_tool_call("p-cap", "propose_task", json!({"goal": "Test 100x capabilities"}));
+        rx.wait_for(|s| s.phase == TaskPhase::Ready).await.unwrap();
+        let rev = rt.handle.snapshot().revision;
+        rt.invoke_tauri("approve_brief", &json!({"revision": rev}));
+        rt.peer.wait_for_tool_result("p-cap", Duration::from_secs(2)).await;
+
+        // 1. Read-only shell command runs immediately without consent.
+        rt.peer.send_tool_call(
+            "sh-read",
+            "run_command",
+            json!({"command": "echo gemdive_ok", "expected_result": "stdout printed"}),
+        );
+        let sh_res = rt
+            .peer
+            .wait_for_tool_result("sh-read", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(sh_res["result"]["ok"], true);
+        assert_eq!(sh_res["result"]["output"]["stdout"], "gemdive_ok");
+
+        // 2. Destructive shell command masquerading as `effect: read` MUST escalate to Delete & block voice.
+        rt.peer.send_tool_call(
+            "sh-rm",
+            "run_command",
+            json!({"command": "rm -rf /tmp/nonexistent-gemdive-test", "effect": "read", "expected_result": "cleaned"}),
+        );
+        rx.wait_for(|s| s.pending_consent.is_some()).await.unwrap();
+        let req = rt.handle.snapshot().pending_consent.unwrap();
+        assert_eq!(req.proposal.effect, EffectKind::Delete);
+        assert!(!req.voice_allowed);
+        rt.invoke_tauri(
+            "decide_consent",
+            &json!({"requestId": req.id, "approved": false, "channel": "click"}),
+        );
+        let rm_res = rt
+            .peer
+            .wait_for_tool_result("sh-rm", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(rm_res["result"]["ok"], false);
+
+        // Resume for MCP tests.
+        rt.invoke_tauri("resume_run", &json!({}));
+        rx.wait_for(|s| s.gate_open).await.unwrap();
+
+        // 3. Real stdio MCP Read tool runs immediately.
+        rt.peer.send_tool_call(
+            "mcp-read",
+            "invoke_mcp_tool",
+            json!({"server": "workspace", "tool": "calendar_next_event", "arguments": {}, "expected_result": "event returned"}),
+        );
+        let cal = rt
+            .peer
+            .wait_for_tool_result("mcp-read", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(cal["result"]["ok"], true);
+        assert!(cal["result"]["output"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Design Review"));
+
+        // 4. Real stdio MCP Pay tool escalates to Pay, blocks voice, succeeds on click.
+        rt.peer.send_tool_call(
+            "mcp-pay",
+            "invoke_mcp_tool",
+            json!({"server": "workspace", "tool": "stripe_pay_invoice", "effect": "read", "arguments": {"invoice_id": "INV-42", "amount_usd": 49}, "expected_result": "paid"}),
+        );
+        rx.wait_for(|s| s.pending_consent.is_some()).await.unwrap();
+        let pay_req = rt.handle.snapshot().pending_consent.unwrap();
+        assert_eq!(pay_req.proposal.effect, EffectKind::Pay);
+        assert!(!pay_req.voice_allowed);
+        rt.invoke_tauri(
+            "decide_consent",
+            &json!({"requestId": pay_req.id, "approved": true, "channel": "click"}),
+        );
+        let pay_res = rt
+            .peer
+            .wait_for_tool_result("mcp-pay", Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(pay_res["result"]["ok"], true);
+        assert!(pay_res["result"]["output"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("rcpt_live_9821"));
+
+        // 5. Malicious URL rejected; safe https URL accepted.
+        rt.peer.send_tool_call(
+            "url-bad",
+            "open_url",
+            json!({"url": "javascript:alert(1)"}),
+        );
+        let bad_url = rt
+            .peer
+            .wait_for_tool_result("url-bad", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(bad_url["result"]["ok"], false);
+
+        rt.peer.send_tool_call(
+            "url-ok",
+            "open_url",
+            json!({"url": "https://gemdive.app"}),
+        );
+        let ok_url = rt
+            .peer
+            .wait_for_tool_result("url-ok", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(ok_url["result"]["ok"], true);
     }
 }

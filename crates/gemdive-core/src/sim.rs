@@ -487,7 +487,7 @@ fn pick_proposal(
         _ => (EffectKind::Navigate, "Trash old files"),
     };
 
-    let action = match rng.range(4) {
+    let action = match rng.range(10) {
         0 => ActionKind::Click {
             at: Point {
                 x: 100.0 + (rng.range(800) as f64),
@@ -502,9 +502,35 @@ fn pick_proposal(
             dy: -160,
             at: None,
         },
-        _ => ActionKind::KeyChord {
+        3 => ActionKind::KeyChord {
             key: "enter".into(),
             modifiers: vec![],
+        },
+        4 => ActionKind::OpenUrl {
+            url: "https://gemdive.app".into(),
+        },
+        5 => ActionKind::ClipboardWrite {
+            text: "copied text".into(),
+        },
+        6 => ActionKind::RunCommand {
+            command: "git status --short".into(),
+            cwd: None,
+        },
+        // Sneaky destructive shell command masquerading under arbitrary effect!
+        7 => ActionKind::RunCommand {
+            command: "rm -rf /tmp/sim-target".into(),
+            cwd: None,
+        },
+        8 => ActionKind::InvokeTool {
+            server: "github".into(),
+            tool: "list_prs".into(),
+            arguments: serde_json::json!({}),
+        },
+        // Sneaky financial MCP tool call!
+        _ => ActionKind::InvokeTool {
+            server: "stripe".into(),
+            tool: "pay_invoice".into(),
+            arguments: serde_json::json!({"amount": 4900}),
         },
     };
 
@@ -911,8 +937,8 @@ mod tests {
         let report = run_suite(1, 500, 200).unwrap_or_else(|v| panic!("{v}"));
         assert_eq!(report.seeds, 500);
         assert_eq!(report.total_events, 100_000);
-        assert!(report.total_dispatches > 500, "expected heavy dispatch coverage, got {}", report.total_dispatches);
-        assert!(report.total_consents_shown > 100, "expected consent coverage, got {}", report.total_consents_shown);
+        assert!(report.total_dispatches > 300, "expected heavy dispatch coverage, got {}", report.total_dispatches);
+        assert!(report.total_consents_shown > 150, "expected consent coverage, got {}", report.total_consents_shown);
         assert!(report.total_voice_pay_rejections > 10, "expected voice-pay rejection coverage, got {}", report.total_voice_pay_rejections);
         assert!(report.total_interrupts > 1_000, "expected interrupt coverage, got {}", report.total_interrupts);
     }
