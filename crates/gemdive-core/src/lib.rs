@@ -4,6 +4,7 @@ pub mod latch;
 pub mod local_cmd;
 pub mod memory;
 pub mod reducer;
+pub mod sim;
 pub mod state;
 
 pub use controller::{CommandHandler, TaskController, TaskHandle};

@@ -8,6 +8,7 @@ members = [
     "crates/gemdive-core",
     "crates/gemdive-gemini",
     "crates/gemdive-input",
+    "crates/gemdive-sim",
     "src-tauri",
 ]
 
