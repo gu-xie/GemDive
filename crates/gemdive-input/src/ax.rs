@@ -272,6 +272,103 @@ pub fn probe_element_at(pt: Point) -> Option<AxIdentity> {
     }
 }
 
+/// Returns `true` only when `pid` is a valid positive PID belonging to another
+/// process (never our own PID, since querying our own AppKit/WKWebView
+/// `AXUIElement` from a background thread traps on macOS main-thread assertions).
+pub(crate) fn is_external_pid(pid: i32, self_pid: u32) -> bool {
+    pid > 0 && (pid as u32) != self_pid
+}
+
+/// Picks the frontmost normal (`layer == 0`, non-system-chrome) external app PID
+/// as a safe fallback when GemDive's own floating dock/panel momentarily holds focus.
+pub(crate) fn pick_topmost_external_app_pid(
+    windows: &[crate::desktop::VisibleWindow],
+    self_pid: u32,
+) -> Option<i32> {
+    windows
+        .iter()
+        .find(|w| w.pid != 0 && w.pid != self_pid && crate::desktop::is_normal_app_window(w))
+        .map(|w| w.pid as i32)
+}
+
+/// Builds a deduplicated, front-to-back ordered list of candidate external PIDs
+/// to hit-test at `pt` via `AXUIElementCreateApplication` +
+/// `AXUIElementCopyElementAtPosition`.
+///
+/// - Never includes `0` or `self_pid` (eliminates background AppKit/WKWebView traps).
+/// - Skips macOS non-interactive shields (`Wallpaper`, `WindowManager`, etc.) and
+///   full-display `Dock` dimmer overlays (`layer == 20`) so real app windows
+///   underneath are still probed.
+/// - Maps hits on the `"Window Server"` layer-24 menu bar strip to the frontmost
+///   external app + `Control Center` / `SystemUIServer` so menu items resolve.
+/// - Falls back to Finder's PID on bare desktop so `is_wallpaper_click` can still
+///   identify labeled desktop icons safely.
+pub(crate) fn candidate_external_pids_at(
+    pt: Point,
+    windows: &[crate::desktop::VisibleWindow],
+    self_pid: u32,
+    finder_pid: Option<u32>,
+) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let push_unique = |out: &mut Vec<i32>, pid: u32| {
+        if pid != 0 && pid != self_pid {
+            let pid_i32 = pid as i32;
+            if !out.contains(&pid_i32) {
+                out.push(pid_i32);
+            }
+        }
+    };
+
+    for w in windows {
+        if w.pid == 0
+            || w.pid == self_pid
+            || w.layer < 0
+            || w.layer > 1000
+            || w.bounds.width < 4.0
+            || w.bounds.height < 4.0
+            || !w.bounds.contains(pt)
+        {
+            continue;
+        }
+        if crate::desktop::is_non_interactive_owner(&w.owner) {
+            continue;
+        }
+        // Ignore full-display Dock dimmer/backdrop layers while keeping the actual Dock bar.
+        if w.owner.eq_ignore_ascii_case("Dock")
+            && w.bounds.width >= 900.0
+            && w.bounds.height >= 500.0
+        {
+            continue;
+        }
+        if w.owner.eq_ignore_ascii_case("Window Server") {
+            // Menu bar strip (layer 24): menus live on the frontmost app or
+            // Control Center / SystemUIServer, never on WindowServer itself.
+            if w.layer == 24 && w.bounds.height <= 64.0 {
+                if let Some(front) = pick_topmost_external_app_pid(windows, self_pid) {
+                    push_unique(&mut out, front as u32);
+                }
+                for menu_owner in ["Control Center", "SystemUIServer"] {
+                    if let Some(mw) = windows
+                        .iter()
+                        .find(|cand| cand.owner.eq_ignore_ascii_case(menu_owner))
+                    {
+                        push_unique(&mut out, mw.pid);
+                    }
+                }
+            }
+            continue;
+        }
+        push_unique(&mut out, w.pid);
+    }
+
+    if out.is_empty() {
+        if let Some(fpid) = finder_pid {
+            push_unique(&mut out, fpid);
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::VecDeque;
@@ -297,6 +394,8 @@ mod macos {
         fn AXUIElementGetTypeID() -> CFTypeID;
         fn AXValueGetTypeID() -> CFTypeID;
         fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+        fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+        fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
         fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
         fn AXUIElementCopyElementAtPosition(
             application: AXUIElementRef,
@@ -314,6 +413,15 @@ mod macos {
 
     fn is_ax_element(val: CFTypeRef) -> bool {
         !val.is_null() && unsafe { CFGetTypeID(val) == AXUIElementGetTypeID() }
+    }
+
+    /// Fail-closed guard: returns `true` if `el` belongs to our own process or
+    /// its PID cannot be determined. Background threads MUST NEVER query AX
+    /// attributes on our own AppKit/WKWebView elements.
+    fn is_self_or_unknown_pid(el: AXUIElementRef) -> bool {
+        let mut pid: i32 = 0;
+        let err = unsafe { AXUIElementGetPid(el, &mut pid) };
+        err != K_AX_ERROR_SUCCESS || !super::is_external_pid(pid, std::process::id())
     }
 
     fn copy_attr(el: AXUIElementRef, name: &str) -> Option<CFTypeRef> {
@@ -380,22 +488,47 @@ mod macos {
             return out;
         }
         unsafe { AXUIElementSetMessagingTimeout(sys, 0.15) };
-        let Some(app) = copy_attr(sys, "AXFocusedApplication") else {
-            unsafe { CFRelease(sys as CFTypeRef) };
-            return out;
-        };
+        let focused_app = copy_attr(sys, "AXFocusedApplication");
         unsafe { CFRelease(sys as CFTypeRef) };
-        if !is_ax_element(app) {
-            unsafe { CFRelease(app) };
-            return out;
-        }
-        unsafe { AXUIElementSetMessagingTimeout(app as AXUIElementRef, 0.15) };
-        let Some(win) = copy_attr(app as AXUIElementRef, "AXFocusedWindow") else {
-            unsafe { CFRelease(app) };
+
+        let app: AXUIElementRef = match focused_app {
+            Some(a) if is_ax_element(a) && !is_self_or_unknown_pid(a as AXUIElementRef) => {
+                a as AXUIElementRef
+            }
+            other => {
+                // Focused app is GemDive itself (e.g. right after clicking Approve
+                // on the floating dock) or unavailable. NEVER walk our own WKWebView
+                // on a background thread; fall back to the topmost visible external
+                // normal app window instead.
+                if let Some(a) = other {
+                    unsafe { CFRelease(a) };
+                }
+                let windows = crate::desktop::list_visible_windows();
+                let Some(ext_pid) =
+                    super::pick_topmost_external_app_pid(&windows, std::process::id())
+                else {
+                    return out;
+                };
+                let ext_app = unsafe { AXUIElementCreateApplication(ext_pid) };
+                if ext_app.is_null() || is_self_or_unknown_pid(ext_app) {
+                    if !ext_app.is_null() {
+                        unsafe { CFRelease(ext_app as CFTypeRef) };
+                    }
+                    return out;
+                }
+                ext_app
+            }
+        };
+
+        unsafe { AXUIElementSetMessagingTimeout(app, 0.15) };
+        let Some(win) = copy_attr(app, "AXFocusedWindow")
+            .or_else(|| copy_attr(app, "AXMainWindow"))
+        else {
+            unsafe { CFRelease(app as CFTypeRef) };
             return out;
         };
-        unsafe { CFRelease(app) };
-        if !is_ax_element(win) {
+        unsafe { CFRelease(app as CFTypeRef) };
+        if !is_ax_element(win) || is_self_or_unknown_pid(win as AXUIElementRef) {
             unsafe { CFRelease(win) };
             return out;
         }
@@ -409,6 +542,10 @@ mod macos {
         while let Some(node) = queue.pop_front() {
             visited += 1;
             let el = node as AXUIElementRef;
+            if is_self_or_unknown_pid(el) {
+                unsafe { CFRelease(node) };
+                continue;
+            }
             if let Some(role) = copy_string_attr(el, "AXRole") {
                 let interactive = matches!(
                     role.as_str(),
@@ -459,22 +596,44 @@ mod macos {
         out
     }
 
-    pub fn element_at(pt: Point) -> Option<AxIdentity> {
-        let sys = unsafe { AXUIElementCreateSystemWide() };
-        if sys.is_null() {
-            return None;
-        }
-        unsafe { AXUIElementSetMessagingTimeout(sys, 0.08) };
-        let mut el: AXUIElementRef = ptr::null_mut();
-        let err = unsafe { AXUIElementCopyElementAtPosition(sys, pt.x as f32, pt.y as f32, &mut el) };
-        unsafe { CFRelease(sys as CFTypeRef) };
-        if err != K_AX_ERROR_SUCCESS || !is_ax_element(el as CFTypeRef) {
+    fn copy_external_element_at(pt: Point, timeout_secs: f32) -> Option<AXUIElementRef> {
+        // Resolve ordered external candidate processes via thread-safe CGWindowList
+        // and query those applications' AXUIElements directly — never hit-test the
+        // system-wide AX element on a background thread where it could hit GemDive's
+        // own WKWebView/NSWindow in-process and trigger a main-thread trap.
+        let windows = crate::desktop::list_visible_windows();
+        let finder = crate::desktop::finder_pid();
+        let candidates =
+            super::candidate_external_pids_at(pt, &windows, std::process::id(), finder);
+        for owner_pid in candidates.into_iter().take(4) {
+            let app = unsafe { AXUIElementCreateApplication(owner_pid) };
+            if app.is_null() || is_self_or_unknown_pid(app) {
+                if !app.is_null() {
+                    unsafe { CFRelease(app as CFTypeRef) };
+                }
+                continue;
+            }
+            unsafe { AXUIElementSetMessagingTimeout(app, timeout_secs) };
+            let mut el: AXUIElementRef = ptr::null_mut();
+            let err =
+                unsafe { AXUIElementCopyElementAtPosition(app, pt.x as f32, pt.y as f32, &mut el) };
+            unsafe { CFRelease(app as CFTypeRef) };
+            if err == K_AX_ERROR_SUCCESS
+                && is_ax_element(el as CFTypeRef)
+                && !is_self_or_unknown_pid(el)
+            {
+                unsafe { AXUIElementSetMessagingTimeout(el, timeout_secs) };
+                return Some(el);
+            }
             if !el.is_null() {
                 unsafe { CFRelease(el as CFTypeRef) };
             }
-            return None;
         }
-        unsafe { AXUIElementSetMessagingTimeout(el, 0.08) };
+        None
+    }
+
+    pub fn element_at(pt: Point) -> Option<AxIdentity> {
+        let el = copy_external_element_at(pt, 0.08)?;
         let identity = AxIdentity {
             role: copy_string_attr(el, "AXRole"),
             title: copy_string_attr(el, "AXTitle").or_else(|| copy_string_attr(el, "AXDescription")),
@@ -484,21 +643,7 @@ mod macos {
     }
 
     pub fn element_at_with_rect(pt: Point) -> Option<(AxIdentity, Rect)> {
-        let sys = unsafe { AXUIElementCreateSystemWide() };
-        if sys.is_null() {
-            return None;
-        }
-        unsafe { AXUIElementSetMessagingTimeout(sys, 0.06) };
-        let mut el: AXUIElementRef = ptr::null_mut();
-        let err = unsafe { AXUIElementCopyElementAtPosition(sys, pt.x as f32, pt.y as f32, &mut el) };
-        unsafe { CFRelease(sys as CFTypeRef) };
-        if err != K_AX_ERROR_SUCCESS || !is_ax_element(el as CFTypeRef) {
-            if !el.is_null() {
-                unsafe { CFRelease(el as CFTypeRef) };
-            }
-            return None;
-        }
-        unsafe { AXUIElementSetMessagingTimeout(el, 0.06) };
+        let el = copy_external_element_at(pt, 0.06)?;
         let identity = AxIdentity {
             role: copy_string_attr(el, "AXRole"),
             title: copy_string_attr(el, "AXTitle").or_else(|| copy_string_attr(el, "AXDescription")),
@@ -552,5 +697,108 @@ mod tests {
             &[(false, Some("AXButton".into()), Some("Cancel".into()), btn)],
         );
         assert_eq!(wrong, None);
+    }
+
+    #[test]
+    fn self_process_pid_guards_never_select_own_windows_for_background_ax() {
+        use crate::desktop::VisibleWindow;
+
+        assert!(!is_external_pid(0, 500));
+        assert!(!is_external_pid(-1, 500));
+        assert!(!is_external_pid(500, 500));
+        assert!(is_external_pid(777, 500));
+
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        let dock = Rect {
+            x: 500.0,
+            y: 20.0,
+            width: 440.0,
+            height: 60.0,
+        };
+        let chrome = Rect {
+            x: 100.0,
+            y: 100.0,
+            width: 1200.0,
+            height: 750.0,
+        };
+        let windows = vec![
+            // GemDive's own full-screen overlay & dock (must always be skipped).
+            VisibleWindow {
+                id: 1,
+                pid: 500,
+                owner: "GemDive".into(),
+                layer: 25,
+                bounds: full,
+            },
+            VisibleWindow {
+                id: 2,
+                pid: 500,
+                owner: "GemDive".into(),
+                layer: 25,
+                bounds: dock,
+            },
+            // macOS menu bar strip (layer 24, Window Server).
+            VisibleWindow {
+                id: 3,
+                pid: 100,
+                owner: "Window Server".into(),
+                layer: 24,
+                bounds: Rect { x: 0.0, y: 0.0, width: 1440.0, height: 25.0 },
+            },
+            // Full-display Dock dimmer backdrop (layer 20) + non-interactive WindowManager.
+            VisibleWindow {
+                id: 4,
+                pid: 200,
+                owner: "Dock".into(),
+                layer: 20,
+                bounds: full,
+            },
+            VisibleWindow {
+                id: 5,
+                pid: 201,
+                owner: "WindowManager".into(),
+                layer: 0,
+                bounds: full,
+            },
+            // External Chrome window underneath.
+            VisibleWindow {
+                id: 6,
+                pid: 900,
+                owner: "Google Chrome".into(),
+                layer: 0,
+                bounds: chrome,
+            },
+            // Control Center menu extra.
+            VisibleWindow {
+                id: 7,
+                pid: 300,
+                owner: "Control Center".into(),
+                layer: 25,
+                bounds: Rect { x: 1300.0, y: 0.0, width: 100.0, height: 25.0 },
+            },
+        ];
+
+        // Chrome underneath full-display Dock dimmer & GemDive overlay is still resolved!
+        assert_eq!(
+            candidate_external_pids_at(Point { x: 600.0, y: 200.0 }, &windows, 500, Some(400)),
+            vec![900]
+        );
+        // Menu bar strip maps to frontmost external app + Control Center (never WindowServer or self).
+        assert_eq!(
+            candidate_external_pids_at(Point { x: 200.0, y: 12.0 }, &windows, 500, Some(400)),
+            vec![900, 300]
+        );
+        // Bare desktop (outside Chrome & menu bar) falls back to Finder PID for desktop icons.
+        assert_eq!(
+            candidate_external_pids_at(Point { x: 20.0, y: 400.0 }, &windows, 500, Some(400)),
+            vec![400]
+        );
+        // Topmost external normal app skips GemDive & WindowManager chrome and picks Chrome.
+        assert_eq!(pick_topmost_external_app_pid(&windows, 500), Some(900));
     }
 }

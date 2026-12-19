@@ -6,6 +6,7 @@
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdint.h>
+#import <unistd.h>
 
 typedef void (*GdSckFrameCallback)(
     void *ctx,
@@ -390,17 +391,43 @@ size_t gd_windows(GDWindow *out, size_t limit) {
 }
 
 uint64_t gd_focus(void) {
+    pid_t self_pid = getpid();
     AXUIElementRef system = AXUIElementCreateSystemWide();
+    if (!system) return 0;
     AXUIElementSetMessagingTimeout(system, 0.1);
-    CFTypeRef field = NULL, role = NULL;
-    AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute, &field);
+    CFTypeRef app = NULL;
+    AXError app_err = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute, &app);
     CFRelease(system);
-    if (!field) return 0;
-    AXUIElementSetMessagingTimeout((AXUIElementRef)field, 0.1);
-    AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXSubroleAttribute, &role);
+    if (app_err != kAXErrorSuccess || !app || CFGetTypeID(app) != AXUIElementGetTypeID()) {
+        if (app) CFRelease(app);
+        return 0;
+    }
+    pid_t app_pid = 0;
+    AXError pid_err = AXUIElementGetPid((AXUIElementRef)app, &app_pid);
+    // CRITICAL: Never query kAXFocusedUIElementAttribute on our own process
+    // from a background thread. HIServices short-circuits in-process into
+    // AppKit/WKWebView and crashes with _dispatch_assert_queue_fail (SIGTRAP).
+    if (pid_err != kAXErrorSuccess || app_pid <= 0 || app_pid == self_pid) {
+        CFRelease(app);
+        return 0;
+    }
+    AXUIElementSetMessagingTimeout((AXUIElementRef)app, 0.1);
+    CFTypeRef field = NULL, role = NULL;
+    AXError field_err = AXUIElementCopyAttributeValue((AXUIElementRef)app, kAXFocusedUIElementAttribute, &field);
+    CFRelease(app);
+    if (field_err != kAXErrorSuccess || !field || CFGetTypeID(field) != AXUIElementGetTypeID()) {
+        if (field) CFRelease(field);
+        return 0;
+    }
     pid_t pid = 0;
-    AXUIElementGetPid((AXUIElementRef)field, &pid);
-    uint64_t stamp = role && CFEqual(role, kAXSecureTextFieldSubrole) ? 0 :
+    AXError fpid_err = AXUIElementGetPid((AXUIElementRef)field, &pid);
+    if (fpid_err != kAXErrorSuccess || pid <= 0 || pid == self_pid) {
+        CFRelease(field);
+        return 0;
+    }
+    AXUIElementSetMessagingTimeout((AXUIElementRef)field, 0.1);
+    AXError role_err = AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXSubroleAttribute, &role);
+    uint64_t stamp = (role_err == kAXErrorSuccess && role && CFEqual(role, kAXSecureTextFieldSubrole)) ? 0 :
         ((uint64_t)pid << 32) | (uint32_t)CFHash(field);
     if (role) CFRelease(role);
     CFRelease(field);
