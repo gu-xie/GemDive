@@ -670,20 +670,15 @@ impl LiveRuntime {
         Ok(())
     }
 
-    /// Sends a typed user correction. On Duplex 1 (which does not support
-    /// mid-session typed turns), pauses work and hands off to a seeded Live 1 session.
+    /// Sends a typed user instruction. On Duplex 1 (which does not support
+    /// mid-session typed turns), hands off to a seeded Live 1 session without
+    /// pausing the active task unless explicitly requested.
     pub async fn send_typed_turn(
         &self,
         text: String,
         api_key: String,
         handle: TaskHandle,
     ) -> Result<(), String> {
-        let s = handle.snapshot();
-        if s.gate_open
-            && (s.executing || handle.planning() || self.router_active.load(Ordering::Acquire))
-        {
-            handle.interrupt_now(InterruptReason::PauseButton);
-        }
         enum TypedRoute {
             Live(LiveSession),
             Decision2(CancellationToken),
@@ -771,9 +766,6 @@ impl LiveRuntime {
             Ok(session) => session,
             Err((owner, handoff)) => {
                 let snap = handle.snapshot();
-                if snap.phase == TaskPhase::Running {
-                    handle.interrupt_now(InterruptReason::PauseButton);
-                }
                 let seed = handoff.then(|| format!(
                     "Handoff from Duplex 1 (mode={:?}, phase={:?}, rev={}, completed_steps={}). Continue assisting the user with their next typed message.",
                     snap.mode, snap.phase, snap.revision, snap.completed_steps
@@ -1060,10 +1052,8 @@ impl LiveRuntime {
                                 runtime.flush_audio();
                             }
                             LiveInbound::UserSpeechStarted => {
-                                let s=handle.snapshot();
-                                if s.gate_open && (s.executing || handle.planning() || runtime.router_active.load(Ordering::Acquire)) {
-                                    handle.interrupt_now(InterruptReason::PauseButton);
-                                }
+                                // Do NOT auto-pause on speech onset; only explicit stop/pause
+                                // voice commands, Pause/Stop buttons, or double-Esc pause the run.
                                 if let Some(h) = pending_route_cmd.take() {
                                     h.abort();
                                 }
@@ -1365,10 +1355,167 @@ impl LiveRuntime {
                                         let s = h.snapshot();
                                         tokio::spawn(async move {
                                             let epoch = s.epoch;
+                                            let Some(brief) = s.active_brief.clone() else {
+                                                let _ = session
+                                                    .send(LiveOutbound::ToolResult {
+                                                        call_id,
+                                                        name,
+                                                        is_error: true,
+                                                        output: json!({"verified": false, "error": "No active brief"}),
+                                                    })
+                                                    .await;
+                                                return;
+                                            };
+
+                                            // 1. Multimodal Decision 2 pre-check BEFORE closing the gate:
+                                            // enforce strict privacy/TOCTOU checks before capturing AND before
+                                            // uploading so Talk/Standby/SecureInput/pause never leak a frame.
+                                            let pre_allowed = || {
+                                                let cur = h.snapshot();
+                                                !cancel.is_cancelled()
+                                                    && rt.active_display_option() == display
+                                                    && cur.epoch == epoch
+                                                    && !cur.standby
+                                                    && cur.mode == Mode::Do
+                                                    && cur.phase == TaskPhase::Running
+                                                    && cur.gate_open
+                                                    && cur.pending_consent.is_none()
+                                                    && cur.permissions.screen_recording
+                                                    && !gemdive_input::is_secure_event_input_enabled()
+                                            };
+                                            if !pre_allowed() {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"verified": false, "error": "Task state or privacy mode does not allow verification"}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            }
+                                            let pre_obs = crate::observations::settled(display, "pre-finish".into()).await;
+                                            if !pre_allowed() {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"verified": false, "error": "Task state or privacy mode changed during verification"}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            }
+                                            let pre_jpeg = match &pre_obs {
+                                                Some(o) => {
+                                                    let f = Arc::clone(&o.frame);
+                                                    tokio::task::spawn_blocking(move || f.encode_live_jpeg())
+                                                        .await
+                                                        .ok()
+                                                        .and_then(Result::ok)
+                                                }
+                                                None => None,
+                                            };
+                                            if let (Some(obs), Some(jpeg)) = (pre_obs, pre_jpeg) {
+                                                if !pre_allowed() {
+                                                    if !cancel.is_cancelled() {
+                                                        let _ = session
+                                                            .send(LiveOutbound::ToolResult {
+                                                                call_id,
+                                                                name,
+                                                                is_error: true,
+                                                                output: json!({"verified": false, "error": "Task state or privacy mode changed during verification"}),
+                                                            })
+                                                            .await;
+                                                    }
+                                                    return;
+                                                }
+                                                if let Ok(pre) = gemdive_gemini::decision::verify_and_drive_task(
+                                                    &key,
+                                                    &brief.goal,
+                                                    Some(&brief.success_check),
+                                                    &[],
+                                                    &[],
+                                                    &jpeg,
+                                                )
+                                                .await
+                                                {
+                                                    if cancel.is_cancelled() {
+                                                        return;
+                                                    }
+                                                    let _ = rt.memory.record_usage(&UsageEntry {
+                                                        request_id: format!("d2pf-{}", now_ms()),
+                                                        model: gemdive_gemini::MODEL_DECISION_2.into(),
+                                                        duplex_seconds: 0,
+                                                        input_tokens: pre.usage.input_tokens,
+                                                        output_tokens: pre.usage.output_tokens,
+                                                        recorded_at_ms: now_ms(),
+                                                    });
+                                                    if !pre_allowed() {
+                                                        let _ = session
+                                                            .send(LiveOutbound::ToolResult {
+                                                                call_id,
+                                                                name,
+                                                                is_error: true,
+                                                                output: json!({"verified": false, "error": "Task state changed before verification completed"}),
+                                                            })
+                                                            .await;
+                                                        return;
+                                                    }
+                                                    if pre.done_prob < 0.80 || pre.blocked_prob >= 0.50 {
+                                                        rt.share_frame(&session, &h, &cancel, obs.frame, (*jpeg).clone()).await;
+                                                        rt.telemetry.record(
+                                                            "decision2",
+                                                            "Finish pre-check → not done",
+                                                            None,
+                                                            true,
+                                                            Some(format!("done={:.2} next={}", pre.done_prob, pre.next_choice)),
+                                                        );
+                                                        rt.emit_telemetry();
+                                                        let _ = session
+                                                            .send(LiveOutbound::ToolResult {
+                                                                call_id,
+                                                                name,
+                                                                is_error: true,
+                                                                output: json!({
+                                                                    "verified": false,
+                                                                    "done_prob": pre.done_prob,
+                                                                    "blocked_prob": pre.blocked_prob,
+                                                                    "suggested_next": pre.next_choice,
+                                                                    "message": "Multimodal Decision 2 verification shows the task is not visibly complete yet. Continue executing subsequent actions or call run_goal to drive it to completion."
+                                                                }),
+                                                            })
+                                                            .await;
+                                                        return;
+                                                    }
+                                                }
+                                            }
+
+                                            // 2. Task looks complete — re-read latest snapshot so `completed_steps`
+                                            // is fresh and enforce full privacy/display predicates before closing the
+                                            // input gate (invariant 12) for final read-only multimodal confirmation.
+                                            let pre_verify = h.snapshot();
+                                            if !pre_allowed() || pre_verify.executing {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"verified": false, "error": "Task state changed, privacy mode switched, or another step is executing"}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            }
                                             let mut rx = h.subscribe();
                                             h.send(Event::BeginVerification {
                                                 epoch,
-                                                completed: s.completed_steps,
+                                                completed: pre_verify.completed_steps,
                                             });
                                             let check = async {
                                                 let closed = rx
@@ -1382,9 +1529,12 @@ impl LiveRuntime {
                                                 {
                                                     return None;
                                                 }
-                                                let brief = s.active_brief?;
                                                 let obs = crate::observations::settled(display, "finish".into()).await?;
-                                                let jpeg = obs.frame.encode_live_jpeg().ok()?;
+                                                let f = Arc::clone(&obs.frame);
+                                                let jpeg = tokio::task::spawn_blocking(move || f.encode_live_jpeg())
+                                                    .await
+                                                    .ok()?
+                                                    .ok()?;
                                                 let current = h.snapshot();
                                                 if cancel.is_cancelled()
                                                     || rt.active_display_option() != display
@@ -1395,13 +1545,13 @@ impl LiveRuntime {
                                                 {
                                                     return None;
                                                 }
-                                                let goal = format!("{} — verify {}", brief.goal, brief.success_check);
-                                                let v = gemdive_gemini::decision::decide_goal_step(
+                                                let v = gemdive_gemini::decision::verify_and_drive_task(
                                                     &key,
-                                                    &goal,
+                                                    &brief.goal,
+                                                    Some(&brief.success_check),
                                                     &[],
                                                     &[],
-                                                    Some(&jpeg),
+                                                    &jpeg,
                                                 )
                                                 .await
                                                 .ok()?;
@@ -1640,9 +1790,12 @@ impl LiveRuntime {
                                                         }
                                                         let err = output.get("error").and_then(Value::as_str).map(ToString::to_string);
                                                         let is_error = err.is_some();
-                                                        if is_error && h.latch().allows(epoch){h.interrupt_now(InterruptReason::VerificationFailed);}
+                                                        let recoverable = output.get("recoverable") == Some(&Value::Bool(true));
                                                         let mut enc_ms: Option<u64> = None;
-                                                        if !is_error {
+                                                        // Share a fresh frame after success OR recoverable step failure
+                                                        // (while the run is still armed) so Live sees the updated screen
+                                                        // and can adapt without pausing.
+                                                        if !is_error || recoverable {
                                                             let target_display = runtime.active_display_option();
                                                             if let Some(frame) = frames.lock().ok().and_then(|c| c.latest_for(target_display)) {
                                                                 let original=frame.clone();
@@ -1706,7 +1859,8 @@ impl LiveRuntime {
                                                             output["outputs"] = Value::Object(outputs_map);
                                                         }
                                                         let is_error = output.get("ok") != Some(&Value::Bool(true));
-                                                        if !is_error {
+                                                        let recoverable = output.get("recoverable") == Some(&Value::Bool(true));
+                                                        if !is_error || recoverable {
                                                             let target_display = runtime.active_display_option();
                                                             if let Some(frame) = frames.lock().ok().and_then(|c| c.latest_for(target_display)) {
                                                                 let original = frame.clone();
@@ -2368,7 +2522,10 @@ pub(crate) async fn step_result(
     let waited = tokio::time::timeout(
         timeout,
         snapshots.wait_for(|s| {
-            s.epoch == epoch && s.acknowledged.contains(&step_id)
+            (s.epoch == epoch
+                && (s.acknowledged.contains(&step_id)
+                    || s.failed_steps.contains(&step_id)
+                    || s.cancelled_steps.contains(&step_id)))
                 || s.standby
                 || s.epoch != epoch
                 || (!s.gate_open && s.pending_consent.is_none())
@@ -2386,6 +2543,26 @@ pub(crate) async fn step_result(
             "silent": true,
             "completed_steps": s.completed_steps,
         }),
+        Ok(Ok(s))
+            if s.epoch == epoch
+                && (s.failed_steps.contains(&step_id) || s.cancelled_steps.contains(&step_id)) =>
+        {
+            let detail = s.last_step_error.clone().unwrap_or_else(|| {
+                if s.cancelled_steps.contains(&step_id) {
+                    "Step cancelled after an earlier step failed; retry with the latest screen"
+                        .into()
+                } else {
+                    "Action pre-check failed; retry with the latest screen".into()
+                }
+            });
+            json!({
+                "ok": false,
+                "recoverable": s.gate_open && s.phase == TaskPhase::Running,
+                "error": detail,
+                "phase": s.phase,
+                "gate_open": s.gate_open,
+            })
+        }
         Ok(Ok(s)) => {
             let reason = s
                 .last_interrupt
@@ -2393,14 +2570,15 @@ pub(crate) async fn step_result(
                 .unwrap_or_else(|| format!("phase={:?}", s.phase));
             json!({
                 "ok": false,
+                "recoverable": false,
                 "error": format!("Step did not complete ({reason})"),
                 "phase": s.phase,
                 "gate_open": s.gate_open,
                 "reason": s.last_interrupt,
             })
         }
-        Ok(Err(_)) => json!({ "ok": false, "error": "Task controller closed" }),
-        Err(_) => json!({ "ok": false, "error": "Step timed out waiting for verification" }),
+        Ok(Err(_)) => json!({ "ok": false, "recoverable": false, "error": "Task controller closed" }),
+        Err(_) => json!({ "ok": false, "recoverable": false, "timed_out": true, "error": "Step timed out waiting for verification" }),
     }
 }
 
@@ -2413,7 +2591,11 @@ pub(crate) async fn batch_result(
     let waited = tokio::time::timeout(
         timeout,
         snapshots.wait_for(|s| {
-            (s.epoch == epoch && step_ids.iter().all(|id| s.acknowledged.contains(id)))
+            (s.epoch == epoch
+                && (step_ids.iter().all(|id| s.acknowledged.contains(id))
+                    || step_ids
+                        .iter()
+                        .any(|id| s.failed_steps.contains(id) || s.cancelled_steps.contains(id))))
                 || s.standby
                 || s.epoch != epoch
                 || (!s.gate_open && s.pending_consent.is_none())
@@ -2435,6 +2617,30 @@ pub(crate) async fn batch_result(
                 "completed_steps": s.completed_steps,
             })
         }
+        Ok(Ok(s))
+            if s.epoch == epoch
+                && step_ids
+                    .iter()
+                    .any(|id| s.failed_steps.contains(id) || s.cancelled_steps.contains(id)) =>
+        {
+            let done_count = step_ids
+                .iter()
+                .filter(|id| s.acknowledged.contains(id))
+                .count();
+            let detail = s
+                .last_step_error
+                .clone()
+                .unwrap_or_else(|| "Action pre-check failed; retry with the latest screen".into());
+            json!({
+                "ok": false,
+                "recoverable": s.gate_open && s.phase == TaskPhase::Running,
+                "error": format!("Batch halted after {done_count}/{} steps ({detail})", step_ids.len()),
+                "steps_completed": done_count,
+                "steps_total": step_ids.len(),
+                "phase": s.phase,
+                "gate_open": s.gate_open,
+            })
+        }
         Ok(Ok(s)) => {
             let done_count = step_ids
                 .iter()
@@ -2446,6 +2652,7 @@ pub(crate) async fn batch_result(
                 .unwrap_or_else(|| format!("phase={:?}", s.phase));
             json!({
                 "ok": false,
+                "recoverable": false,
                 "error": format!("Batch halted after {done_count}/{} steps ({reason})", step_ids.len()),
                 "steps_completed": done_count,
                 "steps_total": step_ids.len(),
@@ -2453,8 +2660,8 @@ pub(crate) async fn batch_result(
                 "reason": s.last_interrupt,
             })
         }
-        Ok(Err(_)) => json!({ "ok": false, "error": "Task controller closed" }),
-        Err(_) => json!({ "ok": false, "error": "Batch timed out waiting for verification" }),
+        Ok(Err(_)) => json!({ "ok": false, "recoverable": false, "error": "Task controller closed" }),
+        Err(_) => json!({ "ok": false, "recoverable": false, "timed_out": true, "error": "Batch timed out waiting for verification" }),
     }
 }
 
@@ -4084,6 +4291,60 @@ mod tests {
         tx.send(snap).unwrap();
         let res = step_result(rx, 3, "other".into(), Duration::from_secs(1)).await;
         assert_eq!(res["ok"], false);
+        assert_eq!(res["recoverable"], false);
         assert!(res["error"].as_str().unwrap().contains("Your mouse"));
+    }
+
+    #[tokio::test]
+    async fn step_and_batch_result_wake_recoverably_on_action_failed_without_pausing() {
+        let mut snap = gemdive_core::TaskEngine::default().snapshot();
+        snap.standby = false;
+        snap.mode = Mode::Do;
+        snap.phase = TaskPhase::Running;
+        snap.epoch = 5;
+        snap.gate_open = true;
+        let (tx, rx) = tokio::sync::watch::channel(snap.clone());
+
+        let step_waiter = tokio::spawn(step_result(
+            rx.clone(),
+            5,
+            "s-fail".into(),
+            Duration::from_secs(2),
+        ));
+        let batch_waiter = tokio::spawn(batch_result(
+            rx.clone(),
+            5,
+            vec!["s-ok".into(), "s-fail".into(), "s-tail".into()],
+            Duration::from_secs(2),
+        ));
+        let tail_waiter = tokio::spawn(step_result(
+            rx.clone(),
+            5,
+            "s-tail".into(),
+            Duration::from_secs(2),
+        ));
+        tokio::task::yield_now().await;
+
+        snap.acknowledged.push("s-ok".into());
+        snap.failed_steps.push("s-fail".into());
+        snap.cancelled_steps.push("s-tail".into());
+        snap.last_step_error = Some("Chrome focus shifted while loading".into());
+        tx.send(snap).unwrap();
+
+        let s_res = step_waiter.await.unwrap();
+        assert_eq!(s_res["ok"], false);
+        assert_eq!(s_res["recoverable"], true);
+        assert_eq!(s_res["gate_open"], true);
+        assert!(s_res["error"].as_str().unwrap().contains("Chrome focus"));
+
+        let tail_res = tail_waiter.await.unwrap();
+        assert_eq!(tail_res["ok"], false);
+        assert_eq!(tail_res["recoverable"], true);
+
+        let b_res = batch_waiter.await.unwrap();
+        assert_eq!(b_res["ok"], false);
+        assert_eq!(b_res["recoverable"], true);
+        assert_eq!(b_res["steps_completed"], 1);
+        assert_eq!(b_res["steps_total"], 3);
     }
 }

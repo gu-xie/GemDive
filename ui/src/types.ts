@@ -151,6 +151,7 @@ export interface AppSettings {
   autoHideDock: boolean;
   autoHideDelayMs: number;
   allowScreenshots: boolean;
+  persistTelemetry: boolean;
   voiceEnabled: boolean;
   voiceVolume: number;
   voiceName: string;
@@ -185,6 +186,44 @@ export interface CategoryStats {
 export interface TelemetrySnapshot {
   stats: CategoryStats[];
   events: TelemetryEvent[];
+}
+
+export interface SessionMarker {
+  sessionId: string;
+  version: string;
+  startedAtMs: number;
+  pid: number;
+}
+
+export interface IpsReportSummary {
+  fileName: string;
+  path: string;
+  timestamp: string | null;
+  appVersion: string | null;
+  exceptionType: string | null;
+  signal: string | null;
+  faultingThread: number | null;
+  terminationReason: string | null;
+  modifiedMs: number;
+}
+
+export interface DiagnosticsStatus {
+  logDir: string;
+  telemetryPath: string;
+  crashLogPath: string;
+  previousCrashDetected: boolean;
+  previousSession: SessionMarker | null;
+  crashLogTail: string | null;
+  recentIpsReports: IpsReportSummary[];
+  persistTelemetry: boolean;
+}
+
+export interface DiagnosticsExportResult {
+  path: string;
+  eventCount: number;
+  crashLogPresent: boolean;
+  ipsReportsFound: number;
+  previousSessionCrashed: boolean;
 }
 
 export interface UpdateInfo {

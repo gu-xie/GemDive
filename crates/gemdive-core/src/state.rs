@@ -337,6 +337,12 @@ pub struct TaskSnapshot {
     #[serde(skip)]
     pub acknowledged: Vec<String>,
     #[serde(skip)]
+    pub failed_steps: Vec<String>,
+    #[serde(skip)]
+    pub cancelled_steps: Vec<String>,
+    #[serde(skip)]
+    pub last_step_error: Option<String>,
+    #[serde(skip)]
     pub executing: bool,
     pub mode: Mode,
     pub phase: TaskPhase,

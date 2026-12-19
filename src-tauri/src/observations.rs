@@ -94,6 +94,10 @@ impl Observation {
         }
     }
     pub fn permits(&self, p: &Proposal, current: &CapturedFrame) -> bool {
+        self.permits_with_focus(p, current, focus())
+    }
+
+    fn permits_with_focus(&self, p: &Proposal, current: &CapturedFrame, current_focus: u64) -> bool {
         let a = &self.frame.meta;
         let b = &current.meta;
         if a.display_id != b.display_id || a.crop != b.crop {
@@ -111,7 +115,13 @@ impl Observation {
             }
             ActionKind::TypeText { .. }
             | ActionKind::KeyChord { .. }
-            | ActionKind::Scroll { .. } => self.focus != 0 && self.focus == focus(),
+            | ActionKind::Scroll { .. } => {
+                if p.effect.requires_consent() {
+                    self.focus != 0 && current_focus != 0 && self.focus == current_focus
+                } else {
+                    self.focus == 0 || current_focus == 0 || self.focus == current_focus
+                }
+            }
             _ => true,
         }
     }
@@ -168,10 +178,13 @@ impl WorkingSet {
     }
 }
 
-/// Capture on a blocking worker. Allow one extra settling interval for animation.
+/// Capture on a blocking worker. Allow one extra settling interval for animation,
+/// falling back to the latest captured frame if live UI animations (such as a
+/// Chrome loading spinner or blinking caret) prevent two byte-identical frames.
 pub async fn settled(display: Option<u32>, id: String) -> Option<Observation> {
     tokio::task::spawn_blocking(move || {
         let mut last = None;
+        let mut latest_frame = None;
         for i in 0..4 {
             if gemdive_input::is_secure_event_input_enabled()
                 || !gemdive_input::is_screen_recording_granted()
@@ -186,9 +199,10 @@ pub async fn settled(display: Option<u32>, id: String) -> Option<Observation> {
                 return Some(Observation::new(Arc::new(frame)));
             }
             last = Some(hash);
+            latest_frame = Some(frame);
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
-        None
+        latest_frame.map(|frame| Observation::new(Arc::new(frame)))
     })
     .await
     .ok()
@@ -265,5 +279,51 @@ mod tests {
         assert!(store.get(&id).is_some());
         store.retain_consent(None);
         assert!(store.get(&id).is_none());
+    }
+
+    #[test]
+    fn focus_zero_tolerance_for_routine_actions_and_strict_for_consent() {
+        use gemdive_core::EffectKind;
+        let f = Arc::new(frame(64, 50));
+        let make_prop = |effect: EffectKind| Proposal {
+            task_id: "t1".into(),
+            revision: 1,
+            epoch: 1,
+            step_id: "s1".into(),
+            observation_id: "obs1".into(),
+            label: "Type URL".into(),
+            target: None,
+            action: ActionKind::TypeText {
+                text: "https://example.com".into(),
+            },
+            effect,
+            expected_result: "URL typed".into(),
+        };
+        let obs_zero = Observation {
+            frame: Arc::clone(&f),
+            windows: vec![],
+            focus: 0,
+        };
+        let obs_chrome = Observation {
+            frame: Arc::clone(&f),
+            windows: vec![],
+            focus: 42,
+        };
+        let routine = make_prop(EffectKind::Edit);
+        let sensitive = make_prop(EffectKind::Send);
+
+        // Chrome/Electron frequently reports focus=0; routine actions must not be rejected.
+        assert!(obs_zero.permits_with_focus(&routine, &f, 0));
+        assert!(obs_zero.permits_with_focus(&routine, &f, 42));
+        assert!(obs_chrome.permits_with_focus(&routine, &f, 0));
+        assert!(obs_chrome.permits_with_focus(&routine, &f, 42));
+        // Positive mismatch between two known apps still fails for safety.
+        assert!(!obs_chrome.permits_with_focus(&routine, &f, 99));
+
+        // Consent-gated actions remain strict: require matching non-zero focus.
+        assert!(!obs_zero.permits_with_focus(&sensitive, &f, 0));
+        assert!(!obs_chrome.permits_with_focus(&sensitive, &f, 0));
+        assert!(!obs_chrome.permits_with_focus(&sensitive, &f, 99));
+        assert!(obs_chrome.permits_with_focus(&sensitive, &f, 42));
     }
 }

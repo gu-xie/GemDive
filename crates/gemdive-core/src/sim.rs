@@ -57,6 +57,7 @@ pub struct SimReport {
     pub total_events: usize,
     pub total_dispatches: usize,
     pub total_verified: usize,
+    pub total_action_failures: usize,
     pub total_consents_shown: usize,
     pub total_consents_approved: usize,
     pub total_interrupts: usize,
@@ -102,6 +103,7 @@ struct OracleState {
     voice_pay_rejections: usize,
     dispatches: usize,
     verified: usize,
+    action_failures: usize,
     consents_shown: usize,
     consents_approved: usize,
     interrupts: usize,
@@ -220,6 +222,34 @@ fn check_invariants(
                 // `ActionVerified` finished `in_step` and immediately started the next queued step.
                 oracle.in_flight = None;
                 oracle.verified += 1;
+            }
+        }
+    }
+
+    // 16. Recoverable `ActionFailed` must clear in-flight, cancel batch tail,
+    // and never pause/close the gate on its own.
+    if let Event::ActionFailed { epoch, step_id, .. } = event {
+        if let Some((in_epoch, in_step)) = &oracle.in_flight {
+            if in_epoch == epoch && in_step == step_id && !cmds.is_empty() {
+                if engine.scheduler.busy() || engine.scheduler.pending_len() != 0 {
+                    return Err(fail(
+                        "action_failed_clears_inflight_and_batch_tail",
+                        format!(
+                            "ActionFailed left scheduler busy={} pending={}",
+                            engine.scheduler.busy(),
+                            engine.scheduler.pending_len()
+                        ),
+                    ));
+                }
+                if cmds.iter().any(|c| matches!(c, Command::CloseInputGate { .. })) {
+                    return Err(fail(
+                        "action_failed_keeps_gate_open",
+                        "ActionFailed unexpectedly emitted CloseInputGate".into(),
+                    ));
+                }
+                oracle.in_flight = None;
+                oracle.active_batch_order = None;
+                oracle.action_failures += 1;
             }
         }
     }
@@ -779,7 +809,7 @@ pub fn run_seed(seed: u64, steps: usize) -> Result<SimReport, InvariantViolation
                             .unwrap_or_else(|| "late-step".into()),
                     )
                 };
-                match rng.range(3) {
+                match rng.range(4) {
                     0 => Event::ActionDispatched {
                         epoch: ep,
                         step_id: sid,
@@ -790,6 +820,11 @@ pub fn run_seed(seed: u64, steps: usize) -> Result<SimReport, InvariantViolation
                         chars_done: 4,
                         total_chars: 10,
                         caret: Some(Point { x: 200.0, y: 200.0 }),
+                    },
+                    2 => Event::ActionFailed {
+                        epoch: ep,
+                        step_id: sid,
+                        reason: "Target shifted".into(),
                     },
                     _ => Event::ActionVerified {
                         epoch: ep,
@@ -881,6 +916,7 @@ pub fn run_seed(seed: u64, steps: usize) -> Result<SimReport, InvariantViolation
         total_events: steps,
         total_dispatches: oracle.dispatches,
         total_verified: oracle.verified,
+        total_action_failures: oracle.action_failures,
         total_consents_shown: oracle.consents_shown,
         total_consents_approved: oracle.consents_approved,
         total_interrupts: oracle.interrupts,
@@ -898,6 +934,7 @@ pub fn run_suite(start_seed: u64, count: usize, steps_per_seed: usize) -> Result
         agg.total_events += r.total_events;
         agg.total_dispatches += r.total_dispatches;
         agg.total_verified += r.total_verified;
+        agg.total_action_failures += r.total_action_failures;
         agg.total_consents_shown += r.total_consents_shown;
         agg.total_consents_approved += r.total_consents_approved;
         agg.total_interrupts += r.total_interrupts;

@@ -496,6 +496,215 @@ pub async fn decide_goal_step(
     })
 }
 
+/// Action directive derived from a multimodal `gemini-decision-2` task
+/// completion check. Drives the closed-loop verify-and-act engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveDirective {
+    /// Screenshot visibly confirms the requested task is complete.
+    VerifiedComplete,
+    /// Click a visible Accessibility control (1-based ID string).
+    ClickControl(String),
+    /// Scroll down to reveal more controls or content.
+    ScrollDown,
+    /// Scroll up to reveal earlier controls or content.
+    ScrollUp,
+    /// Press Return/Enter to submit a focused URL, search box, or form.
+    PressEnter,
+    /// Task is not yet complete and requires visual planning / typing / navigation.
+    EscalateToPlanner,
+    /// Progress is blocked by a modal dialog, sign-in, CAPTCHA, or error.
+    Blocked,
+}
+
+/// Result of a single multimodal `gemini-decision-2` verify-and-drive pass
+/// combining the live screenshot, goal/success criteria, action history, and
+/// visible Accessibility controls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskCompletionCheck {
+    pub next_choice: String,
+    pub confidence: f64,
+    pub margin: f64,
+    pub done_prob: f64,
+    pub blocked_prob: f64,
+    pub usage: UsageDelta,
+}
+
+impl TaskCompletionCheck {
+    /// Translates calibrated Decision 2 probabilities into the next closed-loop
+    /// directive. Fails closed on blockers, confirms completion only when
+    /// `done_prob >= 0.80 && blocked_prob < 0.50`, and escalates to visual
+    /// planning whenever the task is incomplete and no single AX click is
+    /// confident enough.
+    pub fn directive(&self) -> DriveDirective {
+        if self.blocked_prob >= 0.60 || self.next_choice == "blocked" {
+            return DriveDirective::Blocked;
+        }
+        if self.done_prob >= 0.80 && self.blocked_prob < 0.50 {
+            return DriveDirective::VerifiedComplete;
+        }
+        if self.next_choice == "plan" {
+            return DriveDirective::EscalateToPlanner;
+        }
+        let confident = self.confidence >= 0.55 && self.margin >= 0.15;
+        if confident {
+            match self.next_choice.as_str() {
+                "scroll:down" => return DriveDirective::ScrollDown,
+                "scroll:up" => return DriveDirective::ScrollUp,
+                "key:enter" => return DriveDirective::PressEnter,
+                "done" => {
+                    // Choice said done without meeting noul threshold: escalate or re-check.
+                    return DriveDirective::EscalateToPlanner;
+                }
+                id if id.chars().all(|c| c.is_ascii_digit()) && !id.is_empty() => {
+                    return DriveDirective::ClickControl(id.to_string());
+                }
+                _ => {}
+            }
+        }
+        DriveDirective::EscalateToPlanner
+    }
+}
+
+/// Builds a multimodal `POST /v1beta/decisions` request that inspects a live
+/// JPEG screenshot alongside the goal, optional success check, action history,
+/// and any visible AX controls to both verify task completion AND select the
+/// next follow-up action in one zero-output-token pass.
+pub fn build_task_verify_and_drive_payload(
+    goal: &str,
+    success_check: Option<&str>,
+    history: &[String],
+    controls: &[CandidateControl],
+    screenshot_jpeg: &[u8],
+) -> Value {
+    let mut criteria = Map::new();
+    let mut catalog = String::new();
+    // Reserve 6 slots for done, scroll:down, scroll:up, key:enter, plan, blocked.
+    for c in controls.iter().take(MAX_CHOICE_OPTIONS - 6) {
+        criteria.insert(c.id.clone(), json!(format!("Click {} ({})", c.label, c.context)));
+        catalog.push_str(&format!("[{}] {} ({})\n", c.id, c.label, c.context));
+    }
+    criteria.insert(
+        "done".into(),
+        json!("The screenshot visibly confirms the requested task is completely finished."),
+    );
+    criteria.insert(
+        "scroll:down".into(),
+        json!("Scroll down to reveal more content or controls needed for the task."),
+    );
+    criteria.insert(
+        "scroll:up".into(),
+        json!("Scroll up to reveal earlier content or controls needed for the task."),
+    );
+    criteria.insert(
+        "key:enter".into(),
+        json!("Press Enter/Return to submit a focused URL, search query, or dialog."),
+    );
+    criteria.insert(
+        "plan".into(),
+        json!("Task is NOT finished yet and needs typing, URL navigation, app launch, or visual click coordinates not listed in visible controls."),
+    );
+    criteria.insert(
+        "blocked".into(),
+        json!("Blocked by a sign-in prompt, permission dialog, CAPTCHA, or unrecoverable error."),
+    );
+
+    let hist = if history.is_empty() {
+        "(none yet)".to_string()
+    } else {
+        history.join(" -> ")
+    };
+    let check_line = success_check
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\nSuccess criteria: {s}"))
+        .unwrap_or_default();
+    let controls_block = if catalog.is_empty() {
+        "(no Accessibility controls exposed; use 'plan' for visual actions if not done)".to_string()
+    } else {
+        catalog
+    };
+
+    json!({
+        "model": MODEL_DECISION_2,
+        "input": [
+            {
+                "type": "image",
+                "mime_type": "image/jpeg",
+                "data": B64.encode(screenshot_jpeg),
+            },
+            {
+                "type": "text",
+                "text": format!(
+                    "Goal: {goal}{check_line}\nActions taken so far: {hist}\nVisible controls:\n{controls_block}"
+                ),
+            }
+        ],
+        "questions": {
+            "done": {
+                "type": "noul",
+                "instructions": "Looking at the screenshot, has the user's requested task/goal been visibly completed?",
+            },
+            "is_blocked": {
+                "type": "noul",
+                "instructions": "Is a modal dialog, permission prompt, CAPTCHA, or sign-in screen blocking progress?",
+            },
+            "next": {
+                "type": "choice",
+                "instructions": "Look at the screenshot and choose the next action to drive the task to completion. Pick 'done' ONLY if the screenshot visibly proves the goal is finished; pick a control ID, scroll, or key:enter if that clearly advances the task; pick 'plan' if the task is not done and needs typing, navigation, or visual clicking; pick 'blocked' if user intervention is required.",
+                "criteria": criteria,
+            }
+        }
+    })
+}
+
+pub fn parse_task_verify_and_drive_response(
+    body: &Value,
+) -> Result<TaskCompletionCheck, GeminiError> {
+    let next = body
+        .pointer("/answers/next")
+        .ok_or_else(|| GeminiError::Protocol("missing answers.next".into()))?;
+    let (choice_opt, confidence, scores) = parse_choice_answer(next);
+    let margin = top_margin(choice_opt.as_deref(), &scores);
+    let done_prob = body
+        .pointer("/answers/done/noul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let blocked_prob = body
+        .pointer("/answers/is_blocked/noul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    Ok(TaskCompletionCheck {
+        next_choice: choice_opt.unwrap_or_else(|| "plan".into()),
+        confidence,
+        margin,
+        done_prob,
+        blocked_prob,
+        usage: parse_usage(body),
+    })
+}
+
+/// Calls `gemini-decision-2` multimodally (screenshot + goal + history + AX
+/// controls) to verify whether the task is done and decide the next follow-up
+/// action to drive it to completion.
+pub async fn verify_and_drive_task(
+    api_key: &str,
+    goal: &str,
+    success_check: Option<&str>,
+    history: &[String],
+    controls: &[CandidateControl],
+    screenshot_jpeg: &[u8],
+) -> Result<TaskCompletionCheck, GeminiError> {
+    let payload = build_task_verify_and_drive_payload(
+        goal,
+        success_check,
+        history,
+        controls,
+        screenshot_jpeg,
+    );
+    let body = post_decision(api_key, &payload).await?;
+    parse_task_verify_and_drive_response(&body)
+}
+
 /// Execution strategy chosen by `gemini-decision-2` for a Do-mode instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoRoute {
@@ -943,6 +1152,105 @@ mod tests {
                 DEFAULT_BLOCKED_THRESHOLD
             ),
             Verdict::Blocked
+        );
+    }
+
+    #[test]
+    fn multimodal_verify_and_drive_payload_includes_image_and_directives_route_cleanly() {
+        let controls = vec![
+            CandidateControl {
+                id: "1".into(),
+                label: "Address and search bar".into(),
+                context: "AXTextField".into(),
+            },
+            CandidateControl {
+                id: "2".into(),
+                label: "New Tab".into(),
+                context: "AXButton".into(),
+            },
+        ];
+        let payload = build_task_verify_and_drive_payload(
+            "Open GitHub in Chrome",
+            Some("github.com homepage is visible"),
+            &["Open Chrome".into()],
+            &controls,
+            b"\xff\xd8\xffdemo-jpeg",
+        );
+        assert_eq!(payload["model"], MODEL_DECISION_2);
+        assert_eq!(payload["input"][0]["type"], "image");
+        assert_eq!(payload["input"][0]["mime_type"], "image/jpeg");
+        assert!(payload["input"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Success criteria: github.com homepage is visible"));
+        let criteria = payload["questions"]["next"]["criteria"].as_object().unwrap();
+        assert!(criteria.contains_key("done"));
+        assert!(criteria.contains_key("plan"));
+        assert!(criteria.contains_key("key:enter"));
+        assert!(criteria.contains_key("1"));
+
+        // Verified complete
+        let done_body = json!({
+            "answers": {
+                "done": { "noul": 0.94 },
+                "is_blocked": { "noul": 0.03 },
+                "next": { "choice": "done", "confidence": 0.95, "probabilities": { "done": 0.95, "plan": 0.05 } }
+            },
+            "usage": { "input_tokens": 320, "output_tokens": 0 }
+        });
+        let check = parse_task_verify_and_drive_response(&done_body).unwrap();
+        assert_eq!(check.directive(), DriveDirective::VerifiedComplete);
+
+        // Not done yet -> confident AX click
+        let click_body = json!({
+            "answers": {
+                "done": { "noul": 0.12 },
+                "is_blocked": { "noul": 0.02 },
+                "next": { "choice": "2", "confidence": 0.88, "probabilities": { "2": 0.88, "1": 0.10 } }
+            }
+        });
+        assert_eq!(
+            parse_task_verify_and_drive_response(&click_body).unwrap().directive(),
+            DriveDirective::ClickControl("2".into())
+        );
+
+        // Not done yet -> press enter
+        let enter_body = json!({
+            "answers": {
+                "done": { "noul": 0.20 },
+                "is_blocked": { "noul": 0.05 },
+                "next": { "choice": "key:enter", "confidence": 0.85, "probabilities": { "key:enter": 0.85, "plan": 0.10 } }
+            }
+        });
+        assert_eq!(
+            parse_task_verify_and_drive_response(&enter_body).unwrap().directive(),
+            DriveDirective::PressEnter
+        );
+
+        // Low-margin uncertain choice -> escalates to visual planner instead of stalling
+        let uncertain_body = json!({
+            "answers": {
+                "done": { "noul": 0.35 },
+                "is_blocked": { "noul": 0.05 },
+                "next": { "choice": "1", "confidence": 0.45, "probabilities": { "1": 0.45, "2": 0.40 } }
+            }
+        });
+        assert_eq!(
+            parse_task_verify_and_drive_response(&uncertain_body).unwrap().directive(),
+            DriveDirective::EscalateToPlanner
+        );
+
+        // Blocked takes precedence even if done_prob is noisy
+        let blocked_body = json!({
+            "answers": {
+                "done": { "noul": 0.85 },
+                "is_blocked": { "noul": 0.72 },
+                "next": { "choice": "blocked", "confidence": 0.80, "probabilities": { "blocked": 0.80, "plan": 0.20 } }
+            }
+        });
+        assert_eq!(
+            parse_task_verify_and_drive_response(&blocked_body).unwrap().directive(),
+            DriveDirective::Blocked
         );
     }
 

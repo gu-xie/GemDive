@@ -5,6 +5,7 @@ import { bridge } from "./bridge";
 import { VOICE_PRESETS } from "./voices";
 import type {
   AppSettings,
+  DiagnosticsStatus,
   HotkeyMode,
   LiveModelId,
   TelemetrySnapshot,
@@ -27,6 +28,8 @@ const STAGE_LABELS: Record<string, string> = {
   dispatch: "Dispatch",
   hydrogen: "Hydrogen",
   decision2: "Decision 2",
+  crash: "Crash",
+  desktop_safety: "Safety",
 };
 
 (document.getElementById("settingsLogo") as HTMLImageElement).src = brandWhite;
@@ -69,6 +72,14 @@ const saveNote = document.getElementById("saveNote")!;
 const telUsage = document.getElementById("telUsage")!;
 const statsGrid = document.getElementById("statsGrid")!;
 const logBody = document.getElementById("logBody")!;
+const persistTelemetryToggle = document.getElementById("persistTelemetryToggle") as HTMLInputElement;
+const crashBanner = document.getElementById("crashBanner")!;
+const crashBannerTitle = document.getElementById("crashBannerTitle")!;
+const crashBannerMeta = document.getElementById("crashBannerMeta")!;
+const crashBannerDetail = document.getElementById("crashBannerDetail")!;
+const diagStatusText = document.getElementById("diagStatusText")!;
+const exportDiagBtn = document.getElementById("exportDiagBtn") as HTMLButtonElement;
+const revealLogsBtn = document.getElementById("revealLogsBtn") as HTMLButtonElement;
 
 const settingsVersion = document.getElementById("settingsVersion")!;
 const updateStatus = document.getElementById("updateStatus")!;
@@ -95,6 +106,7 @@ let current: AppSettings = {
   autoHideDock: true,
   autoHideDelayMs: 4000,
   allowScreenshots: false,
+  persistTelemetry: true,
   voiceEnabled: true,
   voiceVolume: 1,
   voiceName: "Fola",
@@ -132,6 +144,7 @@ function renderSettings(s: AppSettings): void {
   autoHideToggle.checked = s.autoHideDock;
   autoHideDelayRow.classList.toggle("disabled", !s.autoHideDock);
   allowScreenshotsToggle.checked = Boolean(s.allowScreenshots);
+  persistTelemetryToggle.checked = s.persistTelemetry !== false;
   for (const btn of delayButtons) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.delay) === s.autoHideDelayMs));
   }
@@ -371,14 +384,56 @@ refreshToolsBtn.addEventListener("click", () => {
   void refreshToolsPanel();
 });
 
+function renderDiagnostics(status: DiagnosticsStatus): void {
+  persistTelemetryToggle.checked = status.persistTelemetry;
+  const ipsCount = status.recentIpsReports.length;
+  const hasCrashLog = Boolean(status.crashLogTail);
+  if (status.previousCrashDetected || ipsCount > 0 || hasCrashLog) {
+    crashBanner.hidden = false;
+    if (status.previousCrashDetected && status.previousSession) {
+      crashBannerTitle.textContent = "Previous session ended unexpectedly";
+      crashBannerMeta.textContent = `v${status.previousSession.version} · pid ${status.previousSession.pid}`;
+    } else if (ipsCount > 0) {
+      crashBannerTitle.textContent = `${ipsCount} macOS crash report${ipsCount === 1 ? "" : "s"} found`;
+      crashBannerMeta.textContent = status.recentIpsReports[0].fileName;
+    } else {
+      crashBannerTitle.textContent = "Rust panic log recorded";
+      crashBannerMeta.textContent = "crash.log";
+    }
+    const latestIps = status.recentIpsReports[0];
+    if (latestIps) {
+      const exc = [latestIps.exceptionType, latestIps.signal].filter(Boolean).join(" / ");
+      const term = latestIps.terminationReason ? ` · ${latestIps.terminationReason}` : "";
+      crashBannerDetail.textContent = `${latestIps.fileName}${exc ? ` · ${exc}` : ""}${term}`;
+    } else if (status.crashLogTail) {
+      const firstLine = status.crashLogTail.split("\n").find((l) => l.includes("PANIC")) ?? status.crashLogTail.slice(0, 140);
+      crashBannerDetail.textContent = firstLine;
+    } else {
+      crashBannerDetail.textContent = "Export diagnostics to inspect the pre-crash flight recorder.";
+    }
+  } else {
+    crashBanner.hidden = true;
+  }
+  const bits = [
+    status.persistTelemetry ? "Disk flight recorder active" : "Disk saving paused",
+    ipsCount > 0 ? `${ipsCount} .ips report${ipsCount === 1 ? "" : "s"}` : "0 .ips reports",
+    hasCrashLog ? "crash.log present" : "no crash.log",
+  ];
+  diagStatusText.textContent = bits.join(" · ");
+}
+
 async function refreshTelemetry(): Promise<void> {
-  const [snap, usage] = await Promise.all([
+  const [snap, usage, diag] = await Promise.all([
     bridge.getTelemetry(),
     bridge.getUsageTotals().catch(() => null),
+    bridge.getDiagnosticsStatus().catch(() => null),
   ]);
   renderTelemetry(snap);
   if (usage) {
     telUsage.textContent = `${usage.duplexSeconds}s Duplex · ${usage.inputTokens} in / ${usage.outputTokens} out`;
+  }
+  if (diag) {
+    renderDiagnostics(diag);
   }
 }
 
@@ -427,6 +482,37 @@ autoHideToggle.addEventListener("change", () =>
 allowScreenshotsToggle.addEventListener("change", () =>
   void persist({ allowScreenshots: allowScreenshotsToggle.checked }),
 );
+
+persistTelemetryToggle.addEventListener("change", async () => {
+  await persist({ persistTelemetry: persistTelemetryToggle.checked });
+  void refreshTelemetry();
+});
+
+exportDiagBtn.addEventListener("click", async () => {
+  exportDiagBtn.disabled = true;
+  exportDiagBtn.textContent = "Saving…";
+  try {
+    const res = await bridge.exportDiagnosticsBundle();
+    diagStatusText.textContent = `Saved (${res.eventCount} events, ${res.ipsReportsFound} .ips) → ${res.path}`;
+    exportDiagBtn.textContent = "Saved ✓";
+  } catch (err) {
+    diagStatusText.textContent = `Export failed: ${String(err)}`;
+    exportDiagBtn.textContent = "Save failed";
+  } finally {
+    window.setTimeout(() => {
+      exportDiagBtn.disabled = false;
+      exportDiagBtn.textContent = "Save Diagnostics…";
+    }, 1800);
+  }
+});
+
+revealLogsBtn.addEventListener("click", async () => {
+  try {
+    await bridge.revealDiagnosticsFolder();
+  } catch (err) {
+    diagStatusText.textContent = String(err);
+  }
+});
 
 delayButtons.forEach((btn) =>
   btn.addEventListener("click", () =>

@@ -13,8 +13,8 @@ use gemdive_core::{
     TaskPhase, UsageEntry,
 };
 use gemdive_gemini::decision::{
-    decide_audio_action, decide_do_route, decide_goal_step, pcm16le_to_wav, CandidateControl,
-    DoRoute,
+    decide_audio_action, decide_do_route, pcm16le_to_wav, verify_and_drive_task, CandidateControl,
+    DoRoute, DriveDirective,
 };
 use gemdive_gemini::MODEL_DECISION_2;
 use gemdive_input::{collect_visible_controls, is_secure_event_input_enabled, AxControl};
@@ -245,7 +245,6 @@ pub(crate) fn spawn_decision_audio_session(
                     let speaking = vad.is_speaking();
 
                     if speaking && !was_speaking {
-                        if handle.snapshot().executing || handle.planning() {handle.interrupt_now(InterruptReason::PauseButton);}
                         utterance.clear();
                         utterance.extend(pre_roll.iter().copied());
                         utterance.extend_from_slice(&chunk);
@@ -426,8 +425,35 @@ fn dispatch_decision_action(
     }
 }
 
-/// Runs a `jevdrive`-style multi-step click/navigation loop using text-only
-/// `gemini-decision-2` calls (~150 ms per step, zero output tokens).
+fn can_capture_and_upload(
+    app: &AppHandle,
+    handle: &TaskHandle,
+    run: &gemdive_core::controller::PlanningRun,
+    display: Option<u32>,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() || is_secure_event_input_enabled() {
+        return false;
+    }
+    let snap = handle.snapshot();
+    run.matches(&snap)
+        && handle.latch().allows(snap.epoch)
+        && !snap.standby
+        && snap.mode == Mode::Do
+        && snap.phase == TaskPhase::Running
+        && snap.gate_open
+        && snap.pending_consent.is_none()
+        && snap.permissions.accessibility
+        && snap.permissions.screen_recording
+        && app.state::<AppState>().live.active_display_option() == display
+}
+
+/// Runs a closed-loop multimodal verify-and-drive goal loop powered by
+/// `gemini-decision-2` (live JPEG screenshot + Accessibility controls + action
+/// history, zero output tokens). After every step Decision 2 visually verifies
+/// whether the requested task is complete and either finishes, executes the
+/// next direct control/scroll/Enter action, or escalates to the Hydrogen visual
+/// planner for typing/web navigation before re-verifying multimodally.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_decision_goal_loop(
     app: &AppHandle,
@@ -439,9 +465,14 @@ pub(crate) async fn run_decision_goal_loop(
     max_steps: usize,
     cancel: &CancellationToken,
 ) -> Value {
+    const MAX_PLAN_ESCALATIONS: usize = 3;
     let run = handle.begin_planning();
     let limit = max_steps.clamp(1, 12);
     let mut history: Vec<String> = Vec::new();
+    let mut plan_escalations = 0usize;
+    let mut consecutive_failures = 0usize;
+    let mut last_done_prob = 0.0f64;
+
     for _step in 0..limit {
         if cancel.is_cancelled() {
             return json!({ "ok": false, "status": "cancelled", "steps_taken": history.len(), "history": history });
@@ -469,38 +500,56 @@ pub(crate) async fn run_decision_goal_loop(
         };
 
         let display = app.state::<AppState>().live.active_display_option();
+        if !can_capture_and_upload(app, handle, &run, display, cancel) {
+            return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history});
+        }
         let observation_id = format!("goal-{}-{}", snap.epoch, now_ms());
         let Some(observation) = crate::observations::settled(display, observation_id.clone()).await
         else {
-            return json!({"ok":false,"status":"handoff","reason":"unstable_screen"});
+            return json!({"ok":false,"status":"handoff","reason":"unstable_screen","steps_taken":history.len(),"history":history});
         };
-        if cancel.is_cancelled() || !handle.latch().allows(snap.epoch) {
-            return json!({"ok":false,"status":"cancelled"});
+        if !can_capture_and_upload(app, handle, &run, display, cancel) {
+            return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history});
         }
+        let frame_for_jpeg = Arc::clone(&observation.frame);
+        let jpeg_res = tokio::task::spawn_blocking(move || frame_for_jpeg.encode_live_jpeg()).await;
+        let Ok(Ok(jpeg)) = jpeg_res else {
+            return json!({"ok":false,"status":"handoff","reason":"jpeg_encode_failed","steps_taken":history.len(),"history":history});
+        };
         app.state::<AppState>()
             .working
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(observation_id.clone(), observation);
+
         let controls = tokio::task::spawn_blocking(|| collect_visible_controls(60))
             .await
             .unwrap_or_default();
-        if controls.is_empty() {
-            return json!({
-                "ok": false,
-                "status": "handoff",
-                "reason": "no_accessible_controls",
-                "steps_taken": history.len(),
-                "history": history,
-            });
+        if !can_capture_and_upload(app, handle, &run, display, cancel) {
+            return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history});
         }
         let candidates = to_candidates(&controls);
         let t0 = Instant::now();
-        let res = match decide_goal_step(api_key, goal, &history, &candidates, None).await {
+        let res = match verify_and_drive_task(
+            api_key,
+            goal,
+            Some(&brief.success_check),
+            &history,
+            &candidates,
+            &jpeg,
+        )
+        .await
+        {
             Ok(r) => r,
             Err(err) => {
                 let ms = t0.elapsed().as_millis() as u64;
-                telemetry.record("decision2", "Goal step", Some(ms), false, Some(err.to_string()));
+                telemetry.record(
+                    "decision2",
+                    "Verify & Drive",
+                    Some(ms),
+                    false,
+                    Some(err.to_string()),
+                );
                 let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
                 return json!({
                     "ok": false,
@@ -511,20 +560,21 @@ pub(crate) async fn run_decision_goal_loop(
                 });
             }
         };
+        last_done_prob = res.done_prob;
         let ms = t0.elapsed().as_millis() as u64;
         telemetry.record(
             "decision2",
-            format!("Goal → {}", res.choice),
+            format!("Verify & Drive → {}", res.next_choice),
             Some(ms),
             true,
             Some(format!(
-                "conf={:.2} margin={:.2} done={:.2}",
-                res.confidence, res.margin, res.done_prob
+                "done={:.2} conf={:.2} margin={:.2} blk={:.2}",
+                res.done_prob, res.confidence, res.margin, res.blocked_prob
             )),
         );
         let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
         let _ = memory.record_usage(&UsageEntry {
-            request_id: format!("d2g-{}", now_ms()),
+            request_id: format!("d2v-{}", now_ms()),
             model: MODEL_DECISION_2.into(),
             duplex_seconds: 0,
             input_tokens: res.usage.input_tokens,
@@ -532,137 +582,375 @@ pub(crate) async fn run_decision_goal_loop(
             recorded_at_ms: now_ms(),
         });
 
-        if cancel.is_cancelled() || !handle.latch().allows(snap.epoch) {
-            return json!({"ok":false,"status":"cancelled"});
-        }
-        if res.done_prob >= 0.80 {
-            // Independent, read-only pass. Ignore any proposed actions.
-            let check = crate::observations::settled(display, "confirm".into()).await;
-            let jpeg = check.and_then(|o| o.frame.encode_live_jpeg().ok());
-            let Some(jpeg) = jpeg.filter(|_| {
-                !cancel.is_cancelled()
-                    && handle.latch().allows(snap.epoch)
-                    && !is_secure_event_input_enabled()
-            }) else {
-                return json!({"ok":false,"status":"unverified","reason":"no_stable_evidence"});
-            };
-            let verification = decide_goal_step(api_key, goal, &[], &[], Some(&jpeg)).await;
-            if !verification.is_ok_and(|v| v.done_prob >= 0.8 && v.blocked_prob < 0.5)
-                || cancel.is_cancelled()
-                || !handle.latch().allows(snap.epoch)
-            {
-                return json!({"ok":false,"status":"unverified","reason":"do_not_repeat","history":history});
-            }
-            return json!({
-                "ok": true,
-                "status": "done",
-                "silent": true,
-                "steps_taken": history.len(),
-                "history": history,
-            });
-        }
-        if res.blocked_prob >= 0.60 {
-            return json!({
-                "ok": false,
-                "status": "handoff",
-                "reason": "blocked_by_dialog",
-                "steps_taken": history.len(),
-                "history": history,
-            });
-        }
-        if res.choice == "handoff" || res.confidence < 0.55 || res.margin < 0.15 {
-            return json!({
-                "ok": false,
-                "status": "handoff",
-                "reason": "uncertain",
-                "confidence": res.confidence,
-                "steps_taken": history.len(),
-                "history": history,
-            });
+        if cancel.is_cancelled()
+            || !run.matches(&handle.snapshot())
+            || !handle.latch().allows(snap.epoch)
+        {
+            return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history});
         }
 
-        let (label, action) = match res.choice.as_str() {
-            "scroll:down" => (
-                "Scroll down".to_string(),
-                ActionKind::Scroll { dx: 0, dy: -420, at: None },
-            ),
-            "scroll:up" => (
-                "Scroll up".to_string(),
-                ActionKind::Scroll { dx: 0, dy: 420, at: None },
-            ),
-            id_str => {
-                let Some(ctrl) = id_str.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| controls.get(i)) else {
+        let mut directive = res.directive();
+        if consecutive_failures >= 2 && !matches!(directive, DriveDirective::VerifiedComplete | DriveDirective::Blocked) {
+            directive = DriveDirective::EscalateToPlanner;
+        }
+
+        match directive {
+            DriveDirective::VerifiedComplete => {
+                // Independent read-only multimodal confirmation pass on a fresh frame.
+                if !can_capture_and_upload(app, handle, &run, display, cancel) {
+                    return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history});
+                }
+                let check_obs = crate::observations::settled(display, "confirm".into()).await;
+                let confirm_jpeg = match check_obs {
+                    Some(o) => tokio::task::spawn_blocking(move || o.frame.encode_live_jpeg())
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    None => None,
+                };
+                let Some(confirm_jpeg) =
+                    confirm_jpeg.filter(|_| can_capture_and_upload(app, handle, &run, display, cancel))
+                else {
+                    return json!({"ok":false,"status":"unverified","reason":"no_stable_evidence","steps_taken":history.len(),"history":history});
+                };
+                let t_conf = Instant::now();
+                let confirm = verify_and_drive_task(
+                    api_key,
+                    goal,
+                    Some(&brief.success_check),
+                    &[],
+                    &[],
+                    &confirm_jpeg,
+                )
+                .await;
+                if cancel.is_cancelled() || !run.matches(&handle.snapshot()) || !handle.latch().allows(snap.epoch) {
+                    return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history});
+                }
+                match confirm {
+                    Ok(v) => {
+                        let _ = memory.record_usage(&UsageEntry {
+                            request_id: format!("d2c-{}", now_ms()),
+                            model: MODEL_DECISION_2.into(),
+                            duplex_seconds: 0,
+                            input_tokens: v.usage.input_tokens,
+                            output_tokens: v.usage.output_tokens,
+                            recorded_at_ms: now_ms(),
+                        });
+                        last_done_prob = v.done_prob;
+                        if v.done_prob >= 0.80 && v.blocked_prob < 0.50 {
+                            telemetry.record(
+                                "decision2",
+                                "Verified complete",
+                                Some(t_conf.elapsed().as_millis() as u64),
+                                true,
+                                Some(format!("done={:.2}", v.done_prob)),
+                            );
+                            let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+                            return json!({
+                                "ok": true,
+                                "status": "done",
+                                "verified": true,
+                                "done_prob": v.done_prob,
+                                "silent": true,
+                                "steps_taken": history.len(),
+                                "history": history,
+                            });
+                        }
+                        // Confirmation showed task is NOT done yet — continue driving!
+                        telemetry.record(
+                            "decision2",
+                            "Verify → continuing",
+                            Some(t_conf.elapsed().as_millis() as u64),
+                            true,
+                            Some(format!("done={:.2}", v.done_prob)),
+                        );
+                        let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+                    }
+                    Err(err) => {
+                        telemetry.record(
+                            "decision2",
+                            "Verify confirm failed",
+                            Some(t_conf.elapsed().as_millis() as u64),
+                            false,
+                            Some(err.to_string()),
+                        );
+                        let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+                    }
+                }
+                continue;
+            }
+            DriveDirective::Blocked => {
+                return json!({
+                    "ok": false,
+                    "status": "blocked",
+                    "reason": "blocked_by_dialog",
+                    "done_prob": res.done_prob,
+                    "blocked_prob": res.blocked_prob,
+                    "steps_taken": history.len(),
+                    "history": history,
+                });
+            }
+            DriveDirective::EscalateToPlanner => {
+                if plan_escalations >= MAX_PLAN_ESCALATIONS {
                     return json!({
                         "ok": false,
                         "status": "handoff",
-                        "reason": "invalid_control_id",
+                        "reason": "max_planner_escalations",
+                        "done_prob": res.done_prob,
                         "steps_taken": history.len(),
                         "history": history,
                     });
-                };
-                let lbl = if ctrl.title.trim().is_empty() {
-                    format!("Click {}", ctrl.role)
+                }
+                plan_escalations += 1;
+                let plan_ctx = if history.is_empty() {
+                    format!(
+                        "Multimodal verification indicates the task is not done yet (done_prob={:.2}). Inspect the current screen and execute the next action(s) needed to complete the goal.",
+                        res.done_prob
+                    )
                 } else {
-                    format!("Click {}", ctrl.title.trim())
+                    format!(
+                        "Actions already attempted: {}. Multimodal verification indicates the task is still not done (done_prob={:.2}). Inspect the current screen and execute the next action(s) to drive it to completion without repeating already-succeeded steps.",
+                        history.join(" -> "),
+                        res.done_prob
+                    )
                 };
-                (lbl, ActionKind::Click { at: ctrl.rect.center() })
+                let planned = tokio::select! {
+                    biased;
+                    _ = run.cancelled() => return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history}),
+                    _ = cancel.cancelled() => return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history}),
+                    r = crate::run_hydrogen_plan(app, goal.to_string(), Some(plan_ctx)) => r,
+                };
+                match planned {
+                    Ok(report) if report.acknowledged > 0 => {
+                        consecutive_failures = 0;
+                        history.push(format!("Visual plan ({} steps)", report.acknowledged));
+                        continue;
+                    }
+                    Ok(_) => {
+                        consecutive_failures += 1;
+                        history.push("Visual plan returned no actionable step".into());
+                        if consecutive_failures >= 2 {
+                            return json!({
+                                "ok": false,
+                                "status": "handoff",
+                                "reason": "planner_no_progress",
+                                "done_prob": res.done_prob,
+                                "steps_taken": history.len(),
+                                "history": history,
+                            });
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        consecutive_failures += 1;
+                        history.push(format!("Visual plan error: {err}"));
+                        if consecutive_failures >= 2 {
+                            return json!({
+                                "ok": false,
+                                "status": "handoff",
+                                "reason": err,
+                                "done_prob": res.done_prob,
+                                "steps_taken": history.len(),
+                                "history": history,
+                            });
+                        }
+                        continue;
+                    }
+                }
             }
-        };
+            DriveDirective::ClickControl(_)
+            | DriveDirective::ScrollDown
+            | DriveDirective::ScrollUp
+            | DriveDirective::PressEnter => {
+                let maybe_step = match directive {
+                    DriveDirective::ScrollDown => Some((
+                        "Scroll down".to_string(),
+                        ActionKind::Scroll {
+                            dx: 0,
+                            dy: -420,
+                            at: None,
+                        },
+                    )),
+                    DriveDirective::ScrollUp => Some((
+                        "Scroll up".to_string(),
+                        ActionKind::Scroll {
+                            dx: 0,
+                            dy: 420,
+                            at: None,
+                        },
+                    )),
+                    DriveDirective::PressEnter => Some((
+                        "Press Enter".to_string(),
+                        ActionKind::KeyChord {
+                            key: "enter".into(),
+                            modifiers: vec![],
+                        },
+                    )),
+                    DriveDirective::ClickControl(id_str) => id_str
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| controls.get(i))
+                        .map(|ctrl| {
+                            let lbl = if ctrl.title.trim().is_empty() {
+                                format!("Click {}", ctrl.role)
+                            } else {
+                                format!("Click {}", ctrl.title.trim())
+                            };
+                            (lbl, ActionKind::Click { at: ctrl.rect.center() })
+                        }),
+                    _ => None,
+                };
+                let Some((label, action)) = maybe_step else {
+                    consecutive_failures += 1;
+                    continue;
+                };
 
-        // Guard against repeating the exact same action twice with no progress.
-        if history.len() >= 2
-            && history[history.len() - 1] == label
-            && history[history.len() - 2] == label
-        {
-            return json!({
-                "ok": false,
-                "status": "handoff",
-                "reason": "no_progress",
-                "steps_taken": history.len(),
-                "history": history,
-            });
-        }
+                // Avoid looping on the same direct control step 3 times in a row:
+                // force visual planner escalation on the next cycle instead.
+                if history.len() >= 2
+                    && history[history.len() - 1] == label
+                    && history[history.len() - 2] == label
+                {
+                    consecutive_failures = 2;
+                    continue;
+                }
 
-        let epoch = snap.epoch;
-        let snapshots = handle.subscribe();
-        static LOOP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = LOOP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = now_ms();
-        let step_id = format!("d2l-{ts}-{seq}");
-        handle.send(Event::SubmitProposal {
-            proposal: Proposal {
-                task_id: brief.task_id.clone(),
-                revision: snap.revision,
-                epoch,
-                step_id: step_id.clone(),
-                observation_id,
-                label: label.clone(),
-                target: None,
-                action,
-                effect: EffectKind::Navigate,
-                expected_result: label.clone(),
-            },
-            now_ms: ts,
-            target_context: "Decision 2 goal loop".into(),
-        });
-        let step_out =
-            crate::live_bridge::step_result(snapshots, epoch, step_id, Duration::from_secs(65))
-                .await;
-        if step_out.get("ok") != Some(&Value::Bool(true)) {
-            return json!({
-                "ok": false,
-                "status": "handoff",
-                "reason": "step_failed",
-                "step_error": step_out.get("error"),
-                "steps_taken": history.len(),
-                "history": history,
-            });
+                let epoch = snap.epoch;
+                let snapshots = handle.subscribe();
+                static LOOP_SEQ: AtomicU64 = AtomicU64::new(0);
+                let seq = LOOP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let ts = now_ms();
+                let step_id = format!("d2l-{ts}-{seq}");
+                handle.send(Event::SubmitProposal {
+                    proposal: Proposal {
+                        task_id: brief.task_id.clone(),
+                        revision: snap.revision,
+                        epoch,
+                        step_id: step_id.clone(),
+                        observation_id,
+                        label: label.clone(),
+                        target: None,
+                        action,
+                        effect: EffectKind::Navigate,
+                        expected_result: label.clone(),
+                    },
+                    now_ms: ts,
+                    target_context: "Decision 2 verify-and-drive".into(),
+                });
+                let step_out = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history}),
+                    _ = run.cancelled() => return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history}),
+                    out = crate::live_bridge::step_result(
+                        snapshots,
+                        epoch,
+                        step_id,
+                        Duration::from_secs(65),
+                    ) => out,
+                };
+                if step_out.get("ok") == Some(&Value::Bool(true)) {
+                    consecutive_failures = 0;
+                    history.push(label);
+                } else {
+                    let timed_out_or_stuck = step_out.get("timed_out") == Some(&Value::Bool(true))
+                        || handle.snapshot().executing;
+                    if timed_out_or_stuck && handle.latch().allows(epoch) {
+                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                    }
+                    let recoverable = step_out.get("recoverable") == Some(&Value::Bool(true));
+                    if timed_out_or_stuck
+                        || !recoverable
+                        || !handle.latch().allows(epoch)
+                        || step_out.get("gate_open") == Some(&Value::Bool(false))
+                    {
+                        return json!({
+                            "ok": false,
+                            "status": "interrupted",
+                            "reason": if timed_out_or_stuck {
+                                "step_timed_out"
+                            } else {
+                                "task_paused_or_stopped"
+                            },
+                            "step_error": step_out.get("error"),
+                            "steps_taken": history.len(),
+                            "history": history,
+                        });
+                    }
+                    // Recoverable step failure (task stayed Running): log and adapt.
+                    consecutive_failures += 1;
+                    history.push(format!("Step retry needed ({label})"));
+                }
+            }
         }
-        history.push(label);
     }
+
+    // Final multimodal verification pass after the last step in case it
+    // completed the goal on the final iteration.
+    let display = app.state::<AppState>().live.active_display_option();
+    if can_capture_and_upload(app, handle, &run, display, cancel) {
+        if let Some(obs) = crate::observations::settled(display, "final-check".into()).await {
+            if let Ok(Ok(jpeg)) =
+                tokio::task::spawn_blocking(move || obs.frame.encode_live_jpeg()).await
+            {
+                if can_capture_and_upload(app, handle, &run, display, cancel) {
+                    let snap = handle.snapshot();
+                    let success_check = snap.active_brief.as_ref().map(|b| b.success_check.as_str());
+                    let t_final = Instant::now();
+                    if let Ok(v) = verify_and_drive_task(
+                        api_key,
+                        goal,
+                        success_check,
+                        &history,
+                        &[],
+                        &jpeg,
+                    )
+                    .await
+                    {
+                        let _ = memory.record_usage(&UsageEntry {
+                            request_id: format!("d2f-{}", now_ms()),
+                            model: MODEL_DECISION_2.into(),
+                            duplex_seconds: 0,
+                            input_tokens: v.usage.input_tokens,
+                            output_tokens: v.usage.output_tokens,
+                            recorded_at_ms: now_ms(),
+                        });
+                        if !cancel.is_cancelled()
+                            && run.matches(&handle.snapshot())
+                            && handle.latch().allows(snap.epoch)
+                        {
+                            last_done_prob = v.done_prob;
+                            if v.done_prob >= 0.80 && v.blocked_prob < 0.50 {
+                                telemetry.record(
+                                    "decision2",
+                                    "Final verify complete",
+                                    Some(t_final.elapsed().as_millis() as u64),
+                                    true,
+                                    Some(format!("done={:.2}", v.done_prob)),
+                                );
+                                let _ = app.emit(TELEMETRY_EVENT, &telemetry.snapshot());
+                                return json!({
+                                    "ok": true,
+                                    "status": "done",
+                                    "verified": true,
+                                    "done_prob": v.done_prob,
+                                    "silent": true,
+                                    "steps_taken": history.len(),
+                                    "history": history,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     json!({
-        "ok": true,
+        "ok": false,
         "status": "max_steps",
+        "verified": false,
+        "done_prob": last_done_prob,
         "silent": true,
         "steps_taken": history.len(),
         "history": history,
@@ -786,17 +1074,35 @@ pub(crate) async fn route_and_execute_do_prompt(
     match res.route {
         DoRoute::Plan
             if (res.confidence >= 0.55 && res.margin >= 0.25)
-                || res.needs_planning_prob >= 0.55 => {
+                || res.needs_planning_prob >= 0.55 =>
+        {
             on_claim();
             let planned = tokio::select! {
                 biased;
-                _=run.cancelled()=>return DoRouteOutcome::Ignored,
-                _=cancel.cancelled()=>return DoRouteOutcome::Ignored,
-                r=crate::run_hydrogen_plan(app,instruction.to_string(),None)=>r,
+                _ = run.cancelled() => return DoRouteOutcome::Ignored,
+                _ = cancel.cancelled() => return DoRouteOutcome::Ignored,
+                r = crate::run_hydrogen_plan(app, instruction.to_string(), None) => r,
             };
             let outcome = plan_outcome(planned);
-            if matches!(outcome, DoRouteOutcome::Blocked(_)) && handle.latch().allows(snap.epoch) {
-                handle.interrupt_now(InterruptReason::VerificationFailed);
+            // After Hydrogen's initial visual batch completes, let multimodal
+            // Decision 2 verify whether the task is done and drive any
+            // subsequent actions needed to reach verified completion.
+            if matches!(outcome, DoRouteOutcome::Planned(_))
+                && handle.latch().allows(snap.epoch)
+                && !cancel.is_cancelled()
+            {
+                let follow_up = run_decision_goal_loop(
+                    app,
+                    api_key,
+                    handle,
+                    memory,
+                    telemetry,
+                    instruction,
+                    6,
+                    cancel,
+                )
+                .await;
+                return DoRouteOutcome::GoalLoop(follow_up);
             }
             outcome
         }
