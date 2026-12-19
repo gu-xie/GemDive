@@ -2,6 +2,20 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.17]
+
+### Desktop control
+- Gem now runs actions in order and checks the target window, screen region or keyboard focus before acting on a model suggestion. Switching displays requires a fresh view.
+- Speaking during active work can pause Gem. Review the screen and choose Resume to continue.
+- Gem can check whether a task succeeded on a fresh screenshot. If the result is unclear, review it before repeating an action.
+
+### Voice and screen sharing
+- Choose Push to talk in Settings to share microphone audio while holding your shortcut. Releasing the shortcut mutes outgoing audio while the session stays open. Watch and Do continue sharing the display.
+- Gem can inspect a small area at full resolution and keep temporary notes across pages. Switch to Talk or end the session to clear them.
+
+### Experimental local planning
+- Enter an installed Ollama vision model in Settings to try local planning for clicks and scrolling. Each action requires a click or key to approve. Gemini still handles voice, routing and verification.
+
 ## [0.1.16]
 
 ### Instant onboarding voice previews
