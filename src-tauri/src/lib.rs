@@ -1021,8 +1021,10 @@ impl CommandHandler for ShellHandler {
                 _ => None,
             };
 
-            // Snapshot the frame cache version BEFORE actuation so rapid
-            // ScreenCaptureKit deliveries during dispatch are never missed.
+            // Snapshot frame version BEFORE actuation for instantaneous single-event
+            // gestures (`KeyChord` / coordinate-less `Scroll`). Multi-step gestures
+            // (`Click` glide, `TypeText` chunks, coordinate `Scroll`) snapshot again
+            // AFTER actuation so mid-glide / mid-typing frames never satisfy post-capture.
             let pre_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
             // Actuate strictly once — never blind retry.
             let mut last_cursor = None;
@@ -1060,6 +1062,7 @@ impl CommandHandler for ShellHandler {
             }
             match exec_res {
                 Ok(()) => {
+                    let post_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
                     let t_cap = std::time::Instant::now();
                     handle.send(Event::ActionDispatched {
                         epoch,
@@ -1082,7 +1085,7 @@ impl CommandHandler for ShellHandler {
                         if stream_active {
                             if let Some(after) = FrameCache::wait_for_new(
                                 &frames,
-                                pre_frame_version,
+                                post_frame_version,
                                 active_display,
                                 std::time::Duration::from_millis(180),
                             ) {
@@ -1153,9 +1156,14 @@ impl CommandHandler for ShellHandler {
                             let stream_active =
                                 frames.lock().map(|c| c.is_stream_active()).unwrap_or(false);
                             if stream_active {
+                                let wait_after_version = match proposal.action {
+                                    ActionKind::KeyChord { .. }
+                                    | ActionKind::Scroll { at: None, .. } => pre_frame_version,
+                                    _ => post_frame_version,
+                                };
                                 let _ = FrameCache::wait_for_new(
                                     &frames,
-                                    pre_frame_version,
+                                    wait_after_version,
                                     active_display,
                                     std::time::Duration::from_millis(90),
                                 );

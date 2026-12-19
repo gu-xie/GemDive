@@ -3481,9 +3481,18 @@ fn handle_tool_call(
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
             };
             let has_target = args.get("target").is_some_and(Value::is_object);
+            let classified_effect = classify_live_request_effect(
+                &brief.task_id,
+                snap.revision,
+                snap.epoch,
+                &label,
+                &expected_result,
+                &action,
+                effect,
+            );
             let observation_id = match reference {
                 Some((_, id)) => id,
-                None if action_requires_pinned_observation(&action, effect, has_target) => {
+                None if action_requires_pinned_observation(&action, classified_effect, has_target) => {
                     return immediate(json!({
                         "ok": false,
                         "error": "Screen changed or observation expired. Re-aim on the latest full frame.",
@@ -3581,7 +3590,7 @@ fn handle_tool_call(
                     label,
                     target,
                     action,
-                    effect,
+                    effect: classified_effect,
                     expected_result,
                 },
                 now_ms: now_ms(),
@@ -3820,6 +3829,33 @@ fn handle_tool_call(
         }
         _ => immediate(json!({ "ok": false, "error": "unsupported tool" })),
     }
+}
+
+/// Runs fail-closed `guard::classify` on a parsed `request_step` before
+/// deciding whether a pinned `observation_id` is required, so an under-classified
+/// sensitive keyboard step (e.g. `Cmd+Delete` or `"Send email"` with raw
+/// `effect: "edit"`) can never bypass observation pinning.
+fn classify_live_request_effect(
+    task_id: &str,
+    revision: u64,
+    epoch: u64,
+    label: &str,
+    expected_result: &str,
+    action: &ActionKind,
+    raw_effect: EffectKind,
+) -> EffectKind {
+    gemdive_core::guard::classify(&Proposal {
+        task_id: task_id.to_string(),
+        revision,
+        epoch,
+        step_id: String::new(),
+        observation_id: String::new(),
+        label: label.to_string(),
+        target: None,
+        action: action.clone(),
+        effect: raw_effect,
+        expected_result: expected_result.to_string(),
+    })
 }
 
 /// Returns `true` when `request_step` MUST pin against a non-expired shared
@@ -4342,10 +4378,54 @@ mod tests {
             EffectKind::Navigate,
             false
         ));
-        // Consent-gated or targeted keyboard actions MUST still pin.
+        // Consent-gated or targeted keyboard actions MUST still pin — including
+        // when the model under-classifies a sensitive label or destructive chord
+        // as `Edit` before `guard::classify`.
         assert!(action_requires_pinned_observation(
             &ActionKind::KeyChord { key: "enter".into(), modifiers: vec![] },
             EffectKind::Send,
+            false
+        ));
+        let send_email_eff = classify_live_request_effect(
+            "t",
+            1,
+            1,
+            "Send email",
+            "Message delivered",
+            &ActionKind::KeyChord {
+                key: "enter".into(),
+                modifiers: vec!["cmd".into()],
+            },
+            EffectKind::Edit,
+        );
+        assert!(send_email_eff.requires_consent());
+        assert!(action_requires_pinned_observation(
+            &ActionKind::KeyChord {
+                key: "enter".into(),
+                modifiers: vec!["cmd".into()],
+            },
+            send_email_eff,
+            false
+        ));
+        let delete_chord_eff = classify_live_request_effect(
+            "t",
+            1,
+            1,
+            "Delete selected file",
+            "Removed",
+            &ActionKind::KeyChord {
+                key: "delete".into(),
+                modifiers: vec!["cmd".into()],
+            },
+            EffectKind::Edit,
+        );
+        assert!(delete_chord_eff.requires_consent());
+        assert!(action_requires_pinned_observation(
+            &ActionKind::KeyChord {
+                key: "delete".into(),
+                modifiers: vec!["cmd".into()],
+            },
+            delete_chord_eff,
             false
         ));
         assert!(action_requires_pinned_observation(
