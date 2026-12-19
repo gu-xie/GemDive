@@ -2,6 +2,14 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.25]
+
+### More reliable voice commands and image clicks
+- Reduced duplicate key presses when you give directions by voice. Gem now keeps repeated directions in order and can continue a scroll when you say “keep going.”
+- Gem checks the image region before clicking and separates scrolling from clicking so it can find the target again after the page moves.
+- Asking Gem to highlight an object now shows a preview. In Do mode, the label moves to the island so you can see the highlighted area.
+- The island shows the latest action and completed step count. Hover over the action to see the approved plan.
+
 ## [0.1.24]
 
 ### Cleaner overlay UX, faster web navigation, and snappy keyboard gameplay
