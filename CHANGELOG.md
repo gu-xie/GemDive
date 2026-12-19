@@ -2,6 +2,17 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.19]
+
+### MCP host and hybrid execution
+- Added a built-in stdio JSON-RPC 2.0 MCP (Model Context Protocol) host (`crates/gemdive-mcp`) that auto-loads servers from `~/.config/gemdive/mcp.json` and exposes `list_mcp_tools` and `invoke_mcp_tool` to Gemini Live.
+- Added guarded local shell execution (`run_command`), direct browser URL opening (`open_url` with strict `http://`/`https://` validation), and direct clipboard read/write (`clipboard`).
+- Added fail-closed risk escalation for shell commands and MCP tools so read-only inspections run immediately while mutating, outbound (`Send`), destructive (`Delete`), and financial (`Pay`) operations automatically require the isolated review sheet (blocking voice approval on `Delete`/`Pay`/`Confirm`).
+
+### Set-of-Mark semantic UI targeting
+- Added `list_ui_elements` and `click_element` tools to inspect Accessibility controls and target buttons by semantic ID without pixel coordinate guessing.
+- Added numbered Set-of-Mark badges (`#1`, `#2`, …) directly to the overlay while inspecting controls.
+
 ## [0.1.18]
 
 ### Deterministic simulation and closed-loop verification
