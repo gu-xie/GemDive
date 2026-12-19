@@ -1383,20 +1383,42 @@ impl LiveRuntime {
                                                     && cur.permissions.screen_recording
                                                     && !gemdive_input::is_secure_event_input_enabled()
                                             };
-                                            let pre_obs = if pre_allowed() {
-                                                crate::observations::settled(display, "pre-finish".into()).await
-                                            } else {
-                                                None
-                                            };
+                                            if !pre_allowed() {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"verified": false, "error": "Task state or privacy mode does not allow verification"}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            }
+                                            let pre_obs = crate::observations::settled(display, "pre-finish".into()).await;
+                                            if !pre_allowed() {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"verified": false, "error": "Task state or privacy mode changed during verification"}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            }
                                             let pre_jpeg = match &pre_obs {
-                                                Some(o) if pre_allowed() => {
+                                                Some(o) => {
                                                     let f = Arc::clone(&o.frame);
                                                     tokio::task::spawn_blocking(move || f.encode_live_jpeg())
                                                         .await
                                                         .ok()
                                                         .and_then(Result::ok)
                                                 }
-                                                _ => None,
+                                                None => None,
                                             };
                                             if let (Some(obs), Some(jpeg)) = (pre_obs, pre_jpeg) {
                                                 if !pre_allowed() {
@@ -1474,23 +1496,17 @@ impl LiveRuntime {
                                             }
 
                                             // 2. Task looks complete — re-read latest snapshot so `completed_steps`
-                                            // is fresh, close input gate (invariant 12), and perform final read-only
-                                            // multimodal confirmation before TaskCompleted.
+                                            // is fresh and enforce full privacy/display predicates before closing the
+                                            // input gate (invariant 12) for final read-only multimodal confirmation.
                                             let pre_verify = h.snapshot();
-                                            if cancel.is_cancelled()
-                                                || pre_verify.epoch != epoch
-                                                || pre_verify.phase != TaskPhase::Running
-                                                || !pre_verify.gate_open
-                                                || pre_verify.executing
-                                                || pre_verify.pending_consent.is_some()
-                                            {
+                                            if !pre_allowed() || pre_verify.executing {
                                                 if !cancel.is_cancelled() {
                                                     let _ = session
                                                         .send(LiveOutbound::ToolResult {
                                                             call_id,
                                                             name,
                                                             is_error: true,
-                                                            output: json!({"verified": false, "error": "Task state changed or another step is executing"}),
+                                                            output: json!({"verified": false, "error": "Task state changed, privacy mode switched, or another step is executing"}),
                                                         })
                                                         .await;
                                                 }

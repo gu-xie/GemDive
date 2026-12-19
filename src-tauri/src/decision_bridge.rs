@@ -582,7 +582,10 @@ pub(crate) async fn run_decision_goal_loop(
             recorded_at_ms: now_ms(),
         });
 
-        if cancel.is_cancelled() || !handle.latch().allows(snap.epoch) {
+        if cancel.is_cancelled()
+            || !run.matches(&handle.snapshot())
+            || !handle.latch().allows(snap.epoch)
+        {
             return json!({"ok":false,"status":"cancelled","steps_taken":history.len(),"history":history});
         }
 
@@ -850,13 +853,25 @@ pub(crate) async fn run_decision_goal_loop(
                     consecutive_failures = 0;
                     history.push(label);
                 } else {
-                    if !handle.latch().allows(epoch)
+                    let timed_out_or_stuck = step_out.get("timed_out") == Some(&Value::Bool(true))
+                        || handle.snapshot().executing;
+                    if timed_out_or_stuck && handle.latch().allows(epoch) {
+                        handle.interrupt_now(InterruptReason::VerificationFailed);
+                    }
+                    let recoverable = step_out.get("recoverable") == Some(&Value::Bool(true));
+                    if timed_out_or_stuck
+                        || !recoverable
+                        || !handle.latch().allows(epoch)
                         || step_out.get("gate_open") == Some(&Value::Bool(false))
                     {
                         return json!({
                             "ok": false,
                             "status": "interrupted",
-                            "reason": "task_paused_or_stopped",
+                            "reason": if timed_out_or_stuck {
+                                "step_timed_out"
+                            } else {
+                                "task_paused_or_stopped"
+                            },
                             "step_error": step_out.get("error"),
                             "steps_taken": history.len(),
                             "history": history,
@@ -900,7 +915,10 @@ pub(crate) async fn run_decision_goal_loop(
                             output_tokens: v.usage.output_tokens,
                             recorded_at_ms: now_ms(),
                         });
-                        if !cancel.is_cancelled() && run.matches(&handle.snapshot()) {
+                        if !cancel.is_cancelled()
+                            && run.matches(&handle.snapshot())
+                            && handle.latch().allows(snap.epoch)
+                        {
                             last_done_prob = v.done_prob;
                             if v.done_prob >= 0.80 && v.blocked_prob < 0.50 {
                                 telemetry.record(

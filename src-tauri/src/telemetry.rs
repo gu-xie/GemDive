@@ -47,13 +47,25 @@ pub(crate) fn scrub_multiline(text: &str) -> String {
 }
 
 fn redact_home_prefix(path: &Path) -> String {
-    let raw = path.display().to_string();
     if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() && raw.starts_with(&home) {
-            return format!("~{}", &raw[home.len()..]);
+        if !home.is_empty() {
+            if let Ok(rel) = path.strip_prefix(&home) {
+                if rel.as_os_str().is_empty() {
+                    return "~".to_string();
+                }
+                return format!("~/{}", rel.display());
+            }
         }
     }
-    raw
+    path.display().to_string()
+}
+
+fn slice_utf8_window(s: &str, start: usize, max_bytes: usize) -> &str {
+    let mut end = s.len().min(start.saturating_add(max_bytes));
+    while end > start && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[start..end]
 }
 
 /// Rotates `path` to `prev_path` once it reaches `MAX_LOG_BYTES` (512 KiB).
@@ -852,7 +864,7 @@ fn parse_ips_report(path: &Path, file_name: &str, modified_ms: u64) -> IpsReport
                 summary.faulting_thread = extract_json_usize_field(chunk, "faultingThread");
             }
             if let Some(exc_pos) = chunk.find("\"exception\"") {
-                let exc_slice = &chunk[exc_pos..chunk.len().min(exc_pos + 512)];
+                let exc_slice = slice_utf8_window(chunk, exc_pos, 512);
                 if summary.exception_type.is_none() {
                     summary.exception_type = extract_json_str_field(exc_slice, "type");
                 }
@@ -861,7 +873,7 @@ fn parse_ips_report(path: &Path, file_name: &str, modified_ms: u64) -> IpsReport
                 }
             }
             if let Some(term_pos) = chunk.find("\"termination\"") {
-                let term_slice = &chunk[term_pos..chunk.len().min(term_pos + 512)];
+                let term_slice = slice_utf8_window(chunk, term_pos, 512);
                 if summary.termination_reason.is_none() {
                     summary.termination_reason = extract_json_str_field(term_slice, "indicator");
                 }
@@ -1082,8 +1094,10 @@ mod tests {
         let ips_dir = dir.join("DiagnosticReports");
         fs::create_dir_all(&ips_dir).unwrap();
         let padding = " ".repeat(320 * 1024);
+        // Include multi-byte UTF-8 glyphs right across the 512-byte fallback window boundary.
+        let utf8_pad = "💎".repeat(140);
         let big_ips = format!(
-            "{{\"app_name\":\"GemDive\",\"timestamp\":\"2026-12-19 10:20:00\",\"app_version\":\"0.1.20\"}}\n{{\"faultingThread\":2,\"exception\":{{\"type\":\"EXC_CRASH\",\"signal\":\"SIGABRT\"}},\"threads\":[{padding}],\"termination\":{{\"indicator\":\"Abort trap: 6\"}}}}"
+            "{{\"app_name\":\"GemDive\",\"timestamp\":\"2026-12-19 10:20:00\",\"app_version\":\"0.1.20\"}}\n{{\"faultingThread\":2,\"exception\":{{\"type\":\"EXC_CRASH\",\"signal\":\"SIGABRT\",\"note\":\"{utf8_pad}\"}},\"threads\":[{padding}],\"termination\":{{\"indicator\":\"Abort trap: 6\",\"note\":\"{utf8_pad}\"}}}}"
         );
         fs::write(ips_dir.join("GemDive-large.ips"), big_ips).unwrap();
 
