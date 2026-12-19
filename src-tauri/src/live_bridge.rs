@@ -874,13 +874,13 @@ impl LiveRuntime {
         cancel: &CancellationToken,
         frame: Arc<gemdive_capture::CapturedFrame>,
         bytes: Vec<u8>,
-    ) {
+    ) -> Option<String> {
         let epoch = h.snapshot().epoch;
         let display = frame.meta.display_id;
         let Ok(obs) =
             tokio::task::spawn_blocking(move || crate::observations::Observation::new(frame)).await
         else {
-            return;
+            return None;
         };
         let valid = || {
             let s = h.snapshot();
@@ -893,17 +893,18 @@ impl LiveRuntime {
                 && self.active_display_option().is_none_or(|id| id == display)
         };
         if !valid() || session.send(LiveOutbound::VideoFrame(bytes)).await.is_err() {
-            return;
+            return None;
         }
         let state = self.app.state::<crate::AppState>();
         let mut store = state.working.lock().unwrap_or_else(|e| e.into_inner());
         if !valid() {
-            return;
+            return None;
         }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let id = format!("shared-{epoch}-{}", SEQ.fetch_add(1, Ordering::Relaxed));
         store.insert(id.clone(), obs);
-        store.live = Some(id);
+        store.live = Some(id.clone());
+        Some(id)
     }
 
     fn spawn_capture_loop(
@@ -1116,6 +1117,14 @@ impl LiveRuntime {
                                             }
                                         }
                                         Some(LocalCommand::OpenApp(app_name)) => {
+                                            record_local_action(
+                                                &runtime.recent_local_actions,
+                                                gemdive_core::local_cmd::action_fingerprint(
+                                                    &ActionKind::OpenApp {
+                                                        name: app_name.clone(),
+                                                    },
+                                                ),
+                                            );
                                             let app_for_open = app_name.clone();
                                             let rt = runtime.clone();
                                             let c = cancel.clone();
@@ -1139,6 +1148,14 @@ impl LiveRuntime {
                                                     return;
                                                 }
                                                 if let Ok(Ok((opened, switched))) = res {
+                                                    record_local_action(
+                                                        &rt.recent_local_actions,
+                                                        gemdive_core::local_cmd::action_fingerprint(
+                                                            &ActionKind::OpenApp {
+                                                                name: opened.clone(),
+                                                            },
+                                                        ),
+                                                    );
                                                     rt.router_suppress_until_ms
                                                         .store(now_ms() + 2_500, Ordering::Release);
                                                     let detail = if let Some(info) = switched {
@@ -1732,12 +1749,25 @@ impl LiveRuntime {
                                                         let dur = now_ms().saturating_sub(t_tool);
                                                         if output.get("ok") == Some(&Value::Bool(true)) {
                                                             output["silent"] = Value::Bool(true);
+                                                            let cur_snap = handle.snapshot();
+                                                            let cur_disp = resolve_display(
+                                                                runtime.active_display_option(),
+                                                            );
+                                                            if let Some(obs_id) = cur_disp.as_ref().and_then(|d| {
+                                                                runtime
+                                                                    .app
+                                                                    .state::<crate::AppState>()
+                                                                    .working
+                                                                    .lock()
+                                                                    .ok()
+                                                                    .and_then(|w| w.live_id(cur_snap.epoch, d.id))
+                                                            }) {
+                                                                output["observation_id"] = json!(obs_id);
+                                                            }
                                                             let displays = list_displays();
                                                             if displays.len() > 1 {
-                                                                let active_idx = resolve_display(
-                                                                    runtime.active_display_option(),
-                                                                )
-                                                                .map_or(1, |d| d.index);
+                                                                let active_idx = cur_disp
+                                                                    .map_or(1, |d| d.index);
                                                                 output["active_display"] =
                                                                     json!(active_idx);
                                                                 output["displays"] =
@@ -1804,7 +1834,9 @@ impl LiveRuntime {
                                                                     frame.encode_live_jpeg()
                                                                 }).await {
                                                                     enc_ms = Some(t_enc.elapsed().as_millis() as u64);
-                                                                    runtime.share_frame(&session,&h,&cancel,original,(*jpeg).clone()).await;
+                                                                    if let Some(obs_id) = runtime.share_frame(&session,&h,&cancel,original,(*jpeg).clone()).await {
+                                                                        output["observation_id"] = json!(obs_id);
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -1867,7 +1899,9 @@ impl LiveRuntime {
                                                                 if let Ok(Ok(jpeg)) = tokio::task::spawn_blocking(move || {
                                                                     frame.encode_live_jpeg()
                                                                 }).await {
-                                                                    runtime.share_frame(&session, &h, &cancel, original, (*jpeg).clone()).await;
+                                                                    if let Some(obs_id) = runtime.share_frame(&session, &h, &cancel, original, (*jpeg).clone()).await {
+                                                                        output["observation_id"] = json!(obs_id);
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -2923,15 +2957,6 @@ fn handle_tool_call(
                 return immediate(json!({"ok": false, "error": "UI element inspection unavailable in Talk/Standby or without Accessibility"}));
             }
             let controls = gemdive_input::collect_visible_controls(40);
-            let markers: Vec<gemdive_core::ElementMarker> = controls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| gemdive_core::ElementMarker {
-                    id: i + 1,
-                    label: c.title.clone(),
-                    rect: c.rect,
-                })
-                .collect();
             let list: Vec<Value> = controls
                 .iter()
                 .enumerate()
@@ -2948,7 +2973,6 @@ fn handle_tool_call(
             if let Ok(mut slot) = app.state::<crate::AppState>().ui_elements.lock() {
                 *slot = controls;
             }
-            handle.send(Event::SetElementMarkers(markers));
             immediate(json!({"ok": true, "count": list.len(), "elements": list}))
         }
         "click_element" => {
@@ -3069,6 +3093,29 @@ fn handle_tool_call(
             }
         }
         "open_app" | "open_url" | "run_command" | "invoke_mcp_tool" => {
+            if name == "open_app" {
+                let raw_name = args
+                    .get("name")
+                    .or_else(|| args.get("app"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if !raw_name.is_empty() {
+                    let fp = gemdive_core::local_cmd::action_fingerprint(&ActionKind::OpenApp {
+                        name: raw_name.to_string(),
+                    });
+                    if consume_recent_local_action(recent_local_actions, &fp) {
+                        return ToolOutcome::Immediate {
+                            output: json!({
+                                "ok": true,
+                                "silent": true,
+                                "deduplicated": true,
+                            }),
+                            detail: Some(format!("dedup:{fp}")),
+                        };
+                    }
+                }
+            }
             if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
                 return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
             }
@@ -3426,18 +3473,24 @@ fn handle_tool_call(
                 let latest = store.live_id(snap.epoch, display.id);
                 (resolved, latest)
             };
-            let Some((bounds, observation_id)) = reference else {
-                return immediate(json!({
-                    "ok": false,
-                    "error": "Screen changed or observation expired. Re-aim on the latest full frame.",
-                    "latest_observation_id": latest_obs_id,
-                }));
-            };
-            let crop = Some(bounds);
+            let crop_bounds = reference.as_ref().map(|(b, _)| *b).unwrap_or(display.bounds);
+            let crop = Some(crop_bounds);
             let action_val = args.get("action").filter(|v| v.is_object()).unwrap_or(args);
             let mut action = match parse_action(action_val, crop) {
                 Ok(a) => a,
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
+            };
+            let has_target = args.get("target").is_some_and(Value::is_object);
+            let observation_id = match reference {
+                Some((_, id)) => id,
+                None if action_requires_pinned_observation(&action, effect, has_target) => {
+                    return immediate(json!({
+                        "ok": false,
+                        "error": "Screen changed or observation expired. Re-aim on the latest full frame.",
+                        "latest_observation_id": latest_obs_id,
+                    }));
+                }
+                None => latest_obs_id.unwrap_or_else(|| format!("live-direct-{}", snap.epoch)),
             };
             let fp = gemdive_core::local_cmd::action_fingerprint(&action);
             if consume_recent_local_action(recent_local_actions, &fp) {
@@ -3766,6 +3819,32 @@ fn handle_tool_call(
             }
         }
         _ => immediate(json!({ "ok": false, "error": "unsupported tool" })),
+    }
+}
+
+/// Returns `true` when `request_step` MUST pin against a non-expired shared
+/// `observation_id` (all pointer/coordinate actions, explicit `target` rects,
+/// and consent-gated side effects). Routine coordinate-less actions (`KeyChord`,
+/// `TypeText`, `Wait`, and coordinate-less `Scroll`) stay fast and never fail
+/// just because the 1 FPS stream rotated the latest frame ID.
+fn action_requires_pinned_observation(
+    action: &ActionKind,
+    effect: EffectKind,
+    has_target: bool,
+) -> bool {
+    if has_target || effect.requires_consent() {
+        return true;
+    }
+    match action {
+        ActionKind::Click { .. }
+        | ActionKind::DoubleClick { .. }
+        | ActionKind::Move { .. }
+        | ActionKind::Scroll { at: Some(_), .. } => true,
+        ActionKind::KeyChord { .. }
+        | ActionKind::TypeText { .. }
+        | ActionKind::Wait { .. }
+        | ActionKind::Scroll { at: None, .. } => false,
+        _ => true,
     }
 }
 
@@ -4230,6 +4309,71 @@ mod tests {
             .push_back(("key:down".into(), Instant::now() - Duration::from_millis(10)));
         assert!(!consume_recent_local_action(&recent, "key:down"));
         assert!(recent.lock().unwrap().is_empty());
+
+        // Local OpenApp dedup matches canonical lowercased app fingerprints.
+        let fp = gemdive_core::local_cmd::action_fingerprint(&ActionKind::OpenApp {
+            name: "Google Chrome".into(),
+        });
+        record_local_action(&recent, fp.clone());
+        assert!(consume_recent_local_action(&recent, &fp));
+        assert!(!consume_recent_local_action(&recent, &fp));
+    }
+
+    #[test]
+    fn pinned_observation_required_for_pointer_and_consent_only() {
+        let pt = Point { x: 100.0, y: 200.0 };
+        assert!(action_requires_pinned_observation(
+            &ActionKind::Click { at: pt },
+            EffectKind::Navigate,
+            false
+        ));
+        assert!(action_requires_pinned_observation(
+            &ActionKind::DoubleClick { at: pt },
+            EffectKind::Navigate,
+            false
+        ));
+        assert!(action_requires_pinned_observation(
+            &ActionKind::Move { to: pt },
+            EffectKind::Read,
+            false
+        ));
+        assert!(action_requires_pinned_observation(
+            &ActionKind::Scroll { dx: 0, dy: -200, at: Some(pt) },
+            EffectKind::Navigate,
+            false
+        ));
+        // Consent-gated or targeted keyboard actions MUST still pin.
+        assert!(action_requires_pinned_observation(
+            &ActionKind::KeyChord { key: "enter".into(), modifiers: vec![] },
+            EffectKind::Send,
+            false
+        ));
+        assert!(action_requires_pinned_observation(
+            &ActionKind::TypeText { text: "hello".into() },
+            EffectKind::Edit,
+            true
+        ));
+        // Routine coordinate-less actions do not fail on rotated observation IDs.
+        assert!(!action_requires_pinned_observation(
+            &ActionKind::KeyChord { key: "left".into(), modifiers: vec![] },
+            EffectKind::Navigate,
+            false
+        ));
+        assert!(!action_requires_pinned_observation(
+            &ActionKind::TypeText { text: "https://x.com/dhh".into() },
+            EffectKind::Edit,
+            false
+        ));
+        assert!(!action_requires_pinned_observation(
+            &ActionKind::Scroll { dx: 0, dy: -320, at: None },
+            EffectKind::Navigate,
+            false
+        ));
+        assert!(!action_requires_pinned_observation(
+            &ActionKind::Wait { ms: 100 },
+            EffectKind::Read,
+            false
+        ));
     }
 
     #[tokio::test]

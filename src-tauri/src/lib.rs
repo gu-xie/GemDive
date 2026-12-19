@@ -1021,6 +1021,9 @@ impl CommandHandler for ShellHandler {
                 _ => None,
             };
 
+            // Snapshot the frame cache version BEFORE actuation so rapid
+            // ScreenCaptureKit deliveries during dispatch are never missed.
+            let pre_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
             // Actuate strictly once — never blind retry.
             let mut last_cursor = None;
             let exec_res = driver.execute_with_cursor(epoch, &proposal.action, |pt| {
@@ -1057,7 +1060,6 @@ impl CommandHandler for ShellHandler {
             }
             match exec_res {
                 Ok(()) => {
-                    let pre_frame_version = frames.lock().map(|c| c.version()).unwrap_or(0);
                     let t_cap = std::time::Instant::now();
                     handle.send(Event::ActionDispatched {
                         epoch,
@@ -1065,6 +1067,14 @@ impl CommandHandler for ShellHandler {
                     });
                     let mut cap_ms: Option<u64> = None;
                     let mut observed = !strict_verify;
+                    let more_queued = handle.snapshot().queued_steps > 0;
+                    let visual_fast_gesture = !sync_post
+                        && matches!(
+                            proposal.action,
+                            ActionKind::KeyChord { .. }
+                                | ActionKind::TypeText { .. }
+                                | ActionKind::Scroll { .. }
+                        );
                     if sync_post && is_screen_recording_granted() && !is_secure_event_input_enabled()
                     {
                         let stream_active =
@@ -1124,6 +1134,47 @@ impl CommandHandler for ShellHandler {
                             }
                         }
                         cap_ms = Some(t_cap.elapsed().as_millis() as u64);
+                    } else if visual_fast_gesture
+                        && is_screen_recording_granted()
+                        && !is_secure_event_input_enabled()
+                    {
+                        if more_queued {
+                            // Mid-batch keyboard/scroll step (e.g. chained 2048 moves):
+                            // skip post-frame wait until the final step of the batch,
+                            // keeping a short settle gap for rapid consecutive keystrokes.
+                            if matches!(proposal.action, ActionKind::KeyChord { .. }) {
+                                std::thread::sleep(std::time::Duration::from_millis(35));
+                            }
+                        } else {
+                            // Wait briefly for the post-move frame BEFORE ActionVerified
+                            // so WaitStep/WaitBatch sends the real post-action screen to
+                            // Gemini Live immediately (~16-35 ms on SCStream) instead of
+                            // the stale pre-action frame. Never fails/pauses on timeout.
+                            let stream_active =
+                                frames.lock().map(|c| c.is_stream_active()).unwrap_or(false);
+                            if stream_active {
+                                let _ = FrameCache::wait_for_new(
+                                    &frames,
+                                    pre_frame_version,
+                                    active_display,
+                                    std::time::Duration::from_millis(90),
+                                );
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_millis(35));
+                                if !stale() && !is_secure_event_input_enabled() {
+                                    if let Ok(after) = capture_display(
+                                        active_display,
+                                        format!("fast-{step_id}"),
+                                        now_ms(),
+                                    ) {
+                                        if let Ok(mut cache) = frames.lock() {
+                                            cache.push(after);
+                                        }
+                                    }
+                                }
+                            }
+                            cap_ms = Some(t_cap.elapsed().as_millis() as u64);
+                        }
                     }
                     if stale() {
                         return;
@@ -1206,11 +1257,11 @@ impl CommandHandler for ShellHandler {
                         completed_steps: next_completed,
                         updated_at_ms: now_ms(),
                     });
-                    // For fast gestures (key_chord/scroll/type_text), refresh the
-                    // frame cache asynchronously ~40 ms later only when the
-                    // persistent ScreenCaptureKit stream is not already active.
+                    // For non-visual fast actions (Move/Wait), refresh the frame
+                    // cache asynchronously only when ScreenCaptureKit isn't active.
                     let sck_on = frames.lock().map(|c| c.is_stream_active()).unwrap_or(false);
-                    if !sync_post && !sck_on && is_screen_recording_granted() {
+                    if !sync_post && !visual_fast_gesture && !sck_on && is_screen_recording_granted()
+                    {
                         let bg_frames = Arc::clone(&frames);
                         let bg_id = step_id;
                         std::thread::sleep(std::time::Duration::from_millis(40));
@@ -2821,6 +2872,17 @@ pub(crate) async fn run_hydrogen_plan(
             }
         }
         if batch.is_empty() {
+            if requested > 0 {
+                record_telemetry(
+                    app,
+                    &state.telemetry,
+                    "hydrogen",
+                    format!("{provider} (no-op)"),
+                    Some(now_ms().saturating_sub(t_h)),
+                    false,
+                    Some("non-actionable response (e.g. screenshot)".into()),
+                );
+            }
             break;
         }
         let current = state.handle.snapshot();
