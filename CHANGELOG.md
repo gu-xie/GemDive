@@ -2,6 +2,18 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.20]
+
+### Compound workflows, skills, and workspace memory
+- Added atomic multi-step batching (`execute_batch` / `Event::SubmitBatch`) so GemDive can validate and execute 1–8 heterogeneous guarded steps in one turn through the single-writer reducer, pausing mid-batch on sensitive consent sheets and discarding remaining steps on denial, expiry, or `Esc`/mouse takeover.
+- Added SQLite-backed persistent workspace memory (`memory`) with deterministic secret/credential rejection (blocking API keys, tokens, private keys, and inline passwords) and reusable parameterized multi-step skills (`skills`, `run_skill`) whose rendered steps always pass through fail-closed risk classification.
+- Added connect-time context injection for saved memories and skills, plus direct `open_app` and on-device Apple Vision OCR (`read_screen_text`, disabled in Talk mode and Secure Input).
+
+### Streamable HTTP MCP, Settings UI, and cancellable execution
+- Added Streamable HTTP + SSE JSON-RPC 2.0 transport (`url`, `headers`, `Mcp-Session-Id`) alongside stdio in `crates/gemdive-mcp`, and promoted connected MCP tools directly as typed `mcp__<server>__<tool>` Gemini Live declarations.
+- Added a **Tools & Skills** tab in Settings to inspect and reload MCP servers and manage saved skills and workspace memories.
+- Made guarded shell and MCP execution async and immediately cancellable on `Esc` / `StopLatch` (with Unix process-group cleanup and a 20 s command timeout).
+
 ## [0.1.19]
 
 ### MCP host and hybrid execution
