@@ -398,7 +398,7 @@ uint64_t gd_focus(void) {
     CFTypeRef app = NULL;
     AXError app_err = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute, &app);
     CFRelease(system);
-    if (app_err != kAXErrorSuccess || !app) {
+    if (app_err != kAXErrorSuccess || !app || CFGetTypeID(app) != AXUIElementGetTypeID()) {
         if (app) CFRelease(app);
         return 0;
     }
@@ -415,7 +415,7 @@ uint64_t gd_focus(void) {
     CFTypeRef field = NULL, role = NULL;
     AXError field_err = AXUIElementCopyAttributeValue((AXUIElementRef)app, kAXFocusedUIElementAttribute, &field);
     CFRelease(app);
-    if (field_err != kAXErrorSuccess || !field) {
+    if (field_err != kAXErrorSuccess || !field || CFGetTypeID(field) != AXUIElementGetTypeID()) {
         if (field) CFRelease(field);
         return 0;
     }
@@ -426,8 +426,8 @@ uint64_t gd_focus(void) {
         return 0;
     }
     AXUIElementSetMessagingTimeout((AXUIElementRef)field, 0.1);
-    AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXSubroleAttribute, &role);
-    uint64_t stamp = role && CFEqual(role, kAXSecureTextFieldSubrole) ? 0 :
+    AXError role_err = AXUIElementCopyAttributeValue((AXUIElementRef)field, kAXSubroleAttribute, &role);
+    uint64_t stamp = (role_err == kAXErrorSuccess && role && CFEqual(role, kAXSecureTextFieldSubrole)) ? 0 :
         ((uint64_t)pid << 32) | (uint32_t)CFHash(field);
     if (role) CFRelease(role);
     CFRelease(field);

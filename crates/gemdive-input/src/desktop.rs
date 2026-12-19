@@ -73,7 +73,13 @@ fn inset_rect(r: Rect, margin: f64) -> Rect {
     }
 }
 
-fn is_normal_app_window(w: &VisibleWindow) -> bool {
+pub(crate) fn is_non_interactive_owner(owner: &str) -> bool {
+    NON_INTERACTIVE_OWNERS
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(owner))
+}
+
+pub(crate) fn is_normal_app_window(w: &VisibleWindow) -> bool {
     w.layer == 0
         && w.bounds.width >= 50.0
         && w.bounds.height >= 50.0
@@ -258,6 +264,20 @@ pub fn list_visible_windows() -> Vec<VisibleWindow> {
     #[cfg(not(target_os = "macos"))]
     {
         Vec::new()
+    }
+}
+
+/// Returns Finder's PID via pure CoreGraphics window metadata (thread-safe,
+/// never touches AppKit/WebKit) so bare-desktop icon hit-testing can target
+/// Finder directly instead of calling system-wide `AXUIElementCopyElementAtPosition`.
+pub(crate) fn finder_pid() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::finder_pid()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -511,6 +531,41 @@ mod macos {
         }
         unsafe { CFRelease(raw.cast()) };
         out
+    }
+
+    pub fn finder_pid() -> Option<u32> {
+        const K_ON_SCREEN_ONLY: u32 = 1 << 0;
+        const K_NULL_WINDOW_ID: u32 = 0;
+        let self_pid = std::process::id();
+        let raw = unsafe { CGWindowListCopyWindowInfo(K_ON_SCREEN_ONLY, K_NULL_WINDOW_ID) };
+        if raw.is_null() {
+            return None;
+        }
+        if unsafe { CFGetTypeID(raw.cast()) != CFArrayGetTypeID() } {
+            unsafe { CFRelease(raw.cast()) };
+            return None;
+        }
+        let arr = raw as CFArrayRef;
+        let count = unsafe { CFArrayGetCount(arr) };
+        let mut found = None;
+        for i in 0..count {
+            let item = unsafe { CFArrayGetValueAtIndex(arr, i) } as CFDictionaryRef;
+            if item.is_null() {
+                continue;
+            }
+            let pid = dict_i64(item, "kCGWindowOwnerPID").unwrap_or(0).max(0) as u32;
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            if let Some(owner) = dict_string(item, "kCGWindowOwnerName") {
+                if owner.eq_ignore_ascii_case("Finder") {
+                    found = Some(pid);
+                    break;
+                }
+            }
+        }
+        unsafe { CFRelease(raw.cast()) };
+        found
     }
 
     pub fn frontmost_pid() -> Option<u32> {

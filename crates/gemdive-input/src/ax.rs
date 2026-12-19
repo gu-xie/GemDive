@@ -279,43 +279,94 @@ pub(crate) fn is_external_pid(pid: i32, self_pid: u32) -> bool {
     pid > 0 && (pid as u32) != self_pid
 }
 
-/// Picks the frontmost visible external window PID containing `pt` (skipping
-/// `self_pid` and out-of-range desktop/compositor layers).
-pub(crate) fn pick_external_pid_at(
-    pt: Point,
-    windows: &[crate::desktop::VisibleWindow],
-    self_pid: u32,
-) -> Option<i32> {
-    windows
-        .iter()
-        .find(|w| {
-            w.pid != 0
-                && w.pid != self_pid
-                && w.layer >= 0
-                && w.layer <= 1000
-                && w.bounds.width >= 4.0
-                && w.bounds.height >= 4.0
-                && w.bounds.contains(pt)
-        })
-        .map(|w| w.pid as i32)
-}
-
-/// Picks the frontmost normal (`layer == 0`) external app PID as a safe
-/// fallback when GemDive's own floating dock/panel momentarily holds focus.
+/// Picks the frontmost normal (`layer == 0`, non-system-chrome) external app PID
+/// as a safe fallback when GemDive's own floating dock/panel momentarily holds focus.
 pub(crate) fn pick_topmost_external_app_pid(
     windows: &[crate::desktop::VisibleWindow],
     self_pid: u32,
 ) -> Option<i32> {
     windows
         .iter()
-        .find(|w| {
-            w.pid != 0
-                && w.pid != self_pid
-                && w.layer == 0
-                && w.bounds.width >= 50.0
-                && w.bounds.height >= 50.0
-        })
+        .find(|w| w.pid != 0 && w.pid != self_pid && crate::desktop::is_normal_app_window(w))
         .map(|w| w.pid as i32)
+}
+
+/// Builds a deduplicated, front-to-back ordered list of candidate external PIDs
+/// to hit-test at `pt` via `AXUIElementCreateApplication` +
+/// `AXUIElementCopyElementAtPosition`.
+///
+/// - Never includes `0` or `self_pid` (eliminates background AppKit/WKWebView traps).
+/// - Skips macOS non-interactive shields (`Wallpaper`, `WindowManager`, etc.) and
+///   full-display `Dock` dimmer overlays (`layer == 20`) so real app windows
+///   underneath are still probed.
+/// - Maps hits on the `"Window Server"` layer-24 menu bar strip to the frontmost
+///   external app + `Control Center` / `SystemUIServer` so menu items resolve.
+/// - Falls back to Finder's PID on bare desktop so `is_wallpaper_click` can still
+///   identify labeled desktop icons safely.
+pub(crate) fn candidate_external_pids_at(
+    pt: Point,
+    windows: &[crate::desktop::VisibleWindow],
+    self_pid: u32,
+    finder_pid: Option<u32>,
+) -> Vec<i32> {
+    let mut out: Vec<i32> = Vec::new();
+    let push_unique = |out: &mut Vec<i32>, pid: u32| {
+        if pid != 0 && pid != self_pid {
+            let pid_i32 = pid as i32;
+            if !out.contains(&pid_i32) {
+                out.push(pid_i32);
+            }
+        }
+    };
+
+    for w in windows {
+        if w.pid == 0
+            || w.pid == self_pid
+            || w.layer < 0
+            || w.layer > 1000
+            || w.bounds.width < 4.0
+            || w.bounds.height < 4.0
+            || !w.bounds.contains(pt)
+        {
+            continue;
+        }
+        if crate::desktop::is_non_interactive_owner(&w.owner) {
+            continue;
+        }
+        // Ignore full-display Dock dimmer/backdrop layers while keeping the actual Dock bar.
+        if w.owner.eq_ignore_ascii_case("Dock")
+            && w.bounds.width >= 900.0
+            && w.bounds.height >= 500.0
+        {
+            continue;
+        }
+        if w.owner.eq_ignore_ascii_case("Window Server") {
+            // Menu bar strip (layer 24): menus live on the frontmost app or
+            // Control Center / SystemUIServer, never on WindowServer itself.
+            if w.layer == 24 && w.bounds.height <= 64.0 {
+                if let Some(front) = pick_topmost_external_app_pid(windows, self_pid) {
+                    push_unique(&mut out, front as u32);
+                }
+                for menu_owner in ["Control Center", "SystemUIServer"] {
+                    if let Some(mw) = windows
+                        .iter()
+                        .find(|cand| cand.owner.eq_ignore_ascii_case(menu_owner))
+                    {
+                        push_unique(&mut out, mw.pid);
+                    }
+                }
+            }
+            continue;
+        }
+        push_unique(&mut out, w.pid);
+    }
+
+    if out.is_empty() {
+        if let Some(fpid) = finder_pid {
+            push_unique(&mut out, fpid);
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
@@ -444,11 +495,14 @@ mod macos {
             Some(a) if is_ax_element(a) && !is_self_or_unknown_pid(a as AXUIElementRef) => {
                 a as AXUIElementRef
             }
-            Some(a) => {
+            other => {
                 // Focused app is GemDive itself (e.g. right after clicking Approve
-                // on the floating dock). NEVER walk our own WKWebView on a background
-                // thread; fall back to the topmost visible external app window instead.
-                unsafe { CFRelease(a) };
+                // on the floating dock) or unavailable. NEVER walk our own WKWebView
+                // on a background thread; fall back to the topmost visible external
+                // normal app window instead.
+                if let Some(a) = other {
+                    unsafe { CFRelease(a) };
+                }
                 let windows = crate::desktop::list_visible_windows();
                 let Some(ext_pid) =
                     super::pick_topmost_external_app_pid(&windows, std::process::id())
@@ -464,7 +518,6 @@ mod macos {
                 }
                 ext_app
             }
-            None => return out,
         };
 
         unsafe { AXUIElementSetMessagingTimeout(app, 0.15) };
@@ -544,34 +597,39 @@ mod macos {
     }
 
     fn copy_external_element_at(pt: Point, timeout_secs: f32) -> Option<AXUIElementRef> {
-        // Resolve the target external process via thread-safe CGWindowList first
-        // and query THAT application's AXUIElement directly — never hit-test the
+        // Resolve ordered external candidate processes via thread-safe CGWindowList
+        // and query those applications' AXUIElements directly — never hit-test the
         // system-wide AX element on a background thread where it could hit GemDive's
         // own WKWebView/NSWindow in-process and trigger a main-thread trap.
         let windows = crate::desktop::list_visible_windows();
-        let owner_pid = super::pick_external_pid_at(pt, &windows, std::process::id())?;
-        let app = unsafe { AXUIElementCreateApplication(owner_pid) };
-        if app.is_null() || is_self_or_unknown_pid(app) {
-            if !app.is_null() {
-                unsafe { CFRelease(app as CFTypeRef) };
+        let finder = crate::desktop::finder_pid();
+        let candidates =
+            super::candidate_external_pids_at(pt, &windows, std::process::id(), finder);
+        for owner_pid in candidates.into_iter().take(4) {
+            let app = unsafe { AXUIElementCreateApplication(owner_pid) };
+            if app.is_null() || is_self_or_unknown_pid(app) {
+                if !app.is_null() {
+                    unsafe { CFRelease(app as CFTypeRef) };
+                }
+                continue;
             }
-            return None;
-        }
-        unsafe { AXUIElementSetMessagingTimeout(app, timeout_secs) };
-        let mut el: AXUIElementRef = ptr::null_mut();
-        let err = unsafe { AXUIElementCopyElementAtPosition(app, pt.x as f32, pt.y as f32, &mut el) };
-        unsafe { CFRelease(app as CFTypeRef) };
-        if err != K_AX_ERROR_SUCCESS
-            || !is_ax_element(el as CFTypeRef)
-            || is_self_or_unknown_pid(el)
-        {
+            unsafe { AXUIElementSetMessagingTimeout(app, timeout_secs) };
+            let mut el: AXUIElementRef = ptr::null_mut();
+            let err =
+                unsafe { AXUIElementCopyElementAtPosition(app, pt.x as f32, pt.y as f32, &mut el) };
+            unsafe { CFRelease(app as CFTypeRef) };
+            if err == K_AX_ERROR_SUCCESS
+                && is_ax_element(el as CFTypeRef)
+                && !is_self_or_unknown_pid(el)
+            {
+                unsafe { AXUIElementSetMessagingTimeout(el, timeout_secs) };
+                return Some(el);
+            }
             if !el.is_null() {
                 unsafe { CFRelease(el as CFTypeRef) };
             }
-            return None;
         }
-        unsafe { AXUIElementSetMessagingTimeout(el, timeout_secs) };
-        Some(el)
+        None
     }
 
     pub fn element_at(pt: Point) -> Option<AxIdentity> {
@@ -684,26 +742,63 @@ mod tests {
                 layer: 25,
                 bounds: dock,
             },
-            // External Chrome window underneath.
+            // macOS menu bar strip (layer 24, Window Server).
             VisibleWindow {
                 id: 3,
+                pid: 100,
+                owner: "Window Server".into(),
+                layer: 24,
+                bounds: Rect { x: 0.0, y: 0.0, width: 1440.0, height: 25.0 },
+            },
+            // Full-display Dock dimmer backdrop (layer 20) + non-interactive WindowManager.
+            VisibleWindow {
+                id: 4,
+                pid: 200,
+                owner: "Dock".into(),
+                layer: 20,
+                bounds: full,
+            },
+            VisibleWindow {
+                id: 5,
+                pid: 201,
+                owner: "WindowManager".into(),
+                layer: 0,
+                bounds: full,
+            },
+            // External Chrome window underneath.
+            VisibleWindow {
+                id: 6,
                 pid: 900,
                 owner: "Google Chrome".into(),
                 layer: 0,
                 bounds: chrome,
             },
+            // Control Center menu extra.
+            VisibleWindow {
+                id: 7,
+                pid: 300,
+                owner: "Control Center".into(),
+                layer: 25,
+                bounds: Rect { x: 1300.0, y: 0.0, width: 100.0, height: 25.0 },
+            },
         ];
 
+        // Chrome underneath full-display Dock dimmer & GemDive overlay is still resolved!
         assert_eq!(
-            pick_external_pid_at(Point { x: 600.0, y: 200.0 }, &windows, 500),
-            Some(900)
+            candidate_external_pids_at(Point { x: 600.0, y: 200.0 }, &windows, 500, Some(400)),
+            vec![900]
         );
-        // Point only over GemDive's dock (outside Chrome) returns None — never self PID.
+        // Menu bar strip maps to frontmost external app + Control Center (never WindowServer or self).
         assert_eq!(
-            pick_external_pid_at(Point { x: 600.0, y: 40.0 }, &windows, 500),
-            None
+            candidate_external_pids_at(Point { x: 200.0, y: 12.0 }, &windows, 500, Some(400)),
+            vec![900, 300]
         );
-        // Topmost external normal app skips GemDive's floating panels and picks Chrome.
+        // Bare desktop (outside Chrome & menu bar) falls back to Finder PID for desktop icons.
+        assert_eq!(
+            candidate_external_pids_at(Point { x: 20.0, y: 400.0 }, &windows, 500, Some(400)),
+            vec![400]
+        );
+        // Topmost external normal app skips GemDive & WindowManager chrome and picks Chrome.
         assert_eq!(pick_topmost_external_app_pid(&windows, 500), Some(900));
     }
 }

@@ -3176,7 +3176,7 @@ fn handle_tool_call(
                 app.state::<crate::AppState>()
                     .working
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .live_id(snap.epoch, d.id)
             });
             immediate(json!({
