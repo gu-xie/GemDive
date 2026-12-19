@@ -896,7 +896,7 @@ impl LiveRuntime {
             return;
         }
         let state = self.app.state::<crate::AppState>();
-        let mut store = state.working.lock().unwrap();
+        let mut store = state.working.lock().unwrap_or_else(|e| e.into_inner());
         if !valid() {
             return;
         }
@@ -2907,7 +2907,7 @@ fn handle_tool_call(
         }
         "working_notes" => {
             let state = app.state::<crate::AppState>();
-            let mut store = state.working.lock().unwrap();
+            let mut store = state.working.lock().unwrap_or_else(|e| e.into_inner());
             let text = args["text"].as_str().unwrap_or_default();
             match args["operation"].as_str() {
                 Some("read") => immediate(json!({"ok":true,"untrusted_observations":store.notes})),
@@ -3419,17 +3419,19 @@ fn handle_tool_call(
             let Some(display) = resolve_display(target_display) else {
                 return immediate(json!({"ok":false,"error":"Display unavailable"}));
             };
-            let reference = {
-                let store = state.working.lock().unwrap();
-                store
-                    .live_id(snap.epoch, display.id)
-                    .filter(|id| args["observation_id"].as_str() == Some(id.as_str()))
-                    .and_then(|id| Some((store.get(&id)?.frame.meta.crop, id)))
+            let (reference, latest_obs_id) = {
+                let store = state.working.lock().unwrap_or_else(|e| e.into_inner());
+                let resolved =
+                    store.resolve_shared(snap.epoch, display.id, args["observation_id"].as_str());
+                let latest = store.live_id(snap.epoch, display.id);
+                (resolved, latest)
             };
             let Some((bounds, observation_id)) = reference else {
-                return immediate(
-                    json!({"ok":false,"error":"Screen changed. Read get_status and re-aim on the latest full frame."}),
-                );
+                return immediate(json!({
+                    "ok": false,
+                    "error": "Screen changed or observation expired. Re-aim on the latest full frame.",
+                    "latest_observation_id": latest_obs_id,
+                }));
             };
             let crop = Some(bounds);
             let action_val = args.get("action").filter(|v| v.is_object()).unwrap_or(args);

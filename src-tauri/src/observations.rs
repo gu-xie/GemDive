@@ -147,6 +147,28 @@ impl WorkingSet {
             && self.get(id)?.frame.meta.display_id == display)
             .then(|| id.clone())
     }
+    /// Resolves a model-supplied `observation_id` against the recent shared-frame
+    /// window for `(epoch, display)`. Accepts any frame still retained in the ring
+    /// buffer (not only the single newest 1 FPS tick) so in-flight tool calls do
+    /// not fail spuriously when the live stream advances while the model responds.
+    pub fn resolve_shared(
+        &self,
+        epoch: u64,
+        display: u32,
+        requested: Option<&str>,
+    ) -> Option<(gemdive_core::Rect, String)> {
+        let prefix = format!("shared-{epoch}-");
+        if let Some(req) = requested {
+            if req.starts_with(&prefix) {
+                if let Some(obs) = self.get(req) {
+                    if obs.frame.meta.display_id == display {
+                        return Some((obs.frame.meta.crop, req.to_owned()));
+                    }
+                }
+            }
+        }
+        None
+    }
     pub fn retain_consent(&mut self, id: Option<&str>) {
         self.consent = id.and_then(|key| self.get(key).map(|o| (key.to_owned(), o)));
     }
@@ -325,5 +347,35 @@ mod tests {
         assert!(!obs_chrome.permits_with_focus(&sensitive, &f, 0));
         assert!(!obs_chrome.permits_with_focus(&sensitive, &f, 99));
         assert!(obs_chrome.permits_with_focus(&sensitive, &f, 42));
+    }
+
+    #[test]
+    fn resolve_shared_accepts_recent_retained_frames_after_live_tick_advances() {
+        let mut store = WorkingSet::default();
+        let obs1 = Observation {
+            frame: Arc::new(frame(64, 10)),
+            windows: vec![],
+            focus: 0,
+        };
+        let obs2 = Observation {
+            frame: Arc::new(frame(64, 20)),
+            windows: vec![],
+            focus: 0,
+        };
+        store.insert("shared-8-1".into(), obs1);
+        store.insert("shared-8-2".into(), obs2);
+        store.live = Some("shared-8-2".into());
+
+        // Frame shared-8-1 is still in the 4-frame window on epoch 8, display 7.
+        assert_eq!(
+            store.resolve_shared(8, 7, Some("shared-8-1")).map(|(_, id)| id),
+            Some("shared-8-1".to_string())
+        );
+        // Wrong epoch or wrong display is rejected.
+        assert!(store.resolve_shared(9, 7, Some("shared-8-1")).is_none());
+        assert!(store.resolve_shared(8, 2, Some("shared-8-1")).is_none());
+        // Missing or evicted ID is rejected.
+        assert!(store.resolve_shared(8, 7, Some("shared-8-99")).is_none());
+        assert!(store.resolve_shared(8, 7, None).is_none());
     }
 }
