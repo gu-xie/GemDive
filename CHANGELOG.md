@@ -2,6 +2,12 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.23]
+
+### Complete elimination of background system-wide AX crashes and richer diagnostics
+- Removed all `AXUIElementCreateSystemWide()` calls from `gd_focus()` and `collect_visible_controls()` so macOS HIServices can never synchronously dispatch into GemDive's own `NSApplication`/`WKWebView` on a background thread (`_dispatch_assert_queue_fail` / `SIGTRAP`). Both now resolve the frontmost external normal app PID purely via thread-safe CoreGraphics `CGWindowListCopyWindowInfo` and query `AXUIElementCreateApplication(ext_pid)` directly.
+- Added `faultingThreadName` and up to 30 scrubbed `faultingFrames` (with resolved `usedImages` names) directly into exported `gemdive-diagnostics-*.json` bundles so crash reports are self-contained.
+
 ## [0.1.22]
 
 ### macOS stability and Live navigation reliability
