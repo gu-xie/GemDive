@@ -367,12 +367,13 @@ async function main() {
       () =>
         cdp.eval(`Boolean(
           window.__gemdiveWorkbench &&
+          window.__workbenchSseReady &&
           document.getElementById("arenaFrame")?.contentDocument?.querySelector("main button.target") &&
-          document.getElementById("dockFrame")?.contentDocument?.getElementById("modeTitle") &&
-          document.getElementById("overlayFrame")?.contentDocument?.getElementById("edgeGlow") &&
-          document.getElementById("consentFrame")?.contentDocument?.getElementById("allowBtn")
+          document.getElementById("dockFrame")?.contentWindow?.__TAURI_SIM_SNAPSHOT_SEEN__ &&
+          document.getElementById("overlayFrame")?.contentWindow?.__TAURI_SIM_SNAPSHOT_SEEN__ &&
+          document.getElementById("consentFrame")?.contentWindow?.__TAURI_SIM_SNAPSHOT_SEEN__
         )`),
-      { label: "workbench iframes ready" },
+      { label: "workbench iframes and SSE streams ready" },
     );
 
     await cdp.eval(`window.__gemdiveWorkbench.setDstSummary("DST 1,000 seeds · 250k events · 0 violations")`);

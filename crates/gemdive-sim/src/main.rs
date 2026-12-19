@@ -74,10 +74,16 @@ const TAURI_SHIM_JS: &str = r#"
   }
 
   const sse = new EventSource("/api/events");
+  window.__TAURI_SIM_SSE_READY__ = false;
+  sse.onopen = () => {
+    window.__TAURI_SIM_SSE_READY__ = true;
+  };
   sse.onmessage = (ev) => {
+    window.__TAURI_SIM_SSE_READY__ = true;
     try {
       const msg = JSON.parse(ev.data);
       if (msg.kind === "snapshot") {
+        window.__TAURI_SIM_SNAPSHOT_SEEN__ = true;
         dispatchEvent("gemdive://snapshot", msg.snapshot);
       } else if (msg.kind === "cursor") {
         dispatchEvent("gemdive://cursor", msg.cursor);
@@ -488,7 +494,10 @@ const WORKBENCH_HTML: &str = r##"<!doctype html>
     };
 
     const sse = new EventSource("/api/events");
+    window.__workbenchSseReady = false;
+    sse.onopen = () => { window.__workbenchSseReady = true; };
     sse.onmessage = async (ev) => {
+      window.__workbenchSseReady = true;
       const msg = JSON.parse(ev.data);
       if (msg.kind === "snapshot") {
         const s = msg.snapshot;
@@ -755,8 +764,14 @@ async fn handle_conn(
             Some("watch") => Mode::Watch,
             _ => Mode::Do,
         };
+        let mut rx = rt.handle.subscribe();
         rt.handle.send(Event::SetMode(mode));
-        return write_json(&mut stream, 200, &json!({"ok": true})).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rx.wait_for(|s| s.mode == mode && !s.standby),
+        )
+        .await;
+        return write_json(&mut stream, 200, &json!({"ok": true, "mode": mode})).await;
     }
 
     if method == "POST" && path == "/api/sim/scenario" {
@@ -809,6 +824,9 @@ async fn handle_conn(
 }
 
 async fn handle_sse(mut stream: TcpStream, rt: Arc<SimRuntime>) -> std::io::Result<()> {
+    // Subscribe BEFORE reading the initial snapshot so events emitted during
+    // header/initial writes are never dropped.
+    let mut rx = rt.events_tx.subscribe();
     let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
     stream.write_all(header.as_bytes()).await?;
 
@@ -819,7 +837,6 @@ async fn handle_sse(mut stream: TcpStream, rt: Arc<SimRuntime>) -> std::io::Resu
     let line = format!("data: {}\n\n", serde_json::to_string(&init).unwrap_or_default());
     stream.write_all(line.as_bytes()).await?;
 
-    let mut rx = rt.events_tx.subscribe();
     loop {
         match rx.recv().await {
             Ok(ev) => {

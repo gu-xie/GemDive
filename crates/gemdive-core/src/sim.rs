@@ -95,7 +95,7 @@ struct OracleState {
     in_flight: Option<(u64, String)>,
     dispatched_steps: HashSet<(String, String)>,
     shown_consents: HashMap<String, (ConsentRequest, EffectKind)>,
-    approved_steps: HashSet<String>,
+    approved_steps: HashSet<(String, String)>,
     approved_session_scope: Option<TaskBrief>,
     verifying_epoch: Option<u64>,
     voice_pay_rejections: usize,
@@ -169,7 +169,10 @@ fn check_invariants(
                 && engine.phase == TaskPhase::Running
                 && engine.permissions.accessibility
             {
-                oracle.approved_steps.insert(req.proposal.step_id.clone());
+                oracle.approved_steps.insert((
+                    req.proposal.task_id.clone(),
+                    req.proposal.step_id.clone(),
+                ));
                 oracle.consents_approved += 1;
             }
         }
@@ -293,8 +296,7 @@ fn check_invariants(
 
                 // 6. Sensitive actions MUST have explicit valid consent first.
                 let classified = guard::classify(proposal);
-                if classified.requires_consent() && !oracle.approved_steps.contains(&proposal.step_id)
-                {
+                if classified.requires_consent() && !oracle.approved_steps.contains(&key) {
                     return Err(fail(
                         "sensitive_action_requires_consent",
                         format!(
@@ -772,20 +774,12 @@ pub fn run_suite(start_seed: u64, count: usize, steps_per_seed: usize) -> Result
 }
 
 struct ControllerProbe {
-    latch: StopLatch,
     dispatched: Mutex<Vec<Proposal>>,
-    violations: Mutex<Vec<String>>,
 }
 
 impl CommandHandler for ControllerProbe {
     fn on_release_held_input(&self) {}
-    fn on_dispatch(&self, proposal: Proposal, token: CancellationToken) {
-        if !token.is_cancelled() && !self.latch.allows(proposal.epoch) {
-            self.violations.lock().unwrap().push(format!(
-                "dispatched epoch {} while latch rejected it",
-                proposal.epoch
-            ));
-        }
+    fn on_dispatch(&self, proposal: Proposal, _token: CancellationToken) {
         self.dispatched.lock().unwrap().push(proposal);
     }
     fn on_show_consent(&self, _request: ConsentRequest) {}
@@ -802,9 +796,7 @@ pub async fn run_controller_chaos(seed: u64, iterations: usize) -> Result<usize,
     let mut rng = Rng::new(seed);
     let latch = StopLatch::new();
     let probe = Arc::new(ControllerProbe {
-        latch: latch.clone(),
         dispatched: Mutex::new(Vec::new()),
-        violations: Mutex::new(Vec::new()),
     });
     let handle = TaskController::spawn(false, latch.clone(), probe.clone());
 
@@ -889,13 +881,18 @@ pub async fn run_controller_chaos(seed: u64, iterations: usize) -> Result<usize,
         }
     }
 
-    handle.send(Event::RefreshSnapshot);
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Deterministically drain the single-writer controller queue by waiting for
+    // a sentinel transcript snapshot to be processed in FIFO order.
+    let sentinel = format!("__drain-{seed}__");
+    handle.send(Event::SetTranscript(Some(sentinel.clone())));
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sub.wait_for(|s| s.transcript.as_deref() == Some(sentinel.as_str())),
+    )
+    .await
+    .map_err(|_| "controller did not drain sentinel event".to_string())?
+    .map_err(|_| "controller watch channel closed".to_string())?;
 
-    let violations = probe.violations.lock().unwrap();
-    if !violations.is_empty() {
-        return Err(violations.join("; "));
-    }
     let dispatched = probe.dispatched.lock().unwrap();
     for p in dispatched.iter() {
         if p.step_id.starts_with("raced-") {

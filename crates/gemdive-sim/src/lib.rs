@@ -225,10 +225,12 @@ impl MockLivePeer {
             v.get("event_type").and_then(Value::as_str) == Some("function_result")
                 && v.get("call_id").and_then(Value::as_str) == Some(call_id)
         };
+        // Subscribe BEFORE scanning `client_frames` so we never miss a broadcast
+        // arriving between the scan and the await.
+        let mut rx = self.frame_notify.subscribe();
         if let Some(found) = self.client_frames.lock().unwrap().iter().find(|v| check(v)) {
             return Some(found.clone());
         }
-        let mut rx = self.frame_notify.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -238,6 +240,14 @@ impl MockLivePeer {
             match tokio::time::timeout(rem, rx.recv()).await {
                 Ok(Ok(v)) if check(&v) => return Some(v),
                 Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    if let Some(found) =
+                        self.client_frames.lock().unwrap().iter().find(|v| check(v))
+                    {
+                        return Some(found.clone());
+                    }
+                    continue;
+                }
                 _ => return None,
             }
         }
@@ -978,12 +988,19 @@ async fn execute_live_tool(
 
             if desktop.verification_succeeds.load(Ordering::Acquire) {
                 handle.send(Event::TaskCompleted { epoch });
-                let _ = tokio::time::timeout(
+                let verified = tokio::time::timeout(
                     Duration::from_secs(1),
-                    rx.wait_for(|s| s.phase == TaskPhase::Verified),
+                    rx.wait_for(|s| s.phase == TaskPhase::Verified || s.epoch != epoch),
                 )
-                .await;
-                json!({"ok": true, "verified": true})
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|s| s.phase == TaskPhase::Verified);
+                if verified {
+                    json!({"ok": true, "verified": true})
+                } else {
+                    json!({"ok": false, "verified": false, "error": "task verification interrupted"})
+                }
             } else {
                 handle.interrupt_now(InterruptReason::VerificationFailed);
                 let _ = tokio::time::timeout(
