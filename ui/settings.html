@@ -19,6 +19,9 @@
           <button class="tab" data-tab="voice" role="tab" aria-selected="false" type="button">
             Voice &amp; AI
           </button>
+          <button class="tab" data-tab="tools" role="tab" aria-selected="false" type="button">
+            Tools &amp; Skills
+          </button>
           <button class="tab" data-tab="telemetry" role="tab" aria-selected="false" type="button">
             Telemetry
           </button>
@@ -234,6 +237,47 @@
                 rows="3"
                 placeholder="e.g. Keep answers under two sentences and speak with an upbeat, friendly tone."
               ></textarea>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tools, MCP, Skills & Memory Tab -->
+        <section class="panel" id="tab-tools" role="tabpanel" hidden>
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>MCP Servers</strong>
+                <small>Stdio &amp; Streamable HTTP servers loaded from <code>~/.config/gemdive/mcp.json</code> and promoted as native Live tools.</small>
+              </div>
+              <button class="btn-secondary" id="reloadMcpBtn" type="button">Reload MCP</button>
+            </div>
+            <div class="sub-row" id="mcpList">
+              <small class="mono">No MCP servers connected.</small>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>Saved Skills</strong>
+                <small>Reusable parameterized multi-step workflows (1–8 guarded steps). Always risk-classified before execution.</small>
+              </div>
+              <button class="btn-secondary" id="refreshToolsBtn" type="button">Refresh</button>
+            </div>
+            <div class="sub-row" id="skillsList">
+              <small class="mono">No saved skills yet.</small>
+            </div>
+          </div>
+
+          <div class="group">
+            <div class="row">
+              <div class="copy">
+                <strong>Workspace Memory</strong>
+                <small>Durable preferences and facts remembered across sessions (secrets &amp; tokens are automatically blocked).</small>
+              </div>
+            </div>
+            <div class="sub-row" id="memoriesList">
+              <small class="mono">No saved memories yet.</small>
             </div>
           </div>
         </section>

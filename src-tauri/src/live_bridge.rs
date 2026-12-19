@@ -518,6 +518,28 @@ impl LiveRuntime {
             system_instruction.push(' ');
             system_instruction.push_str(prefs.system_prompt_extra.trim());
         }
+        // Inject bounded persistent workspace memories and saved reusable skills.
+        let saved_memories = self.memory.list_memories(12).unwrap_or_default();
+        let saved_skills = self.memory.list_skills(12).unwrap_or_default();
+        if let Some(ctx) = gemdive_core::format_session_context(&saved_memories, &saved_skills) {
+            system_instruction.push('\n');
+            system_instruction.push_str(&ctx);
+        }
+        // Dynamically promote connected MCP server tools as first-class native Live tools.
+        let external_tools: Vec<gemdive_gemini::live::ExternalTool> = self
+            .app
+            .state::<crate::AppState>()
+            .mcp
+            .list_tools()
+            .await
+            .into_iter()
+            .map(|t| gemdive_gemini::live::ExternalTool {
+                server: t.server,
+                name: t.name,
+                description: t.description,
+                input_schema: t.input_schema,
+            })
+            .collect();
 
         let cfg = LiveConfig {
             model,
@@ -527,6 +549,7 @@ impl LiveRuntime {
             language: prefs.language,
             thinking_level: Some(prefs.thinking_level),
             seed_context,
+            external_tools,
         };
         let t0 = now_ms();
         self.telemetry.mark_turn_start();
@@ -1653,6 +1676,112 @@ impl LiveRuntime {
                                             }
                                         });
                                     }
+                                    ToolOutcome::WaitBatch { epoch, step_ids, timeout_ms, detail } => {
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let snapshots = handle.subscribe();
+                                        let h = handle.clone();
+                                        let frames = Arc::clone(&runtime.frames);
+                                        tokio::spawn(async move {
+                                            tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => (),
+                                                mut output = batch_result(snapshots, epoch, step_ids.clone(), Duration::from_millis(timeout_ms)) => {
+                                                    if !cancel.is_cancelled() {
+                                                        let mut outputs_map = serde_json::Map::new();
+                                                        if let Ok(mut map) = runtime
+                                                            .app
+                                                            .state::<crate::AppState>()
+                                                            .step_outputs
+                                                            .lock()
+                                                        {
+                                                            for sid in &step_ids {
+                                                                if let Some(v) = map.remove(sid) {
+                                                                    outputs_map.insert(sid.clone(), v);
+                                                                }
+                                                            }
+                                                        }
+                                                        if !outputs_map.is_empty() {
+                                                            output["outputs"] = Value::Object(outputs_map);
+                                                        }
+                                                        let is_error = output.get("ok") != Some(&Value::Bool(true));
+                                                        if !is_error {
+                                                            let target_display = runtime.active_display_option();
+                                                            if let Some(frame) = frames.lock().ok().and_then(|c| c.latest_for(target_display)) {
+                                                                let original = frame.clone();
+                                                                if let Ok(Ok(jpeg)) = tokio::task::spawn_blocking(move || {
+                                                                    frame.encode_live_jpeg()
+                                                                }).await {
+                                                                    runtime.share_frame(&session, &h, &cancel, original, (*jpeg).clone()).await;
+                                                                }
+                                                            }
+                                                        }
+                                                        let dur = now_ms().saturating_sub(t_tool);
+                                                        runtime.telemetry.record(
+                                                            "tool_call",
+                                                            format!("Tool: {name}"),
+                                                            Some(dur),
+                                                            !is_error,
+                                                            Some(detail),
+                                                        );
+                                                        runtime.emit_telemetry();
+                                                        let _ = session.send(LiveOutbound::ToolResult {
+                                                            call_id, name, is_error, output,
+                                                        }).await;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ToolOutcome::ReadScreenText(region) => {
+                                        let session = session.clone();
+                                        let cancel = cancel.clone();
+                                        let runtime = runtime.clone();
+                                        let frames = Arc::clone(&runtime.frames);
+                                        tokio::spawn(async move {
+                                            let active_display = runtime.active_display_option();
+                                            let ts = now_ms();
+                                            let cached = frames
+                                                .lock()
+                                                .ok()
+                                                .and_then(|c| c.get_fresh_for(ts, active_display));
+                                            let frame = match cached {
+                                                Some(f) => Some(f),
+                                                None => tokio::task::spawn_blocking(move || {
+                                                    capture_display(active_display, format!("ocr-{ts}"), ts).ok().map(Arc::new)
+                                                })
+                                                .await
+                                                .ok()
+                                                .flatten(),
+                                            };
+                                            let output = match frame {
+                                                Some(f) => {
+                                                    let scaled = region.map(|r| Rect {
+                                                        x: f.meta.crop.width * (r.x.clamp(0.0, 1000.0) / 1000.0) * f.meta.scale,
+                                                        y: f.meta.crop.height * (r.y.clamp(0.0, 1000.0) / 1000.0) * f.meta.scale,
+                                                        width: f.meta.crop.width * (r.width.clamp(1.0, 1000.0) / 1000.0) * f.meta.scale,
+                                                        height: f.meta.crop.height * (r.height.clamp(1.0, 1000.0) / 1000.0) * f.meta.scale,
+                                                    });
+                                                    match tokio::task::spawn_blocking(move || gemdive_capture::recognize_text(&f, scaled)).await {
+                                                        Ok(Ok(lines)) => {
+                                                            let text = lines.join("\n");
+                                                            json!({"ok": true, "lines": lines, "text": text})
+                                                        }
+                                                        Ok(Err(err)) => json!({"ok": false, "error": err.to_string()}),
+                                                        Err(err) => json!({"ok": false, "error": err.to_string()}),
+                                                    }
+                                                }
+                                                None => json!({"ok": false, "error": "Unable to capture screen for OCR"}),
+                                            };
+                                            if !cancel.is_cancelled() {
+                                                let is_error = output.get("ok") != Some(&Value::Bool(true));
+                                                let _ = session.send(LiveOutbound::ToolResult {
+                                                    call_id, name, is_error, output,
+                                                }).await;
+                                            }
+                                        });
+                                    }
                                     ToolOutcome::ListMcpTools => {
                                         let session = session.clone();
                                         let cancel = cancel.clone();
@@ -2091,6 +2220,13 @@ enum ToolOutcome {
         timeout_ms: u64,
         detail: String,
     },
+    WaitBatch {
+        epoch: u64,
+        step_ids: Vec<String>,
+        timeout_ms: u64,
+        detail: String,
+    },
+    ReadScreenText(Option<Rect>),
     SwitchScreen {
         display: DisplayInfo,
         output: Value,
@@ -2155,6 +2291,60 @@ pub(crate) async fn step_result(
         }
         Ok(Err(_)) => json!({ "ok": false, "error": "Task controller closed" }),
         Err(_) => json!({ "ok": false, "error": "Step timed out waiting for verification" }),
+    }
+}
+
+pub(crate) async fn batch_result(
+    mut snapshots: tokio::sync::watch::Receiver<gemdive_core::TaskSnapshot>,
+    epoch: u64,
+    step_ids: Vec<String>,
+    timeout: Duration,
+) -> Value {
+    let waited = tokio::time::timeout(
+        timeout,
+        snapshots.wait_for(|s| {
+            (s.epoch == epoch && step_ids.iter().all(|id| s.acknowledged.contains(id)))
+                || s.standby
+                || s.epoch != epoch
+                || (!s.gate_open && s.pending_consent.is_none())
+                || matches!(
+                    s.phase,
+                    TaskPhase::Paused | TaskPhase::Stopped | TaskPhase::Verified | TaskPhase::Idle
+                )
+        }),
+    )
+    .await;
+    match waited {
+        Ok(Ok(s)) if s.epoch == epoch && step_ids.iter().all(|id| s.acknowledged.contains(id)) => {
+            json!({
+                "ok": true,
+                "delivered": true,
+                "silent": true,
+                "steps_completed": step_ids.len(),
+                "step_ids": step_ids,
+                "completed_steps": s.completed_steps,
+            })
+        }
+        Ok(Ok(s)) => {
+            let done_count = step_ids
+                .iter()
+                .filter(|id| s.acknowledged.contains(id))
+                .count();
+            let reason = s
+                .last_interrupt
+                .map(|r| r.pill_label().to_string())
+                .unwrap_or_else(|| format!("phase={:?}", s.phase));
+            json!({
+                "ok": false,
+                "error": format!("Batch halted after {done_count}/{} steps ({reason})", step_ids.len()),
+                "steps_completed": done_count,
+                "steps_total": step_ids.len(),
+                "phase": s.phase,
+                "reason": s.last_interrupt,
+            })
+        }
+        Ok(Err(_)) => json!({ "ok": false, "error": "Task controller closed" }),
+        Err(_) => json!({ "ok": false, "error": "Batch timed out waiting for verification" }),
     }
 }
 
@@ -2561,7 +2751,7 @@ fn handle_tool_call(
                 _ => immediate(json!({"ok": false, "error": "operation must be 'read' or 'write'"})),
             }
         }
-        "open_url" | "run_command" | "invoke_mcp_tool" => {
+        "open_app" | "open_url" | "run_command" | "invoke_mcp_tool" => {
             if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
                 return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
             }
@@ -2569,6 +2759,30 @@ fn handle_tool_call(
                 return immediate(json!({"ok": false, "error": "No active approved brief"}));
             };
             let (action, label, context, expected_result, effect) = match name {
+                "open_app" => {
+                    let app_name = args
+                        .get("name")
+                        .or_else(|| args.get("app"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if app_name.is_empty() || app_name.len() > 128 {
+                        return immediate(json!({"ok": false, "error": "open_app requires a valid app name"}));
+                    }
+                    let exp = args
+                        .get("expected_result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("App focused")
+                        .to_string();
+                    (
+                        ActionKind::OpenApp { name: app_name.clone() },
+                        format!("Open {app_name}"),
+                        "macOS Application".to_string(),
+                        exp,
+                        EffectKind::Navigate,
+                    )
+                }
                 "open_url" => {
                     let url = args.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
                     if !gemdive_core::guard::is_safe_http_url(&url) {
@@ -3030,6 +3244,232 @@ fn handle_tool_call(
                 run: handle.begin_planning(),
                 goal: goal.to_string(),
                 max_steps,
+            }
+        }
+        "read_screen_text" => {
+            if snap.standby
+                || snap.mode == Mode::Talk
+                || !snap.permissions.screen_recording
+                || gemdive_input::is_secure_event_input_enabled()
+            {
+                return immediate(json!({"ok": false, "error": "screen OCR unavailable in Talk mode or without Screen Recording"}));
+            }
+            let region = match (
+                args.get("x").and_then(Value::as_f64),
+                args.get("y").and_then(Value::as_f64),
+                args.get("width").and_then(Value::as_f64),
+                args.get("height").and_then(Value::as_f64),
+            ) {
+                (Some(x), Some(y), Some(width), Some(height)) if width > 0.0 && height > 0.0 => {
+                    Some(Rect { x, y, width, height })
+                }
+                _ => None,
+            };
+            ToolOutcome::ReadScreenText(region)
+        }
+        "memory" => {
+            let mem = &app.state::<crate::AppState>().memory;
+            match args.get("operation").and_then(Value::as_str) {
+                Some("save") => {
+                    let key = args.get("key").and_then(Value::as_str).unwrap_or_default();
+                    let value = args.get("value").and_then(Value::as_str).unwrap_or_default();
+                    let tags: Vec<String> = args
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                        .unwrap_or_default();
+                    match mem.save_memory(key, value, &tags, now_ms()) {
+                        Ok(entry) => immediate(json!({"ok": true, "entry": entry})),
+                        Err(err) => immediate(json!({"ok": false, "error": err.to_string()})),
+                    }
+                }
+                Some("recall") => {
+                    let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
+                    match mem.recall_memory(query, 20) {
+                        Ok(entries) => immediate(json!({"ok": true, "count": entries.len(), "entries": entries})),
+                        Err(err) => immediate(json!({"ok": false, "error": err.to_string()})),
+                    }
+                }
+                Some("list") => match mem.list_memories(50) {
+                    Ok(entries) => immediate(json!({"ok": true, "count": entries.len(), "entries": entries})),
+                    Err(err) => immediate(json!({"ok": false, "error": err.to_string()})),
+                },
+                Some("delete") => {
+                    let key = args.get("key").and_then(Value::as_str).unwrap_or_default();
+                    match mem.delete_memory(key) {
+                        Ok(deleted) => immediate(json!({"ok": true, "deleted": deleted})),
+                        Err(err) => immediate(json!({"ok": false, "error": err.to_string()})),
+                    }
+                }
+                _ => immediate(json!({"ok": false, "error": "operation must be save, recall, list, or delete"})),
+            }
+        }
+        "skills" => {
+            let mem = &app.state::<crate::AppState>().memory;
+            match args.get("operation").and_then(Value::as_str) {
+                Some("save") => {
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let description = args.get("description").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let params: Vec<String> = args
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                        .unwrap_or_default();
+                    let steps = match args.get("steps").ok_or_else(|| "missing steps".to_string()).and_then(|v| {
+                        gemdive_core::parse_step_templates(v).map_err(|e| e.to_string())
+                    }) {
+                        Ok(s) => s,
+                        Err(err) => return immediate(json!({"ok": false, "error": err})),
+                    };
+                    let skill = gemdive_core::SavedSkill {
+                        name,
+                        description,
+                        params,
+                        steps,
+                        updated_at_ms: now_ms(),
+                    };
+                    match mem.save_skill(&skill) {
+                        Ok(saved) => immediate(json!({"ok": true, "skill": saved})),
+                        Err(err) => immediate(json!({"ok": false, "error": err.to_string()})),
+                    }
+                }
+                Some("list") => match mem.list_skills(50) {
+                    Ok(skills) => immediate(json!({"ok": true, "count": skills.len(), "skills": skills})),
+                    Err(err) => immediate(json!({"ok": false, "error": err.to_string()})),
+                },
+                Some("delete") => {
+                    let name = args.get("name").and_then(Value::as_str).unwrap_or_default();
+                    match mem.delete_skill(name) {
+                        Ok(deleted) => immediate(json!({"ok": true, "deleted": deleted})),
+                        Err(err) => immediate(json!({"ok": false, "error": err.to_string()})),
+                    }
+                }
+                _ => immediate(json!({"ok": false, "error": "operation must be save, list, or delete"})),
+            }
+        }
+        "execute_batch" | "run_skill" => {
+            if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
+            }
+            let Some(brief) = snap.active_brief.as_ref() else {
+                return immediate(json!({"ok": false, "error": "No active approved brief"}));
+            };
+            let state = app.state::<crate::AppState>();
+            let markers: Vec<gemdive_core::ElementMarker> = state
+                .ui_elements
+                .lock()
+                .ok()
+                .map(|ctrls| {
+                    ctrls
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| gemdive_core::ElementMarker {
+                            id: i + 1,
+                            label: c.title.clone(),
+                            rect: c.rect,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let crop = display_crop(frames, current_display);
+            let step_prefix = format!("batch-{call_id}-{}", now_ms());
+            let ctx = gemdive_core::BatchCompileContext {
+                task_id: &brief.task_id,
+                revision: snap.revision,
+                epoch: snap.epoch,
+                observation_id: &format!("batch-{}", snap.epoch),
+                step_prefix: &step_prefix,
+                display_crop: crop,
+                ui_elements: &markers,
+            };
+            let (proposals, detail, target_context) = if name == "execute_batch" {
+                let Some(raw_steps) = args.get("steps") else {
+                    return immediate(json!({"ok": false, "error": "execute_batch requires steps array"}));
+                };
+                let templates = match gemdive_core::parse_step_templates(raw_steps) {
+                    Ok(t) => t,
+                    Err(err) => return immediate(json!({"ok": false, "error": err.to_string()})),
+                };
+                let compiled = match gemdive_core::compile_batch_steps(
+                    &templates,
+                    &std::collections::HashMap::new(),
+                    &ctx,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => return immediate(json!({"ok": false, "error": err.to_string()})),
+                };
+                let n = compiled.len();
+                (compiled, format!("batch:{n} steps"), "Compound Batch".to_string())
+            } else {
+                let skill_name = args.get("name").and_then(Value::as_str).unwrap_or_default();
+                let skill = match state.memory.get_skill(skill_name) {
+                    Ok(Some(s)) => s,
+                    Ok(None) => return immediate(json!({"ok": false, "error": format!("skill `{skill_name}` not found")})),
+                    Err(err) => return immediate(json!({"ok": false, "error": err.to_string()})),
+                };
+                let mut params = std::collections::HashMap::new();
+                if let Some(obj) = args.get("params").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        let s = v.as_str().map(ToString::to_string).unwrap_or_else(|| v.to_string());
+                        params.insert(k.clone(), s);
+                    }
+                }
+                let compiled = match gemdive_core::compile_skill_batch(&skill, &params, &ctx) {
+                    Ok(p) => p,
+                    Err(err) => return immediate(json!({"ok": false, "error": err.to_string()})),
+                };
+                let n = compiled.len();
+                (compiled, format!("skill:{skill_name} ({n} steps)"), format!("Skill · {skill_name}"))
+            };
+            let step_ids: Vec<String> = proposals.iter().map(|p| p.step_id.clone()).collect();
+            handle.send(Event::SubmitBatch {
+                proposals,
+                now_ms: now_ms(),
+                target_context,
+            });
+            ToolOutcome::WaitBatch {
+                epoch: snap.epoch,
+                step_ids,
+                timeout_ms: 120_000,
+                detail,
+            }
+        }
+        other if gemdive_gemini::live::parse_mcp_tool_name(other).is_some() => {
+            if !snap.gate_open || snap.phase != TaskPhase::Running || snap.mode != Mode::Do {
+                return immediate(json!({"ok": false, "error": "Do task must be approved and running"}));
+            }
+            let Some(brief) = snap.active_brief.as_ref() else {
+                return immediate(json!({"ok": false, "error": "No active approved brief"}));
+            };
+            let (server, tool) = gemdive_gemini::live::parse_mcp_tool_name(other).unwrap();
+            let eff = gemdive_core::guard::classify_mcp_tool(&server, &tool);
+            let step_id = format!("live-mcp-{}-{}", call_id, now_ms());
+            let detail = format!("mcp:{server}/{tool}");
+            handle.send(Event::SubmitProposal {
+                proposal: Proposal {
+                    task_id: brief.task_id.clone(),
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    step_id: step_id.clone(),
+                    observation_id: format!("cap-{}", snap.epoch),
+                    label: format!("MCP {server}/{tool}"),
+                    target: None,
+                    action: ActionKind::InvokeTool {
+                        server: server.clone(),
+                        tool,
+                        arguments: args.clone(),
+                    },
+                    effect: eff,
+                    expected_result: format!("Invoke {detail}"),
+                },
+                now_ms: now_ms(),
+                target_context: format!("MCP · {server}"),
+            });
+            ToolOutcome::WaitStep {
+                epoch: snap.epoch,
+                step_id,
+                timeout_ms: 65_000,
+                detail,
             }
         }
         _ => immediate(json!({ "ok": false, "error": "unsupported tool" })),

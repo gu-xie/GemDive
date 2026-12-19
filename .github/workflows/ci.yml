@@ -139,3 +139,4 @@ jobs:
           npm --prefix ui run build
           npm --prefix ui run test:e2e
           npm --prefix ui run test:capabilities
+          npm --prefix ui run test:workflows

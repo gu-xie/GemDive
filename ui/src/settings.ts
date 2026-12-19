@@ -35,8 +35,15 @@ const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".tab
 const panels: Record<string, HTMLElement> = {
   general: document.getElementById("tab-general")!,
   voice: document.getElementById("tab-voice")!,
+  tools: document.getElementById("tab-tools")!,
   telemetry: document.getElementById("tab-telemetry")!,
 };
+
+const mcpList = document.getElementById("mcpList")!;
+const skillsList = document.getElementById("skillsList")!;
+const memoriesList = document.getElementById("memoriesList")!;
+const reloadMcpBtn = document.getElementById("reloadMcpBtn") as HTMLButtonElement;
+const refreshToolsBtn = document.getElementById("refreshToolsBtn") as HTMLButtonElement;
 
 const hotkeyButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-hotkey]"));
 const shortcutSelect = document.getElementById("shortcutSelect") as HTMLSelectElement;
@@ -111,6 +118,8 @@ function selectTab(tab: string): void {
   }
   if (key === "telemetry") {
     void refreshTelemetry();
+  } else if (key === "tools") {
+    void refreshToolsPanel();
   }
 }
 
@@ -246,6 +255,121 @@ function renderTelemetry(snap: TelemetrySnapshot): void {
     }),
   );
 }
+
+async function refreshToolsPanel(): Promise<void> {
+  const [servers, skills, memories] = await Promise.all([
+    bridge.listMcpServers().catch(() => []),
+    bridge.listSkills().catch(() => []),
+    bridge.listMemories().catch(() => []),
+  ]);
+
+  if (servers.length === 0) {
+    const empty = document.createElement("small");
+    empty.className = "mono";
+    empty.textContent = "No MCP servers connected (~/.config/gemdive/mcp.json).";
+    mcpList.replaceChildren(empty);
+  } else {
+    mcpList.replaceChildren(
+      ...servers.map((srv) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.padding = "6px 0";
+        const copy = document.createElement("div");
+        copy.className = "copy";
+        const title = document.createElement("strong");
+        title.textContent = `${srv.name} (${srv.transport} · ${srv.toolCount} tools)`;
+        const sub = document.createElement("small");
+        sub.className = "mono";
+        sub.textContent = srv.tools.join(", ") || "no tools";
+        copy.append(title, sub);
+        row.append(copy);
+        return row;
+      }),
+    );
+  }
+
+  if (skills.length === 0) {
+    const empty = document.createElement("small");
+    empty.className = "mono";
+    empty.textContent = "No saved skills yet — ask Gem to save any multi-step workflow.";
+    skillsList.replaceChildren(empty);
+  } else {
+    skillsList.replaceChildren(
+      ...skills.map((sk) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.padding = "6px 0";
+        const copy = document.createElement("div");
+        copy.className = "copy";
+        const title = document.createElement("strong");
+        title.textContent = `${sk.name} (${sk.steps.length} steps)`;
+        const sub = document.createElement("small");
+        sub.textContent = sk.params.length
+          ? `${sk.description} · params: ${sk.params.join(", ")}`
+          : sk.description;
+        copy.append(title, sub);
+        const del = document.createElement("button");
+        del.className = "btn-sm";
+        del.type = "button";
+        del.textContent = "Delete";
+        del.addEventListener("click", async () => {
+          await bridge.deleteSkill(sk.name);
+          void refreshToolsPanel();
+        });
+        row.append(copy, del);
+        return row;
+      }),
+    );
+  }
+
+  if (memories.length === 0) {
+    const empty = document.createElement("small");
+    empty.className = "mono";
+    empty.textContent = "No saved memories yet.";
+    memoriesList.replaceChildren(empty);
+  } else {
+    memoriesList.replaceChildren(
+      ...memories.map((m) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.padding = "6px 0";
+        const copy = document.createElement("div");
+        copy.className = "copy";
+        const title = document.createElement("strong");
+        title.textContent = m.key;
+        const sub = document.createElement("small");
+        sub.textContent = m.value;
+        copy.append(title, sub);
+        const del = document.createElement("button");
+        del.className = "btn-sm";
+        del.type = "button";
+        del.textContent = "Delete";
+        del.addEventListener("click", async () => {
+          await bridge.deleteMemory(m.key);
+          void refreshToolsPanel();
+        });
+        row.append(copy, del);
+        return row;
+      }),
+    );
+  }
+}
+
+reloadMcpBtn.addEventListener("click", async () => {
+  reloadMcpBtn.disabled = true;
+  reloadMcpBtn.textContent = "Reloading…";
+  try {
+    await bridge.reloadMcpServers();
+    await refreshToolsPanel();
+  } finally {
+    reloadMcpBtn.disabled = false;
+    reloadMcpBtn.textContent = "Reload MCP";
+  }
+});
+
+refreshToolsBtn.addEventListener("click", () => {
+  void refreshToolsPanel();
+});
 
 async function refreshTelemetry(): Promise<void> {
   const [snap, usage] = await Promise.all([

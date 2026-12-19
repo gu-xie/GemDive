@@ -43,6 +43,15 @@ pub enum Event {
         now_ms: u64,
         target_context: String,
     },
+    /// Atomically validates (1..=8 steps) and enqueues a multi-step batch through
+    /// the single-writer reducer. Every step is fail-closed risk-classified; if a
+    /// step requires consent, remaining steps stay queued until approved and are
+    /// atomically discarded on denial, expiry, or interrupt.
+    SubmitBatch {
+        proposals: Vec<Proposal>,
+        now_ms: u64,
+        target_context: String,
+    },
     ConsentDecision {
         request_id: String,
         approved: bool,
@@ -277,6 +286,7 @@ impl TaskEngine {
                 },
             ],
             completed_steps: self.completed_steps,
+            queued_steps: self.scheduler.pending_len(),
             dev_mode: self.dev_mode,
             active_brief: self.brief.clone(),
             session_approved: self.session_scope.is_some(),
@@ -613,6 +623,64 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             cmds.push(Command::PublishSnapshot);
         }
 
+        Event::SubmitBatch {
+            proposals,
+            now_ms,
+            target_context,
+        } => {
+            if !engine.gate_open
+                || engine.phase != TaskPhase::Running
+                || engine.mode != Mode::Do
+                || !engine.permissions.accessibility
+                || engine.pending_consent.is_some()
+                || engine.scheduler.busy()
+                || engine.scheduler.pending_len() > 0
+            {
+                return cmds;
+            }
+            if crate::guard::validate_batch(&proposals, engine.epoch, engine.revision).is_err() {
+                return cmds;
+            }
+            if proposals
+                .iter()
+                .any(|p| engine.seen_step_ids.contains(&p.step_id))
+            {
+                return cmds;
+            }
+            let mut iter = proposals.into_iter().map(|mut p| {
+                p.effect = crate::guard::classify(&p);
+                p
+            });
+            let Some(first) = iter.next() else {
+                return cmds;
+            };
+            // Enqueue the tail first so even if step 0 pauses for consent, the
+            // remaining steps stay bound to this epoch and cancel atomically on
+            // denial, expiry, or interrupt.
+            for rest in iter {
+                let id = rest.step_id.clone();
+                if !engine.scheduler.defer(
+                    id.clone(),
+                    Event::SubmitProposal {
+                        proposal: rest,
+                        now_ms,
+                        target_context: target_context.clone(),
+                    },
+                ) {
+                    engine.scheduler.cancel();
+                    return cmds;
+                }
+            }
+            cmds.extend(reduce(
+                engine,
+                Event::SubmitProposal {
+                    proposal: first,
+                    now_ms,
+                    target_context,
+                },
+            ));
+        }
+
         Event::ConsentDecision {
             request_id,
             approved,
@@ -733,6 +801,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 || engine.phase != TaskPhase::Running
                 || !engine.gate_open
                 || engine.scheduler.busy()
+                || engine.scheduler.pending_len() > 0
                 || engine.completed_steps != completed
                 || engine.pending_consent.is_some()
             {
@@ -747,6 +816,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             if epoch != engine.epoch
                 || engine.phase != TaskPhase::Running
                 || engine.scheduler.busy()
+                || engine.scheduler.pending_len() > 0
                 || engine.pending_consent.is_some()
             {
                 return cmds;

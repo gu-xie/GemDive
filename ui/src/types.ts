@@ -115,6 +115,7 @@ export interface TaskSnapshot {
   permissions: PermissionsState;
   engines: EngineCard[];
   completedSteps: number;
+  queuedSteps?: number;
   devMode: boolean;
   activeBrief: TaskBrief | null;
   sessionApproved: boolean;
@@ -197,4 +198,32 @@ export interface UpdateProgress {
   downloaded: number;
   total: number | null;
   done: boolean;
+}
+
+export interface McpServerSummary {
+  name: string;
+  transport: string;
+  toolCount: number;
+  tools: string[];
+}
+
+export interface MemoryEntry {
+  key: string;
+  value: string;
+  tags: string[];
+  updatedAtMs: number;
+}
+
+export interface SavedSkill {
+  name: string;
+  description: string;
+  params: string[];
+  steps: Array<{
+    actionType: string;
+    label: string;
+    expectedResult: string;
+    effect: EffectKind;
+    args: Record<string, unknown>;
+  }>;
+  updatedAtMs: number;
 }

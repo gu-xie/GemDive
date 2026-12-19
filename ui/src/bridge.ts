@@ -5,8 +5,11 @@ import type {
   ApprovalChannel,
   AppSettings,
   LiveModelId,
+  McpServerSummary,
+  MemoryEntry,
   Mode,
   OverlayVisualState,
+  SavedSkill,
   TaskSnapshot,
   TelemetrySnapshot,
   UpdateInfo,
@@ -43,7 +46,7 @@ export const bridge = {
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   openOnboarding: () => invoke<void>("open_onboarding"),
   hideOnboarding: () => invoke<void>("hide_onboarding"),
-  openSettings: (tab?: "general" | "voice" | "telemetry") =>
+  openSettings: (tab?: "general" | "voice" | "tools" | "telemetry") =>
     invoke<void>("open_settings", { tab }),
   getSettings: () => invoke<AppSettings>("get_settings"),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>("update_settings", { settings }),
@@ -81,6 +84,12 @@ export const bridge = {
   escalateHydrogen: (goal: string, context?: string) =>
     invoke<{submitted: number; acknowledged: number; failed: number}>("escalate_hydrogen", { goal, context }),
   acpStatus: () => invoke<boolean>("acp_status"),
+  listMcpServers: () => invoke<McpServerSummary[]>("list_mcp_servers"),
+  reloadMcpServers: () => invoke<McpServerSummary[]>("reload_mcp_servers"),
+  listSkills: () => invoke<SavedSkill[]>("list_skills"),
+  deleteSkill: (name: string) => invoke<boolean>("delete_skill", { name }),
+  listMemories: () => invoke<MemoryEntry[]>("list_memories"),
+  deleteMemory: (key: string) => invoke<boolean>("delete_memory", { key }),
   delegateCodingTask: (workspace: string, prompt: string) =>
     invoke("delegate_coding_task", { workspace, prompt }),
   cancelCodingTask: () => invoke<void>("cancel_coding_task"),

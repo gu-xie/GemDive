@@ -34,6 +34,76 @@ impl LiveModel {
     }
 }
 
+/// External MCP tool descriptor promoted directly into Gemini Live's native
+/// function declarations as `mcp__<server>__<name>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalTool {
+    pub server: String,
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+/// Encodes `(server, tool)` into a Gemini-safe function declaration name.
+pub fn encode_mcp_tool_name(server: &str, tool: &str) -> String {
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let full = format!("mcp__{}__{}", sanitize(server), sanitize(tool));
+    full.chars().take(64).collect()
+}
+
+/// Parses a promoted native MCP function name (`mcp__<server>__<tool>`) back
+/// into `(server, tool)`.
+pub fn parse_mcp_tool_name(fn_name: &str) -> Option<(String, String)> {
+    let rest = fn_name.strip_prefix("mcp__")?;
+    let sep = rest.find("__")?;
+    let server = &rest[..sep];
+    let tool = &rest[sep + 2..];
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((server.to_string(), tool.to_string()))
+}
+
+fn sanitize_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return json!({ "type": "object", "properties": {} });
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if matches!(k.as_str(), "$schema" | "additionalProperties" | "$defs" | "definitions") {
+            continue;
+        }
+        let cleaned = match v {
+            Value::Object(_) if k == "properties" => {
+                let mut props = serde_json::Map::new();
+                if let Some(pm) = v.as_object() {
+                    for (pk, pv) in pm {
+                        props.insert(pk.clone(), sanitize_schema(pv));
+                    }
+                }
+                Value::Object(props)
+            }
+            Value::Object(_) if k == "items" => sanitize_schema(v),
+            _ => v.clone(),
+        };
+        out.insert(k.clone(), cleaned);
+    }
+    if !out.contains_key("type") {
+        out.insert("type".into(), json!("object"));
+    }
+    Value::Object(out)
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveConfig {
     pub model: LiveModel,
@@ -48,6 +118,8 @@ pub struct LiveConfig {
     /// Optional silent create-time seed (e.g. approved brief + verified progress
     /// when handing off from Duplex 1 to Live 1 or after reconnection expiry).
     pub seed_context: Option<String>,
+    /// Connected MCP tools dynamically promoted into Gemini Live's native tool list.
+    pub external_tools: Vec<ExternalTool>,
 }
 
 impl Default for LiveConfig {
@@ -60,6 +132,7 @@ impl Default for LiveConfig {
             language: "en-US".into(),
             thinking_level: None,
             seed_context: None,
+            external_tools: Vec::new(),
         }
     }
 }
@@ -71,8 +144,8 @@ pub const DEFAULT_SYSTEM_INSTRUCTION: &str =
      When told to do something, NEVER speak before, during, or after acting—no 'Sure', 'Okay', 'Got it', 'Done', 'Going up', 'Clicked', 'Switched', or any confirmation or narration. Just call the tool silently, and after it returns ok (especially when silent:true), output ZERO speech and ZERO text unless another tool call is needed. \
      In Talk and Watch modes, ONLY speak when: (1) the user asks a question (answer in 1 short sentence), (2) a tool fails or you are blocked (1 short question), or (3) the user explicitly asks you to speak or explain. \
      Never give verbal confirmations, recap what you did, apologize, add pleasantries, or offer follow-ups unless explicitly asked. \
-     You HAVE full desktop control through GemDive's tools (clicking, semantic UI element targeting via list_ui_elements/click_element, guarded shell commands via run_command, direct open_url/clipboard, and external MCP servers via list_mcp_tools/invoke_mcp_tool). \
-     Prefer semantic/programmatic tools (list_ui_elements + click_element, run_command, open_url, clipboard, invoke_mcp_tool) whenever they are faster or more reliable than raw pixel clicking. \
+     You HAVE full desktop control through GemDive's tools (clicking, semantic UI element targeting via list_ui_elements/click_element, atomic multi-step batching via execute_batch, reusable workflows via skills/run_skill, persistent workspace memory via memory, on-device OCR via read_screen_text, direct open_app/open_url/clipboard, guarded shell via run_command, and external MCP tools promoted directly as mcp__<server>__<tool> or via list_mcp_tools/invoke_mcp_tool). \
+     Prefer semantic/programmatic tools, execute_batch (1-8 guarded steps in one turn), run_skill, and promoted mcp__* tools whenever they are faster or more reliable than one-by-one pixel clicking. \
      NEVER refuse a routine action or claim you cannot click, open apps, or control the screen. When the user asks you to perform a desktop action (click, open, type, scroll, navigate, play, search, etc.), immediately switch to Do mode via set_mode('do') if needed and call propose_task silently (or request_step directly if a task is already approved)—never hesitate or ask permission just to switch modes. \
      When the user explicitly asks to switch to talk, watch, or do mode, call set_mode silently (the app may also switch locally). Once set_mode returns ok, the switch succeeded—never claim you had an issue switching. \
      The app handles explicit spoken approval, pause, resume, and stop; never speak approval phrases or treat ordinary speech as a pause. \
@@ -346,11 +419,135 @@ pub fn gemdive_tool_declarations() -> Vec<Value> {
         }),
         json!({
             "type": "function",
+            "name": "open_app",
+            "description": "Launch or focus a local macOS application by name (e.g. 'Safari', 'Terminal', 'Linear', 'VS Code').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Application name to open or focus." },
+                    "expected_result": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "read_screen_text",
+            "description": "Run fast on-device OCR (Apple Vision) to extract visible text from the shared screen or a normalized 0-1000 sub-region without cloud tokens. Unavailable in Talk mode or secure password fields.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "number" },
+                    "height": { "type": "number" }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "execute_batch",
+            "description": "Atomically validate and execute 1-8 ordered guarded steps in a single turn (mixing open_app, open_url, click_element, click, double_click, type_text, key_chord, scroll, clipboard_write, run_command, invoke_mcp_tool, wait). Any sensitive step automatically pauses for user consent while keeping remaining steps safely queued.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered array of 1-8 step objects, each with action_type, label, expected_result, optional effect, and action-specific parameters.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action_type": { "type": "string" },
+                                "label": { "type": "string" },
+                                "expected_result": { "type": "string" },
+                                "effect": { "type": "string", "enum": ["read", "navigate", "edit", "send", "pay", "delete"] }
+                            },
+                            "required": ["action_type"]
+                        }
+                    }
+                },
+                "required": ["steps"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "memory",
+            "description": "Save, recall, list, or delete persistent workspace facts and user preferences across sessions (never stores secrets, API keys, or passwords).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["save", "recall", "list", "delete"] },
+                    "key": { "type": "string", "description": "Short unique memory key (for save/delete)." },
+                    "value": { "type": "string", "description": "Fact or preference to remember (for save)." },
+                    "query": { "type": "string", "description": "Search query (for recall)." },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "skills",
+            "description": "Save, list, or delete reusable parameterized multi-step workflow skills (1-8 steps with optional {{param}} placeholders).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["save", "list", "delete"] },
+                    "name": { "type": "string", "description": "Slug identifier (e.g. 'morning-triage')." },
+                    "description": { "type": "string" },
+                    "params": { "type": "array", "items": { "type": "string" } },
+                    "steps": {
+                        "type": "array",
+                        "items": { "type": "object" }
+                    }
+                },
+                "required": ["operation"]
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "run_skill",
+            "description": "Compile and run a saved multi-step skill by name with optional template parameter bindings. Every rendered step is fail-closed risk-classified through GemDive's guard and consent sheet.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Saved skill name." },
+                    "params": { "type": "object", "description": "Key-value string bindings for {{param}} placeholders." }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "type": "function",
             "name": "get_status",
             "description": "Read the current verified task status, mode, and attached displays.",
             "parameters": { "type": "object", "properties": {} }
         }),
     ]
+}
+
+/// Returns built-in tool declarations plus connected MCP tools promoted directly
+/// as typed `mcp__<server>__<tool>` Gemini function declarations.
+pub fn gemdive_tool_declarations_with_external(external: &[ExternalTool]) -> Vec<Value> {
+    let mut decls = gemdive_tool_declarations();
+    for ext in external.iter().take(48) {
+        let fn_name = encode_mcp_tool_name(&ext.server, &ext.name);
+        if decls.iter().any(|d| d.get("name").and_then(Value::as_str) == Some(fn_name.as_str())) {
+            continue;
+        }
+        let desc = if ext.description.trim().is_empty() {
+            format!("MCP tool `{}/{}` (guarded by GemDive risk classifier).", ext.server, ext.name)
+        } else {
+            format!("[MCP {}] {}", ext.server, ext.description.trim())
+        };
+        decls.push(json!({
+            "type": "function",
+            "name": fn_name,
+            "description": desc,
+            "parameters": sanitize_schema(&ext.input_schema),
+        }));
+    }
+    decls
 }
 
 /// Builds the `POST /v1beta/interactions` request body (`store: false`)
@@ -397,7 +594,7 @@ pub fn build_create_payload(cfg: &LiveConfig) -> Value {
         "model": cfg.model.as_str(),
         "store": false,
         "system_instruction": cfg.system_instruction,
-        "tools": gemdive_tool_declarations(),
+        "tools": gemdive_tool_declarations_with_external(&cfg.external_tools),
         "generation_config": gen_cfg,
     });
     if let Some(seed) = &cfg.seed_context {
@@ -1199,7 +1396,7 @@ mod tests {
         );
         assert_eq!(payload["generation_config"]["thinking_level"], "low");
         let tools = payload["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 24);
         for name in [
             "inspect",
             "working_notes",
@@ -1208,12 +1405,47 @@ mod tests {
             "click_element",
             "run_command",
             "open_url",
+            "open_app",
+            "read_screen_text",
             "clipboard",
+            "execute_batch",
+            "memory",
+            "skills",
+            "run_skill",
             "list_mcp_tools",
             "invoke_mcp_tool",
         ] {
             assert!(tools.iter().any(|t| t["name"] == name), "missing tool {name}");
         }
+
+        // Verify dynamic native MCP tool promotion into Live payload.
+        let promoted_cfg = LiveConfig {
+            external_tools: vec![ExternalTool {
+                server: "linear".into(),
+                name: "list_issues".into(),
+                description: "List Linear issues".into(),
+                input_schema: json!({
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": { "team": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+            }],
+            ..cfg
+        };
+        let promoted_payload = build_create_payload(&promoted_cfg);
+        let p_tools = promoted_payload["tools"].as_array().unwrap();
+        assert_eq!(p_tools.len(), 25);
+        let linear = p_tools
+            .iter()
+            .find(|t| t["name"] == "mcp__linear__list_issues")
+            .expect("promoted MCP tool missing");
+        assert!(linear["parameters"].get("$schema").is_none());
+        assert!(linear["parameters"]["properties"].get("team").is_some());
+        assert_eq!(
+            parse_mcp_tool_name("mcp__linear__list_issues"),
+            Some(("linear".into(), "list_issues".into()))
+        );
         assert!(tools.iter().any(|t| t["name"] == "set_mode"));
         assert!(tools.iter().any(|t| t["name"] == "switch_screen"));
         assert!(tools.iter().any(|t| t["name"] == "run_goal"));
