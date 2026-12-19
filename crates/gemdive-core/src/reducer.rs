@@ -567,7 +567,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 pill_tone: PillTone::Cobalt,
                 target_ring: Some(rect),
                 typing_caret: None,
-                element_markers: engine.overlay.element_markers.clone(),
+                element_markers: Vec::new(),
             };
             cmds.push(Command::PublishSnapshot);
         }
@@ -813,6 +813,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             engine.last_step_error = None;
             engine.overlay.target_ring = None;
             engine.overlay.typing_caret = None;
+            engine.overlay.element_markers.clear();
             if engine.mode == Mode::Do && engine.gate_open {
                 engine.overlay.cursor_visible = true;
             }
@@ -842,6 +843,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             engine.last_step_error = Some(reason);
             engine.overlay.target_ring = None;
             engine.overlay.typing_caret = None;
+            engine.overlay.element_markers.clear();
             if engine.mode == Mode::Do && engine.gate_open {
                 engine.overlay.cursor_visible = true;
             }
@@ -1024,7 +1026,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
         }
 
         Event::SetElementMarkers(markers) => {
-            if !engine.standby && engine.mode != Mode::Talk {
+            if engine.dev_mode && !engine.standby && engine.mode != Mode::Talk {
                 engine.overlay.element_markers = markers.into_iter().take(48).collect();
                 cmds.push(Command::PublishSnapshot);
             }
@@ -1177,7 +1179,7 @@ fn do_active_overlay(prev: &OverlayState) -> OverlayState {
         pill_tone: PillTone::Cobalt,
         target_ring: None,
         typing_caret: None,
-        element_markers: prev.element_markers.clone(),
+        element_markers: Vec::new(),
     }
 }
 
@@ -1937,5 +1939,80 @@ mod tests {
             },
         );
         assert!(retry_cmds.iter().any(|c| matches!(c, Command::DispatchAction(_))));
+    }
+
+    #[test]
+    fn element_markers_hidden_in_production_and_cleared_after_preview_or_step() {
+        let marker = ElementMarker {
+            id: 1,
+            label: "Search".into(),
+            rect: Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 30.0,
+            },
+        };
+
+        // Production (dev_mode = false): SetElementMarkers is completely suppressed.
+        let mut prod = TaskEngine::new(false);
+        reduce(&mut prod, Event::SetMode(Mode::Do));
+        reduce(&mut prod, Event::SetElementMarkers(vec![marker.clone()]));
+        assert!(prod.snapshot().overlay.element_markers.is_empty());
+
+        // Dev/sim mode (dev_mode = true): markers render when set, then clear on PreviewTarget and ActionVerified.
+        let mut dev = TaskEngine::new(true);
+        reduce(
+            &mut dev,
+            Event::UpdatePermissions(PermissionsState {
+                accessibility: true,
+                screen_recording: true,
+                microphone: true,
+            }),
+        );
+        reduce(&mut dev, Event::SetMode(Mode::Do));
+        let rev = 1;
+        reduce(&mut dev, Event::StartTask { brief: sample_brief(rev) });
+        reduce(&mut dev, Event::ApproveBrief { revision: rev });
+        let epoch = dev.epoch;
+
+        reduce(&mut dev, Event::SetElementMarkers(vec![marker.clone()]));
+        assert_eq!(dev.snapshot().overlay.element_markers.len(), 1);
+
+        // PreviewTarget ("Highlight the boat") clears old Set-of-Mark boxes.
+        reduce(
+            &mut dev,
+            Event::PreviewTarget {
+                epoch,
+                revision: rev,
+                label: "The boat".into(),
+                rect: marker.rect,
+                at: marker.rect.center(),
+            },
+        );
+        assert!(dev.snapshot().overlay.element_markers.is_empty());
+
+        // ActionVerified also clears any dev-mode markers.
+        reduce(&mut dev, Event::SetElementMarkers(vec![marker]));
+        assert_eq!(dev.snapshot().overlay.element_markers.len(), 1);
+        let p = sample_proposal(rev, epoch, "s-1", EffectKind::Navigate);
+        reduce(
+            &mut dev,
+            Event::SubmitProposal {
+                proposal: p,
+                now_ms: 100,
+                target_context: "Chrome".into(),
+            },
+        );
+        reduce(
+            &mut dev,
+            Event::ActionVerified {
+                epoch,
+                step_id: "s-1".into(),
+                summary: "done".into(),
+                now_ms: 200,
+            },
+        );
+        assert!(dev.snapshot().overlay.element_markers.is_empty());
     }
 }

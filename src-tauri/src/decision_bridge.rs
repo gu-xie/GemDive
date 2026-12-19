@@ -465,7 +465,7 @@ pub(crate) async fn run_decision_goal_loop(
     max_steps: usize,
     cancel: &CancellationToken,
 ) -> Value {
-    const MAX_PLAN_ESCALATIONS: usize = 3;
+    const MAX_PLAN_ESCALATIONS: usize = 2;
     let run = handle.begin_planning();
     let limit = max_steps.clamp(1, 12);
     let mut history: Vec<String> = Vec::new();
@@ -727,19 +727,15 @@ pub(crate) async fn run_decision_goal_loop(
                         continue;
                     }
                     Ok(_) => {
-                        consecutive_failures += 1;
                         history.push("Visual plan returned no actionable step".into());
-                        if consecutive_failures >= 2 {
-                            return json!({
-                                "ok": false,
-                                "status": "handoff",
-                                "reason": "planner_no_progress",
-                                "done_prob": res.done_prob,
-                                "steps_taken": history.len(),
-                                "history": history,
-                            });
-                        }
-                        continue;
+                        return json!({
+                            "ok": false,
+                            "status": "handoff",
+                            "reason": "planner_no_actionable_step",
+                            "done_prob": res.done_prob,
+                            "steps_taken": history.len(),
+                            "history": history,
+                        });
                     }
                     Err(err) => {
                         consecutive_failures += 1;

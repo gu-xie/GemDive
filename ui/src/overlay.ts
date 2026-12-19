@@ -99,6 +99,9 @@ function render(snap: TaskSnapshot): void {
   if (!ov.cursorVisible || (!snap.gateOpen && snap.mode !== "watch")) {
     liveCursor = null;
   }
+  if (ov.targetRing && !liveCursor?.gliding) {
+    liveCursor = null;
+  }
 
   cursorWrap.classList.toggle("hidden", !showWrap);
   cursorWrap.classList.toggle("no-arrow", !ov.cursorVisible);
@@ -140,7 +143,7 @@ function render(snap: TaskSnapshot): void {
     typingCaret.hidden = true;
   }
 
-  const markers = ov.elementMarkers ?? [];
+  const markers = snap.devMode ? (ov.elementMarkers ?? []) : [];
   somLayer.replaceChildren();
   for (const m of markers) {
     const box = document.createElement("div");

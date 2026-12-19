@@ -54,7 +54,13 @@ pub fn build_hydrogen_payload(req: &HydrogenRequest) -> Value {
         "mime_type": "image/jpeg",
         "data": B64.encode(&req.screenshot_jpeg),
     })];
-    let mut prompt = format!("Goal: {}", req.goal);
+    let mut prompt = format!(
+        "Goal: {}\n\
+         Instructions: The latest desktop screenshot is already attached. NEVER return a screenshot action. \
+         Return concrete click, double_click, type_text, key_combination, or scroll actions toward the goal \
+         (for browser URL navigation, prefer Cmd+L then type_text and enter, or clicking the address bar).",
+        req.goal
+    );
     if let Some(ctx) = &req.context {
         prompt.push_str(&format!("\nContext: {ctx}"));
     }
@@ -260,6 +266,8 @@ mod tests {
         assert_eq!(payload["store"], false);
         assert_eq!(payload["input"][0]["type"], "user_input");
         assert_eq!(payload["tools"][0]["environment"], "desktop");
+        let prompt_text = payload["input"][0]["content"][1]["text"].as_str().unwrap();
+        assert!(prompt_text.contains("NEVER return a screenshot action"));
 
         let resp = parse_hydrogen_response(&json!({
             "id": "int-h1",
