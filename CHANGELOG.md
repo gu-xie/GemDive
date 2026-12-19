@@ -2,6 +2,13 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.22]
+
+### macOS stability and Live navigation reliability
+- Fixed macOS `SIGTRAP` (`_dispatch_assert_queue_fail`) and `SIGKILL` (`WebKit::crashDueToApplicationCallingMainThreadOnlyWebKitAPIFromBackgroundThread`) crashes caused by background threads querying Accessibility (`AXUIElementCopyAttributeValue`) on GemDive's own floating dock or window (`gd_focus`, `collect_visible_controls`, and `probe_element_at`).
+- Replaced system-wide background AX hit-testing with external-process-only targeting via CoreGraphics window geometry (`AXUIElementCreateApplication`), preserving menu bar items, Dock bar targets, and Finder desktop icons while never touching GemDive's own `WKWebView` from a background thread.
+- Fixed a 1 FPS `observation_id` race in `request_step` that caused repeated `"Screen changed"` rejections when the live screen-sharing stream ticked forward during model round-trip time.
+
 ## [0.1.21]
 
 ### Persistent crash diagnostics and telemetry

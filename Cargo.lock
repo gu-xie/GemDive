@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "base64 0.22.1",
  "core-foundation",
@@ -1264,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-acp"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "serde",
  "serde_json",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-audio"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "aec3",
  "coreaudio-rs",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-capture"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "cc",
  "core-foundation",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-core"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "gemdive-executor",
  "rusqlite",
@@ -1314,11 +1314,11 @@ dependencies = [
 
 [[package]]
 name = "gemdive-executor"
-version = "0.1.21"
+version = "0.1.22"
 
 [[package]]
 name = "gemdive-gemini"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1333,7 +1333,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-input"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "block2",
  "core-foundation",
@@ -1346,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-mcp"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "gemdive-sim"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "futures-util",
  "gemdive-core",
