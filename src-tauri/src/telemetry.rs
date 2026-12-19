@@ -17,8 +17,9 @@ const MAX_EVENTS: usize = 150;
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 const MAX_EXPORT_EVENTS: usize = 500;
 const MAX_CRASH_LOG_TAIL_BYTES: usize = 16 * 1024;
-const MAX_IPS_READ_BYTES: u64 = 256 * 1024;
+const MAX_IPS_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_IPS_REPORTS: usize = 5;
+const MAX_IPS_FRAMES: usize = 30;
 
 const TELEMETRY_FILE: &str = "telemetry.jsonl";
 const TELEMETRY_PREV_FILE: &str = "telemetry.prev.jsonl";
@@ -142,6 +143,10 @@ pub struct IpsReportSummary {
     pub exception_type: Option<String>,
     pub signal: Option<String>,
     pub faulting_thread: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faulting_thread_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faulting_frames: Vec<String>,
     pub termination_reason: Option<String>,
     pub modified_ms: u64,
 }
@@ -785,6 +790,8 @@ fn parse_ips_report(path: &Path, file_name: &str, modified_ms: u64) -> IpsReport
         exception_type: None,
         signal: None,
         faulting_thread: None,
+        faulting_thread_name: None,
+        faulting_frames: Vec::new(),
         termination_reason: None,
         modified_ms,
     };
@@ -841,6 +848,56 @@ fn parse_ips_report(path: &Path, file_name: &str, modified_ms: u64) -> IpsReport
             .get("faultingThread")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
+        if let Some(ft_idx) = summary.faulting_thread {
+            if let Some(thread) = payload
+                .get("threads")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.get(ft_idx))
+            {
+                summary.faulting_thread_name = thread
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(scrub_text);
+                let images: Vec<&str> = payload
+                    .get("usedImages")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|img| img.get("name").and_then(|n| n.as_str()).unwrap_or("?"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(frames) = thread.get("frames").and_then(|v| v.as_array()) {
+                    summary.faulting_frames = frames
+                        .iter()
+                        .take(MAX_IPS_FRAMES)
+                        .enumerate()
+                        .map(|(idx, f)| {
+                            let img = f
+                                .get("imageIndex")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|i| images.get(i as usize).copied())
+                                .unwrap_or("?");
+                            let sym = f
+                                .get("symbol")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<no symbol>");
+                            let sym_loc = f
+                                .get("symbolLocation")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| format!(" +{n}"))
+                                .unwrap_or_default();
+                            let off = f
+                                .get("imageOffset")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| format!(" (off={n})"))
+                                .unwrap_or_default();
+                            scrub_text(&format!("#{idx:02} [{img}] {sym}{sym_loc}{off}"))
+                        })
+                        .collect();
+                }
+            }
+        }
         if let Some(term) = payload.get("termination") {
             summary.termination_reason = term
                 .get("indicator")
@@ -1021,7 +1078,7 @@ mod tests {
         fs::write(
             &ips_file,
             r#"{"app_name":"GemDive","timestamp":"2026-12-19 10:15:00.00 -0600","app_version":"0.1.20"}
-{"faultingThread":0,"exception":{"type":"EXC_BAD_ACCESS","signal":"SIGSEGV"},"termination":{"indicator":"Segmentation fault: 11"}}"#,
+{"faultingThread":0,"exception":{"type":"EXC_BAD_ACCESS","signal":"SIGSEGV"},"termination":{"indicator":"Segmentation fault: 11"},"usedImages":[{"name":"gemdive"}],"threads":[{"name":"tokio-rt-worker","frames":[{"imageIndex":0,"symbol":"gd_focus","symbolLocation":64,"imageOffset":9634072}]}]}"#,
         )
         .unwrap();
         fs::write(
@@ -1043,6 +1100,14 @@ mod tests {
             Some("SIGSEGV")
         );
         assert_eq!(status.recent_ips_reports[0].faulting_thread, Some(0));
+        assert_eq!(
+            status.recent_ips_reports[0].faulting_thread_name.as_deref(),
+            Some("tokio-rt-worker")
+        );
+        assert_eq!(
+            status.recent_ips_reports[0].faulting_frames,
+            vec!["#00 [gemdive] gd_focus +64 (off=9634072)".to_string()]
+        );
         let tail = status.crash_log_tail.as_deref().unwrap();
         assert!(!tail.contains("AIzaSyDummyKeyValue"));
         assert!(tail.contains("normal stack frame"));
@@ -1093,7 +1158,7 @@ mod tests {
         let dir = temp_dir("large-ips");
         let ips_dir = dir.join("DiagnosticReports");
         fs::create_dir_all(&ips_dir).unwrap();
-        let padding = " ".repeat(320 * 1024);
+        let padding = " ".repeat(2300 * 1024);
         // Include multi-byte UTF-8 glyphs right across the 512-byte fallback window boundary.
         let utf8_pad = "💎".repeat(140);
         let big_ips = format!(

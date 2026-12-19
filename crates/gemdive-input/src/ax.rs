@@ -393,7 +393,6 @@ mod macos {
     extern "C" {
         fn AXUIElementGetTypeID() -> CFTypeID;
         fn AXValueGetTypeID() -> CFTypeID;
-        fn AXUIElementCreateSystemWide() -> AXUIElementRef;
         fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
         fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
         fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> AXError;
@@ -483,42 +482,22 @@ mod macos {
 
     pub fn collect_controls(max_controls: usize) -> Vec<AxControl> {
         let mut out = Vec::new();
-        let sys = unsafe { AXUIElementCreateSystemWide() };
-        if sys.is_null() {
+        // Resolve the frontmost external normal app strictly via pure CoreGraphics
+        // window ordering — NEVER call AXUIElementCreateSystemWide() on a background
+        // thread, as macOS HIServices can synchronously dispatch into our own
+        // NSApplication/WKWebView and trap on main-thread assertions.
+        let windows = crate::desktop::list_visible_windows();
+        let Some(ext_pid) = super::pick_topmost_external_app_pid(&windows, std::process::id())
+        else {
+            return out;
+        };
+        let app = unsafe { AXUIElementCreateApplication(ext_pid) };
+        if app.is_null() || is_self_or_unknown_pid(app) {
+            if !app.is_null() {
+                unsafe { CFRelease(app as CFTypeRef) };
+            }
             return out;
         }
-        unsafe { AXUIElementSetMessagingTimeout(sys, 0.15) };
-        let focused_app = copy_attr(sys, "AXFocusedApplication");
-        unsafe { CFRelease(sys as CFTypeRef) };
-
-        let app: AXUIElementRef = match focused_app {
-            Some(a) if is_ax_element(a) && !is_self_or_unknown_pid(a as AXUIElementRef) => {
-                a as AXUIElementRef
-            }
-            other => {
-                // Focused app is GemDive itself (e.g. right after clicking Approve
-                // on the floating dock) or unavailable. NEVER walk our own WKWebView
-                // on a background thread; fall back to the topmost visible external
-                // normal app window instead.
-                if let Some(a) = other {
-                    unsafe { CFRelease(a) };
-                }
-                let windows = crate::desktop::list_visible_windows();
-                let Some(ext_pid) =
-                    super::pick_topmost_external_app_pid(&windows, std::process::id())
-                else {
-                    return out;
-                };
-                let ext_app = unsafe { AXUIElementCreateApplication(ext_pid) };
-                if ext_app.is_null() || is_self_or_unknown_pid(ext_app) {
-                    if !ext_app.is_null() {
-                        unsafe { CFRelease(ext_app as CFTypeRef) };
-                    }
-                    return out;
-                }
-                ext_app
-            }
-        };
 
         unsafe { AXUIElementSetMessagingTimeout(app, 0.15) };
         let Some(win) = copy_attr(app, "AXFocusedWindow")
