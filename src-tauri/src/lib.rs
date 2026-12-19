@@ -2291,7 +2291,7 @@ async fn check_for_update(
 }
 
 #[tauri::command]
-async fn install_update(app: AppHandle) -> Result<(), String> {
+async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let updater = app.updater().map_err(|e| e.to_string())?;
     let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
         return Err("GemDive is already up to date.".into());
@@ -2327,6 +2327,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
         )
         .await
         .map_err(|e| e.to_string())?;
+    state.telemetry.mark_clean_exit();
     app.restart();
 }
 
@@ -2855,6 +2856,15 @@ pub(crate) async fn run_hydrogen_plan(
                 live_bridge::step_result(rx, snap.epoch, id, Duration::from_secs(timeout)).await;
             if result["ok"] != true {
                 report.failed += 1;
+                // Only pause if the step timed out or left a zombie active step in the scheduler;
+                // clean recoverable ActionFailed steps keep the run armed.
+                let timed_out_or_stuck =
+                    result["timed_out"] == true || state.handle.snapshot().executing;
+                if timed_out_or_stuck && state.handle.latch().allows(snap.epoch) {
+                    state
+                        .handle
+                        .interrupt_now(InterruptReason::VerificationFailed);
+                }
                 return Ok(report);
             }
             report.acknowledged += 1;
@@ -4040,38 +4050,49 @@ fn setup_tray(
 }
 
 fn install_panic_hook() {
+    thread_local! {
+        static IN_PANIC_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let log_dir = PANIC_TELEMETRY
-            .get()
-            .and_then(|t| t.log_dir())
-            .unwrap_or_else(telemetry::default_app_log_dir);
-        let path = log_dir.join("crash.log");
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("<unnamed>");
-        let bt = std::backtrace::Backtrace::force_capture();
-        let summary = format!("thread={name}: {info}");
-        let flight_recorder = PANIC_TELEMETRY
-            .get()
-            .map(|t| t.format_panic_flight_recorder(&summary, 40));
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                file,
-                "\n=== PANIC at ms={} version={} thread={name} ===\n{info}\n{bt}",
-                now_ms(),
-                env!("CARGO_PKG_VERSION")
-            );
-            if let Some(fr) = flight_recorder {
-                let _ = write!(file, "{fr}");
+        let already_in_hook = IN_PANIC_HOOK.with(|flag| flag.replace(true));
+        if !already_in_hook {
+            let log_dir = PANIC_TELEMETRY
+                .get()
+                .and_then(|t| t.log_dir())
+                .unwrap_or_else(telemetry::default_app_log_dir);
+            let path = log_dir.join("crash.log");
+            let prev_path = log_dir.join("crash.prev.log");
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
+            telemetry::rotate_file_if_large(&path, &prev_path);
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("<unnamed>");
+            let scrubbed_info = telemetry::scrub_multiline(&info.to_string());
+            let scrubbed_bt =
+                telemetry::scrub_multiline(&std::backtrace::Backtrace::force_capture().to_string());
+            let summary = format!("thread={name}: {scrubbed_info}");
+            let flight_recorder = PANIC_TELEMETRY
+                .get()
+                .map(|t| t.try_capture_panic_flight_recorder(&summary, 40));
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    file,
+                    "\n=== PANIC at ms={} version={} thread={name} ===\n{scrubbed_info}\n{scrubbed_bt}",
+                    now_ms(),
+                    env!("CARGO_PKG_VERSION")
+                );
+                if let Some(fr) = flight_recorder {
+                    let _ = write!(file, "{fr}");
+                }
+            }
+            IN_PANIC_HOOK.with(|flag| flag.set(false));
         }
         prev(info);
     }));

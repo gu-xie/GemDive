@@ -39,11 +39,31 @@ fn scrub_text(text: &str) -> String {
     }
 }
 
-fn scrub_multiline(text: &str) -> String {
+pub(crate) fn scrub_multiline(text: &str) -> String {
     text.lines()
         .map(scrub_text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn redact_home_prefix(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() && raw.starts_with(&home) {
+            return format!("~{}", &raw[home.len()..]);
+        }
+    }
+    raw
+}
+
+/// Rotates `path` to `prev_path` once it reaches `MAX_LOG_BYTES` (512 KiB).
+pub(crate) fn rotate_file_if_large(path: &Path, prev_path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= MAX_LOG_BYTES {
+            let _ = fs::remove_file(prev_path);
+            let _ = fs::rename(path, prev_path);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,36 +354,85 @@ impl TelemetryLog {
             .collect()
     }
 
-    /// Formats the recent telemetry tail for appending into `crash.log` from
-    /// the panic hook and persists a `"crash"` record to `telemetry.jsonl`.
-    pub fn format_panic_flight_recorder(&self, summary: &str, limit: usize) -> String {
-        self.record(
-            "crash",
-            "Rust panic captured",
-            None,
-            false,
-            Some(scrub_text(summary)),
-        );
-        let events = self.recent_sanitized(limit);
+    /// Panic-safe, non-blocking flight recorder capture for the global panic
+    /// hook. Never blocks on `Mutex::lock()` (uses `try_lock()` and skips
+    /// gracefully on `WouldBlock`) so a panic on a thread holding a telemetry
+    /// mutex can never deadlock the crashing process.
+    pub fn try_capture_panic_flight_recorder(&self, summary: &str, limit: usize) -> String {
+        let ev = TelemetryEvent {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed) + 1,
+            timestamp_ms: now_ms(),
+            category: "crash".into(),
+            label: "Rust panic captured".into(),
+            duration_ms: None,
+            ok: false,
+            detail: Some(scrub_text(summary)),
+        };
+
+        let events: Option<Vec<TelemetryEvent>> = match self.events.try_lock() {
+            Ok(mut guard) => {
+                if guard.len() >= MAX_EVENTS {
+                    guard.pop_front();
+                }
+                guard.push_back(ev.clone());
+                let skip = guard.len().saturating_sub(limit);
+                Some(guard.iter().skip(skip).map(TelemetryEvent::sanitized).collect())
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let mut guard = p.into_inner();
+                if guard.len() >= MAX_EVENTS {
+                    guard.pop_front();
+                }
+                guard.push_back(ev.clone());
+                let skip = guard.len().saturating_sub(limit);
+                Some(guard.iter().skip(skip).map(TelemetryEvent::sanitized).collect())
+            }
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+
+        // Best-effort non-blocking disk append to telemetry.jsonl.
+        if let Some(storage) = &self.storage {
+            if storage.persist_enabled.load(Ordering::Acquire) {
+                let lock_res = match storage.write_lock.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                };
+                if let Some(_guard) = lock_res {
+                    if let Ok(line) = serde_json::to_string(&ev.sanitized()) {
+                        let path = storage.dir.join(TELEMETRY_FILE);
+                        rotate_file_if_large(&path, &storage.dir.join(TELEMETRY_PREV_FILE));
+                        if let Ok(mut file) =
+                            OpenOptions::new().create(true).append(true).open(&path)
+                        {
+                            let _ = writeln!(file, "{line}");
+                        }
+                    }
+                }
+            }
+        }
+
         let mut out = String::from("--- Recent Telemetry Flight Recorder ---\n");
-        if events.is_empty() {
-            out.push_str("(no telemetry events recorded)\n");
-        } else {
-            for ev in events {
-                let dur = ev
-                    .duration_ms
-                    .map(|d| format!("{d}ms"))
-                    .unwrap_or_else(|| "-".into());
-                let status = if ev.ok { "ok" } else { "ERR" };
-                let det = ev
-                    .detail
-                    .as_deref()
-                    .map(|d| format!(" | {d}"))
-                    .unwrap_or_default();
-                out.push_str(&format!(
-                    "[{}] #{} {} [{}] ({}) {}{}\n",
-                    ev.timestamp_ms, ev.id, ev.category, status, dur, ev.label, det
-                ));
+        match events {
+            None => out.push_str("(telemetry buffer locked during panic)\n"),
+            Some(list) if list.is_empty() => out.push_str("(no telemetry events recorded)\n"),
+            Some(list) => {
+                for ev in list {
+                    let dur = ev
+                        .duration_ms
+                        .map(|d| format!("{d}ms"))
+                        .unwrap_or_else(|| "-".into());
+                    let status = if ev.ok { "ok" } else { "ERR" };
+                    let det = ev
+                        .detail
+                        .as_deref()
+                        .map(|d| format!(" | {d}"))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "[{}] #{} {} [{}] ({}) {}{}\n",
+                        ev.timestamp_ms, ev.id, ev.category, status, dur, ev.label, det
+                    ));
+                }
             }
         }
         out
@@ -382,13 +451,7 @@ impl TelemetryLog {
         };
         let _guard = storage.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = storage.dir.join(TELEMETRY_FILE);
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.len() >= MAX_LOG_BYTES {
-                let prev = storage.dir.join(TELEMETRY_PREV_FILE);
-                let _ = fs::remove_file(&prev);
-                let _ = fs::rename(&path, &prev);
-            }
-        }
+        rotate_file_if_large(&path, &storage.dir.join(TELEMETRY_PREV_FILE));
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(file, "{line}");
         }
@@ -501,14 +564,26 @@ impl TelemetryLog {
             .map_err(|e| format!("Failed to create diagnostics export folder: {e}"))?;
 
         let disk_events = load_events_from_dir(&dir, MAX_EXPORT_EVENTS);
-        let events: Vec<TelemetryEvent> = if !disk_events.is_empty() {
-            disk_events
-                .into_iter()
-                .map(|ev| ev.sanitized())
-                .collect()
-        } else {
-            self.recent_sanitized(MAX_EXPORT_EVENTS)
-        };
+        let mem_events = self.recent_sanitized(MAX_EXPORT_EVENTS);
+        // Merge disk history with live in-memory events (crucial when
+        // persist_telemetry is toggled off so current-session events are never lost).
+        let mut merged: Vec<TelemetryEvent> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        for ev in disk_events.into_iter().map(|e| e.sanitized()) {
+            if seen_ids.insert((ev.id, ev.timestamp_ms)) {
+                merged.push(ev);
+            }
+        }
+        for ev in mem_events {
+            if seen_ids.insert((ev.id, ev.timestamp_ms)) {
+                merged.push(ev);
+            }
+        }
+        if merged.len() > MAX_EXPORT_EVENTS {
+            let drain = merged.len() - MAX_EXPORT_EVENTS;
+            merged.drain(0..drain);
+        }
+        let events = merged;
 
         let crash_log_tail = read_file_tail_scrubbed(&dir.join(CRASH_LOG_FILE), MAX_CRASH_LOG_TAIL_BYTES);
         let recent_ips = scan_ips_reports_in_dirs(ips_dirs, MAX_IPS_REPORTS);
@@ -649,10 +724,50 @@ pub fn scan_ips_reports_in_dirs(dirs: &[PathBuf], max_reports: usize) -> Vec<Ips
     found
 }
 
+fn extract_json_str_field(haystack: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = haystack.find(&needle)?;
+    let rest = &haystack[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let inner = &after_colon[1..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn extract_json_usize_field(haystack: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let pos = haystack.find(&needle)?;
+    let rest = &haystack[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let digits: String = after_colon
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<usize>().ok()
+}
+
 fn parse_ips_report(path: &Path, file_name: &str, modified_ms: u64) -> IpsReportSummary {
     let mut summary = IpsReportSummary {
         file_name: file_name.to_string(),
-        path: path.display().to_string(),
+        path: redact_home_prefix(path),
         timestamp: None,
         app_version: None,
         exception_type: None,
@@ -661,11 +776,29 @@ fn parse_ips_report(path: &Path, file_name: &str, modified_ms: u64) -> IpsReport
         termination_reason: None,
         modified_ms,
     };
-    let Ok(file) = File::open(path) else {
+    let Ok(mut file) = File::open(path) else {
         return summary;
     };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut content = String::new();
-    let _ = file.take(MAX_IPS_READ_BYTES).read_to_string(&mut content);
+    let mut tail_snippet = String::new();
+    if file_len <= MAX_IPS_READ_BYTES {
+        let _ = file.read_to_string(&mut content);
+    } else {
+        // Large macOS .ips reports (>256 KiB) often place exception/termination
+        // metadata at the head or tail. Read bounded 128 KiB head + 128 KiB tail.
+        let half = MAX_IPS_READ_BYTES / 2;
+        let mut head_buf = Vec::new();
+        let _ = (&mut file).take(half).read_to_end(&mut head_buf);
+        content = String::from_utf8_lossy(&head_buf).into_owned();
+        use std::io::{Seek, SeekFrom};
+        if file.seek(SeekFrom::End(-(half as i64))).is_ok() {
+            let mut tail_buf = Vec::new();
+            let _ = file.take(half).read_to_end(&mut tail_buf);
+            tail_snippet = String::from_utf8_lossy(&tail_buf).into_owned();
+        }
+    }
+
     let mut lines = content.splitn(2, '\n');
     let first_line = lines.next().unwrap_or_default().trim();
     let rest = lines.next().unwrap_or_default().trim();
@@ -710,7 +843,30 @@ fn parse_ips_report(path: &Path, file_name: &str, modified_ms: u64) -> IpsReport
                 });
         }
     } else {
-        // Best-effort fallback for truncated .ips or plain-text .crash reports.
+        // Fallback for large (>256 KiB) truncated JSON .ips reports AND legacy .crash files.
+        for chunk in [rest, tail_snippet.as_str()] {
+            if chunk.is_empty() {
+                continue;
+            }
+            if summary.faulting_thread.is_none() {
+                summary.faulting_thread = extract_json_usize_field(chunk, "faultingThread");
+            }
+            if let Some(exc_pos) = chunk.find("\"exception\"") {
+                let exc_slice = &chunk[exc_pos..chunk.len().min(exc_pos + 512)];
+                if summary.exception_type.is_none() {
+                    summary.exception_type = extract_json_str_field(exc_slice, "type");
+                }
+                if summary.signal.is_none() {
+                    summary.signal = extract_json_str_field(exc_slice, "signal");
+                }
+            }
+            if let Some(term_pos) = chunk.find("\"termination\"") {
+                let term_slice = &chunk[term_pos..chunk.len().min(term_pos + 512)];
+                if summary.termination_reason.is_none() {
+                    summary.termination_reason = extract_json_str_field(term_slice, "indicator");
+                }
+            }
+        }
         for line in content.lines().take(64) {
             let trimmed = line.trim();
             if summary.exception_type.is_none() {
@@ -894,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn panic_flight_recorder_formats_recent_events_without_secrets() {
+    fn panic_flight_recorder_is_nonblocking_when_locked_and_scrubs_secrets() {
         let dir = temp_dir("panic-fr");
         let log = TelemetryLog::with_storage(dir.clone(), "0.1.21", true);
         log.record("hotkey", "Pressed Control+Space", Some(0), true, None);
@@ -905,11 +1061,48 @@ mod tests {
             false,
             Some("ghp_1234567890abcdefghijklmnopqrstuvwxyz1234".into()),
         );
-        let dump = log.format_panic_flight_recorder("panic in worker", 10);
+        let dump = log.try_capture_panic_flight_recorder("panic in worker", 10);
         assert!(dump.contains("Pressed Control+Space"));
         assert!(dump.contains("Rust panic captured"));
         assert!(!dump.contains("ghp_1234567890"));
         assert!(dump.contains("[redacted]"));
+
+        // Holding the events mutex simulates a panic inside a critical section:
+        // try_capture_panic_flight_recorder must NOT deadlock.
+        let _held = log.events.lock().unwrap();
+        let nonblocking = log.try_capture_panic_flight_recorder("nested panic", 10);
+        assert!(nonblocking.contains("telemetry buffer locked during panic"));
+        drop(_held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_large_ips_over_256k_and_merges_in_memory_events_when_persistence_off() {
+        let dir = temp_dir("large-ips");
+        let ips_dir = dir.join("DiagnosticReports");
+        fs::create_dir_all(&ips_dir).unwrap();
+        let padding = " ".repeat(320 * 1024);
+        let big_ips = format!(
+            "{{\"app_name\":\"GemDive\",\"timestamp\":\"2026-12-19 10:20:00\",\"app_version\":\"0.1.20\"}}\n{{\"faultingThread\":2,\"exception\":{{\"type\":\"EXC_CRASH\",\"signal\":\"SIGABRT\"}},\"threads\":[{padding}],\"termination\":{{\"indicator\":\"Abort trap: 6\"}}}}"
+        );
+        fs::write(ips_dir.join("GemDive-large.ips"), big_ips).unwrap();
+
+        let log = TelemetryLog::with_storage(dir.clone(), "0.1.21", true);
+        log.record("dispatch", "Disk event", Some(10), true, None);
+        // Disable persistence, then record an in-memory event.
+        log.set_persist_enabled(false);
+        log.record("dispatch", "Memory-only event", Some(15), true, None);
+
+        let exported = log
+            .export_diagnostics_bundle_with_ips_dirs("0.1.21", std::slice::from_ref(&ips_dir))
+            .unwrap();
+        let bundle = fs::read_to_string(&exported.path).unwrap();
+        assert!(bundle.contains("Disk event"));
+        assert!(bundle.contains("Memory-only event"));
+        assert!(bundle.contains("EXC_CRASH"));
+        assert!(bundle.contains("SIGABRT"));
+        assert!(bundle.contains("Abort trap: 6"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

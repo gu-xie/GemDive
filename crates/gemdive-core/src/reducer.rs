@@ -265,6 +265,7 @@ impl TaskEngine {
         TaskSnapshot {
             acknowledged: self.scheduler.acknowledgements(),
             failed_steps: self.scheduler.refused(),
+            cancelled_steps: self.scheduler.cancelled(),
             last_step_error: self.last_step_error.clone(),
             executing: self.scheduler.busy(),
             mode: self.mode,
@@ -602,10 +603,14 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                     },
                 ) {
                     engine.scheduler.record(&id, Status::Refused);
+                    engine.last_step_error =
+                        Some("Action queue is full; wait for active steps to finish".into());
+                    cmds.push(Command::PublishSnapshot);
                 }
                 return cmds;
             }
             engine.seen_step_ids.insert(proposal.step_id.clone());
+            engine.last_step_error = None;
 
             if proposal.effect.requires_consent() {
                 engine.scheduler.record(&proposal.step_id, Status::Consent);
@@ -754,6 +759,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             }
 
             // Reopen the gate strictly for the approved epoch before dispatching.
+            engine.last_step_error = None;
             engine.gate_open = true;
             cmds.push(Command::OpenInputGate {
                 epoch: req.proposal.epoch,
@@ -1914,6 +1920,7 @@ mod tests {
         assert_eq!(e.scheduler.pending_len(), 0);
         let snap = e.snapshot();
         assert!(snap.failed_steps.contains(&"s-1".to_string()));
+        assert!(snap.cancelled_steps.contains(&"s-2".to_string()));
         assert_eq!(
             snap.last_step_error.as_deref(),
             Some("Target shifted while page loaded")

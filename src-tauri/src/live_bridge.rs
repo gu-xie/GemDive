@@ -1368,22 +1368,48 @@ impl LiveRuntime {
                                             };
 
                                             // 1. Multimodal Decision 2 pre-check BEFORE closing the gate:
-                                            // if the screen shows the task is NOT done yet, keep the task
-                                            // Running (no pause!) and return guidance + a fresh frame so
-                                            // the model can trigger subsequent actions to completion.
-                                            let pre_obs = crate::observations::settled(display, "pre-finish".into()).await;
+                                            // enforce strict privacy/TOCTOU checks before capturing AND before
+                                            // uploading so Talk/Standby/SecureInput/pause never leak a frame.
+                                            let pre_allowed = || {
+                                                let cur = h.snapshot();
+                                                !cancel.is_cancelled()
+                                                    && rt.active_display_option() == display
+                                                    && cur.epoch == epoch
+                                                    && !cur.standby
+                                                    && cur.mode == Mode::Do
+                                                    && cur.phase == TaskPhase::Running
+                                                    && cur.gate_open
+                                                    && cur.pending_consent.is_none()
+                                                    && cur.permissions.screen_recording
+                                                    && !gemdive_input::is_secure_event_input_enabled()
+                                            };
+                                            let pre_obs = if pre_allowed() {
+                                                crate::observations::settled(display, "pre-finish".into()).await
+                                            } else {
+                                                None
+                                            };
                                             let pre_jpeg = match &pre_obs {
-                                                Some(o) => {
+                                                Some(o) if pre_allowed() => {
                                                     let f = Arc::clone(&o.frame);
                                                     tokio::task::spawn_blocking(move || f.encode_live_jpeg())
                                                         .await
                                                         .ok()
                                                         .and_then(Result::ok)
                                                 }
-                                                None => None,
+                                                _ => None,
                                             };
                                             if let (Some(obs), Some(jpeg)) = (pre_obs, pre_jpeg) {
-                                                if cancel.is_cancelled() {
+                                                if !pre_allowed() {
+                                                    if !cancel.is_cancelled() {
+                                                        let _ = session
+                                                            .send(LiveOutbound::ToolResult {
+                                                                call_id,
+                                                                name,
+                                                                is_error: true,
+                                                                output: json!({"verified": false, "error": "Task state or privacy mode changed during verification"}),
+                                                            })
+                                                            .await;
+                                                    }
                                                     return;
                                                 }
                                                 if let Ok(pre) = gemdive_gemini::decision::verify_and_drive_task(
@@ -1396,6 +1422,28 @@ impl LiveRuntime {
                                                 )
                                                 .await
                                                 {
+                                                    if cancel.is_cancelled() {
+                                                        return;
+                                                    }
+                                                    let _ = rt.memory.record_usage(&UsageEntry {
+                                                        request_id: format!("d2pf-{}", now_ms()),
+                                                        model: gemdive_gemini::MODEL_DECISION_2.into(),
+                                                        duplex_seconds: 0,
+                                                        input_tokens: pre.usage.input_tokens,
+                                                        output_tokens: pre.usage.output_tokens,
+                                                        recorded_at_ms: now_ms(),
+                                                    });
+                                                    if !pre_allowed() {
+                                                        let _ = session
+                                                            .send(LiveOutbound::ToolResult {
+                                                                call_id,
+                                                                name,
+                                                                is_error: true,
+                                                                output: json!({"verified": false, "error": "Task state changed before verification completed"}),
+                                                            })
+                                                            .await;
+                                                        return;
+                                                    }
                                                     if pre.done_prob < 0.80 || pre.blocked_prob >= 0.50 {
                                                         rt.share_frame(&session, &h, &cancel, obs.frame, (*jpeg).clone()).await;
                                                         rt.telemetry.record(
@@ -1425,12 +1473,33 @@ impl LiveRuntime {
                                                 }
                                             }
 
-                                            // 2. Task looks complete — close input gate (invariant 12) and
-                                            // perform final read-only multimodal confirmation before TaskCompleted.
+                                            // 2. Task looks complete — re-read latest snapshot so `completed_steps`
+                                            // is fresh, close input gate (invariant 12), and perform final read-only
+                                            // multimodal confirmation before TaskCompleted.
+                                            let pre_verify = h.snapshot();
+                                            if cancel.is_cancelled()
+                                                || pre_verify.epoch != epoch
+                                                || pre_verify.phase != TaskPhase::Running
+                                                || !pre_verify.gate_open
+                                                || pre_verify.executing
+                                                || pre_verify.pending_consent.is_some()
+                                            {
+                                                if !cancel.is_cancelled() {
+                                                    let _ = session
+                                                        .send(LiveOutbound::ToolResult {
+                                                            call_id,
+                                                            name,
+                                                            is_error: true,
+                                                            output: json!({"verified": false, "error": "Task state changed or another step is executing"}),
+                                                        })
+                                                        .await;
+                                                }
+                                                return;
+                                            }
                                             let mut rx = h.subscribe();
                                             h.send(Event::BeginVerification {
                                                 epoch,
-                                                completed: s.completed_steps,
+                                                completed: pre_verify.completed_steps,
                                             });
                                             let check = async {
                                                 let closed = rx
@@ -2437,7 +2506,10 @@ pub(crate) async fn step_result(
     let waited = tokio::time::timeout(
         timeout,
         snapshots.wait_for(|s| {
-            (s.epoch == epoch && (s.acknowledged.contains(&step_id) || s.failed_steps.contains(&step_id)))
+            (s.epoch == epoch
+                && (s.acknowledged.contains(&step_id)
+                    || s.failed_steps.contains(&step_id)
+                    || s.cancelled_steps.contains(&step_id)))
                 || s.standby
                 || s.epoch != epoch
                 || (!s.gate_open && s.pending_consent.is_none())
@@ -2455,11 +2527,18 @@ pub(crate) async fn step_result(
             "silent": true,
             "completed_steps": s.completed_steps,
         }),
-        Ok(Ok(s)) if s.epoch == epoch && s.failed_steps.contains(&step_id) => {
-            let detail = s
-                .last_step_error
-                .clone()
-                .unwrap_or_else(|| "Action pre-check failed; retry with the latest screen".into());
+        Ok(Ok(s))
+            if s.epoch == epoch
+                && (s.failed_steps.contains(&step_id) || s.cancelled_steps.contains(&step_id)) =>
+        {
+            let detail = s.last_step_error.clone().unwrap_or_else(|| {
+                if s.cancelled_steps.contains(&step_id) {
+                    "Step cancelled after an earlier step failed; retry with the latest screen"
+                        .into()
+                } else {
+                    "Action pre-check failed; retry with the latest screen".into()
+                }
+            });
             json!({
                 "ok": false,
                 "recoverable": s.gate_open && s.phase == TaskPhase::Running,
@@ -2483,7 +2562,7 @@ pub(crate) async fn step_result(
             })
         }
         Ok(Err(_)) => json!({ "ok": false, "recoverable": false, "error": "Task controller closed" }),
-        Err(_) => json!({ "ok": false, "recoverable": true, "error": "Step timed out waiting for verification" }),
+        Err(_) => json!({ "ok": false, "recoverable": false, "timed_out": true, "error": "Step timed out waiting for verification" }),
     }
 }
 
@@ -2498,7 +2577,9 @@ pub(crate) async fn batch_result(
         snapshots.wait_for(|s| {
             (s.epoch == epoch
                 && (step_ids.iter().all(|id| s.acknowledged.contains(id))
-                    || step_ids.iter().any(|id| s.failed_steps.contains(id))))
+                    || step_ids
+                        .iter()
+                        .any(|id| s.failed_steps.contains(id) || s.cancelled_steps.contains(id))))
                 || s.standby
                 || s.epoch != epoch
                 || (!s.gate_open && s.pending_consent.is_none())
@@ -2520,7 +2601,12 @@ pub(crate) async fn batch_result(
                 "completed_steps": s.completed_steps,
             })
         }
-        Ok(Ok(s)) if s.epoch == epoch && step_ids.iter().any(|id| s.failed_steps.contains(id)) => {
+        Ok(Ok(s))
+            if s.epoch == epoch
+                && step_ids
+                    .iter()
+                    .any(|id| s.failed_steps.contains(id) || s.cancelled_steps.contains(id)) =>
+        {
             let done_count = step_ids
                 .iter()
                 .filter(|id| s.acknowledged.contains(id))
@@ -2559,7 +2645,7 @@ pub(crate) async fn batch_result(
             })
         }
         Ok(Err(_)) => json!({ "ok": false, "recoverable": false, "error": "Task controller closed" }),
-        Err(_) => json!({ "ok": false, "recoverable": true, "error": "Batch timed out waiting for verification" }),
+        Err(_) => json!({ "ok": false, "recoverable": false, "timed_out": true, "error": "Batch timed out waiting for verification" }),
     }
 }
 
@@ -4215,10 +4301,17 @@ mod tests {
             vec!["s-ok".into(), "s-fail".into(), "s-tail".into()],
             Duration::from_secs(2),
         ));
+        let tail_waiter = tokio::spawn(step_result(
+            rx.clone(),
+            5,
+            "s-tail".into(),
+            Duration::from_secs(2),
+        ));
         tokio::task::yield_now().await;
 
         snap.acknowledged.push("s-ok".into());
         snap.failed_steps.push("s-fail".into());
+        snap.cancelled_steps.push("s-tail".into());
         snap.last_step_error = Some("Chrome focus shifted while loading".into());
         tx.send(snap).unwrap();
 
@@ -4227,6 +4320,10 @@ mod tests {
         assert_eq!(s_res["recoverable"], true);
         assert_eq!(s_res["gate_open"], true);
         assert!(s_res["error"].as_str().unwrap().contains("Chrome focus"));
+
+        let tail_res = tail_waiter.await.unwrap();
+        assert_eq!(tail_res["ok"], false);
+        assert_eq!(tail_res["recoverable"], true);
 
         let b_res = batch_waiter.await.unwrap();
         assert_eq!(b_res["ok"], false);

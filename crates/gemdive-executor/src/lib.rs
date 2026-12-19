@@ -106,6 +106,13 @@ impl<T> Scheduler<T> {
             .map(|(id, _)| id.clone())
             .collect()
     }
+    pub fn cancelled(&self) -> Vec<String> {
+        self.history
+            .iter()
+            .filter(|(_, s)| *s == Status::Cancelled)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
     pub fn history(&self) -> impl Iterator<Item = &(String, Status)> {
         self.history.iter()
     }
