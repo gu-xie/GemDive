@@ -2,6 +2,13 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.24]
+
+### Cleaner overlay UX, faster web navigation, and snappy keyboard gameplay
+- Hid `#1..#N` blue Set-of-Mark element highlight boxes from the user-facing overlay while keeping semantic `list_ui_elements` + `click_element` targeting active in the background, and fixed explicit `preview_target` labels so they anchor directly on the highlighted subject.
+- Cut web navigation stalls by steering Gemini Live to open destination URLs directly (`open_url`), deduplicating local voice `OpenApp` commands against Live's `open_app` tool, instructing Hydrogen never to emit non-actionable `screenshot` actions, and fast-handing off `run_goal` on planner no-ops.
+- Sped up rapid keyboard actions and games like 2048 by awaiting fresh post-move ScreenCaptureKit frames before `ActionVerified`, returning the latest `observation_id` directly in step/batch/approval tool results, exempting non-consent coordinate-less actions from expired `observation_id` rejections (while keeping fail-closed classification and strict pinning on pointer and consent-gated steps), exposing full step properties in `execute_batch`, and preventing premature mid-game `finish_task` calls.
+
 ## [0.1.23]
 
 ### Complete elimination of background system-wide AX crashes and richer diagnostics
