@@ -2,6 +2,13 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.18]
+
+### Deterministic simulation and closed-loop verification
+- Added seeded Deterministic Simulation Testing (DST) in `gemdive-core` (`arena -- --dst`) checking 12 safety invariants across randomized fault-injected transitions, single-writer serialization, `StopLatch` interrupts, permission loss, consent rules, and session scope limits.
+- Added the cross-platform `gemdive-sim` harness wiring the real `LiveSession` WebSocket client (`LiveSession::attach_socket`), `TaskController`, `StopLatch`, and guard checks to an in-process mock Gemini Live server and virtual desktop.
+- Added an automated headless browser E2E suite (`npm --prefix ui run test:e2e`) covering the production Vite UI (`dock.html`, `overlay.html`, `consent.html`) and Speed Grid (`docs/arena.html`) with optional MP4 video recording (`test:e2e:record`), and enabled DST + E2E checks in CI.
+
 ## [0.1.17]
 
 ### Desktop control

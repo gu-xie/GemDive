@@ -624,7 +624,7 @@ impl SimRuntime {
             "overlay_capture_rect" => {
                 json!([0.0, 0.0, VIRTUAL_DISPLAY_WIDTH, VIRTUAL_DISPLAY_HEIGHT])
             }
-            "get_app_version" => json!("0.1.17-sim"),
+            "get_app_version" => json!(concat!(env!("CARGO_PKG_VERSION"), "-sim")),
             "has_api_key" => json!(true),
             "set_dock_size" | "set_tray_height" | "set_dock_pinned" | "dismiss_dock"
             | "refresh_permissions" | "open_settings" | "open_onboarding" => Value::Null,
