@@ -1,3 +1,4 @@
+mod targeting;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -55,6 +56,10 @@ fn live_owns(owner: &OnceLock<Executor>) -> bool {
 enum VoiceTurn {
     #[default]
     General,
+    Click,
+    Button(String),
+    Navigation,
+    Back,
     Local,
     Preview,
     Image {
@@ -65,6 +70,14 @@ enum VoiceTurn {
 impl VoiceTurn {
     fn next(&self, text: &str) -> Self {
         let lower = text.trim().to_lowercase();
+        if matches!(self, Self::Image { .. })
+            && matches!(
+                lower.trim_end_matches(['.', '!', '?']),
+                "click it" | "open it" | "click on it" | "open it again" | "click that"
+            )
+        {
+            return Self::Image { scroll: false };
+        }
         // A selection inside an image has no actionable control. Point at
         // the subject until the user explicitly asks for a click.
         if matches!(self, Self::Image { .. })
@@ -102,11 +115,61 @@ impl VoiceTurn {
             .any(|w| matches!(*w, "image" | "picture" | "painting" | "photo" | "artwork"))
             && words
                 .iter()
-                .any(|w| matches!(*w, "click" | "tap" | "select" | "no"))
+                .any(|w| matches!(*w, "click" | "tap" | "open" | "select" | "no"))
         {
             return Self::Image {
                 scroll: words.contains(&"scroll"),
             };
+        }
+        if words.ends_with(&["go", "back"]) || words == ["back"] {
+            if let Some(LocalCommand::Action {
+                action: ActionKind::KeyChord { key, .. },
+                ..
+            }) = gemdive_core::parse_local_command(text)
+            {
+                if key == "[" {
+                    return Self::Back;
+                }
+            }
+        }
+        // Keep explicit sequences on the planner. Single gestures never
+        // race the goal loop, even if described with a long sentence.
+        if !words
+            .iter()
+            .any(|w| matches!(*w, "and" | "then" | "after" | "before"))
+        {
+            let command = lower.trim_matches(|c: char| !c.is_alphanumeric());
+            let command = command.strip_prefix("please ").unwrap_or(command);
+            if ["go to ", "navigate to ", "take me to "]
+                .iter()
+                .any(|prefix| command.starts_with(prefix))
+            {
+                return Self::Navigation;
+            }
+            if matches!(
+                command,
+                "start a new game"
+                    | "start new game"
+                    | "new game"
+                    | "click new game"
+                    | "click on new game"
+                    | "click the new game"
+            ) {
+                return Self::Button("new game".into());
+            }
+            if words.contains(&"click")
+                && !words
+                    .iter()
+                    .any(|w| matches!(*w, "double" | "twice" | "scroll"))
+                && !lower.contains("right click")
+            {
+                if command.ends_with(" button") {
+                    if let Some(label) = gemdive_input::extract_target_label(command) {
+                        return Self::Button(label);
+                    }
+                }
+                return Self::Click;
+            }
         }
         Self::General
     }
@@ -122,7 +185,7 @@ impl VoiceTurn {
                 json!({"ok":false,"error":"Highlight with preview_target only. Do not click."}),
             ),
             Self::Image { .. } if !matches!(name, "request_step" | "propose_task") => Some(
-                json!({"ok":false,"error":"Use inspect on the image, then request_step at its center. Scroll separately if requested."}),
+                json!({"ok":false,"error":"Use request_step at the image center. Inspect if needed. Scroll separately if requested."}),
             ),
             _ => None,
         }
@@ -154,12 +217,14 @@ struct Inspection {
 }
 
 impl Inspection {
+    fn bounds(&self, id: &str) -> Option<Rect> {
+        let guard = self.target.lock().ok()?;
+        let (key, rect) = guard.as_ref()?;
+        (key == id).then_some(*rect)
+    }
+
     fn covers(&self, id: &str, at: Point) -> bool {
-        self.target.lock().is_ok_and(|guard| {
-            guard
-                .as_ref()
-                .is_some_and(|(key, bounds)| key == id && bounds.contains(at))
-        })
+        self.bounds(id).is_some_and(|r| r.contains(at))
     }
 }
 
@@ -1139,6 +1204,7 @@ impl LiveRuntime {
             let mut raw_event_count: usize = 0;
             let mut voice_target = None;
             let mut turn = VoiceTurn::General;
+            let mut progress = targeting::Progress::default();
             let mut inspection = Arc::new(Inspection::default());
             let mut last_scroll = None;
             let speech_generation = runtime.input_generation.clone();
@@ -1221,6 +1287,7 @@ impl LiveRuntime {
                                     owner = Arc::new(OnceLock::new());
                                     runtime.recent_local_actions.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                     turn = turn.next(&text);
+                                    progress = targeting::Progress::default();
                                     inspection = Arc::new(Inspection::default());
                                     let previous_scroll = last_scroll.take();
                                     runtime.telemetry.mark_turn_start();
@@ -1249,7 +1316,7 @@ impl LiveRuntime {
                                                 break;
                                             }
                                         }
-                                        Some(LocalCommand::OpenApp(app_name)) => {
+                                        Some(LocalCommand::OpenApp(app_name)) if turn == VoiceTurn::General => {
                                             let app_turn = owner.clone();
                                             record_local_action(
                                                 &runtime.recent_local_actions,
@@ -1448,11 +1515,13 @@ impl LiveRuntime {
                                     if let Some(route) = pending_route_cmd.take() { route.abort(); }
                                     runtime.recent_local_actions.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                     turn = turn.next(&text);
+                                    progress = targeting::Progress::default();
                                     owner = Arc::new(OnceLock::new());
                                     inspection = Arc::new(Inspection::default());
                                     last_scroll = None;
                                 }
-                                let outcome = if let Some(output) = turn.guard(&name) {
+                                let outcome = if let Some(output) = progress.guard(&turn, &name, &arguments)
+                                    .or_else(|| turn.guard(&name)) {
                                     immediate(output)
                                 } else if is_execution_tool(&name) && !live_owns(&owner) {
                                     immediate(json!({"ok":true,"silent":true,"deduplicated":true,
@@ -1473,6 +1542,14 @@ impl LiveRuntime {
                                         &arguments,
                                     )
                                 };
+                                match &outcome {
+                                    ToolOutcome::WaitStep { .. } => progress.submitted(&name, &arguments),
+                                    ToolOutcome::Inspect(_) => progress.inspected(),
+                                    ToolOutcome::Immediate { output, .. }
+                                        if matches!(name.as_str(), "inspect" | "click_element" | "request_step")
+                                            && output.get("error").is_some() => progress.rejected(),
+                                    _ => {}
+                                }
                                 match outcome {
                                     ToolOutcome::Finish => {
                                         let generation = speech_generation.clone();
@@ -1792,7 +1869,7 @@ impl LiveRuntime {
                                                         call_id,
                                                         name,
                                                         is_error: !sent,
-                                                        output: json!({"ok":sent,"region":region,"read_only":true,"observation_id":inspected_id}),
+                                                        output: json!({"ok":sent,"region":region,"read_only":true,"observation_id":inspected_id,"instruction":"This is a detail crop. Use full-display coordinates for actions, or explicitly set coordinate_space to inspection for points within this crop."}),
                                                     })
                                                     .await;
                                             }
@@ -2393,7 +2470,7 @@ impl LiveRuntime {
                                             format!("Tool: {name}"),
                                             Some(dur),
                                             !is_error,
-                                            err.or(detail),
+                                            err.or(detail).or_else(|| (output["deduplicated"] == true).then(|| "suppressed duplicate".to_owned())),
                                         );
                                         runtime.emit_telemetry();
                                         // Use async send in a spawned task so a busy outbound channel
@@ -2909,7 +2986,9 @@ fn extract_point(v: &Value, nested_key: &str, crop: Option<Rect>) -> Option<Poin
     let container = v.get(nested_key).filter(|o| o.is_object()).unwrap_or(v);
     let x = container.get("x").and_then(Value::as_f64)?;
     let y = container.get("y").and_then(Value::as_f64)?;
-    if !x.is_finite() || !y.is_finite() {
+    if !x.is_finite() || !y.is_finite()
+        || (crop.is_some() && (!(0.0..=1000.0).contains(&x) || !(0.0..=1000.0).contains(&y)))
+    {
         return None;
     }
     Some(map_normalized_point(x, y, crop))
@@ -3050,6 +3129,11 @@ fn handle_tool_call(
         0 => None,
         id => Some(id),
     };
+    // A named button is resolved from the current AX tree, never from
+    // a predicted pixel in the browser toolbar or a cached element index.
+    let name = if matches!(turn, VoiceTurn::Button(_)) && name == "request_step" {
+        "click_element"
+    } else { name };
     match name {
         "finish_task" if snap.gate_open && !snap.executing && snap.active_brief.is_some() => {
             ToolOutcome::Finish
@@ -3067,19 +3151,11 @@ fn handle_tool_call(
             let Ok(r) = serde_json::from_value::<Rect>(args.clone()) else {
                 return immediate(json!({"ok":false}));
             };
-            if r.x < 0.
-                || r.y < 0.
-                || r.width <= 0.
-                || r.height <= 0.
-                || r.width > 500.
-                || r.height > 500.
-                || r.x + r.width > 1000.
-                || r.y + r.height > 1000.
-            {
+            let Some(r) = targeting::inspection_region(r) else {
                 return immediate(
                     json!({"ok":false,"error":"Choose a region within the screen up to 500 by 500"}),
                 );
-            }
+            };
             ToolOutcome::Inspect(r)
         }
         "working_notes" => {
@@ -3125,28 +3201,33 @@ fn handle_tool_call(
             let Some(brief) = snap.active_brief.as_ref() else {
                 return immediate(json!({"ok": false, "error": "No active approved brief"}));
             };
-            let controls = app
-                .state::<crate::AppState>()
-                .ui_elements
-                .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let chosen = args
-                .get("element_id")
-                .and_then(Value::as_u64)
-                .and_then(|id| id.checked_sub(1).and_then(|i| controls.get(i as usize)))
-                .or_else(|| {
-                    let wanted = args.get("label").and_then(Value::as_str)?.trim().to_ascii_lowercase();
-                    if wanted.is_empty() || args.get("element_id").is_some() { return None; }
-                    controls
-                        .iter()
-                        .find(|c| c.title.to_ascii_lowercase().contains(&wanted))
-                })
-                .cloned();
+            let chosen = if let VoiceTurn::Button(wanted) = turn {
+                let Some(display) = resolve_display(current_display) else {
+                    return immediate(json!({"ok":false,"error":"Display unavailable"}));
+                };
+                let controls = gemdive_input::collect_visible_controls(80);
+                targeting::named_button(&controls, wanted, display.bounds).cloned()
+            } else {
+                let state = app.state::<crate::AppState>();
+                let controls = state.ui_elements.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = args.get("element_id") {
+                    id.as_u64().and_then(|n| n.checked_sub(1))
+                        .and_then(|i| controls.get(i as usize)).cloned()
+                } else {
+                    let wanted = args["label"].as_str().unwrap_or_default().trim().to_lowercase();
+                    controls.iter().find(|c| !wanted.is_empty() && c.title.to_lowercase().contains(&wanted)).cloned()
+                }
+            };
             let Some(ctrl) = chosen else {
                 return immediate(json!({"ok": false, "error": "Element not found; call list_ui_elements first"}));
             };
+            if matches!(turn, VoiceTurn::Click | VoiceTurn::Navigation)
+                && targeting::wrong_field(&gemdive_input::AxIdentity {
+                    role: Some(ctrl.role.clone()), title: Some(ctrl.title.clone()),
+                }, args["label"].as_str().unwrap_or_default())
+            {
+                return immediate(json!({"ok":false,"error":"The selected element is a text field, not the requested target."}));
+            }
             let effect: EffectKind = args
                 .get("effect")
                 .and_then(Value::as_str)
@@ -3445,29 +3526,23 @@ fn handle_tool_call(
                     crate::select_display(app, info.id);
                 }
             }
-            let crop = display_crop(frames, target_display);
-            let nx = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-            let ny = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let Some(display) = resolve_display(target_display) else {
+                return immediate(json!({"ok":false,"error":"Display unavailable"}));
+            };
+            let Some(at) = extract_point(args, "at", Some(display.bounds)) else {
+                return immediate(json!({"ok":false,"error":"Provide the center of the subject in full-display coordinates."}));
+            };
             let nw = args.get("width").and_then(Value::as_f64).unwrap_or(60.0);
             let nh = args.get("height").and_then(Value::as_f64).unwrap_or(28.0);
-            let at = map_normalized_point(nx, ny, crop);
-            let (w, h) = match crop {
-                Some(c) => (
-                    (c.width * (nw.clamp(1.0, 1000.0) / 1000.0)).max(24.0),
-                    (c.height * (nh.clamp(1.0, 1000.0) / 1000.0)).max(18.0),
-                ),
-                None => (nw, nh),
-            };
+            let rect = targeting::preview_rect(at,
+                (display.bounds.width * nw.clamp(1., 1000.) / 1000.).max(24.),
+                (display.bounds.height * nh.clamp(1., 1000.) / 1000.).max(18.),
+                display.bounds);
             handle.send(Event::PreviewTarget {
                 epoch: snap.epoch,
                 revision: snap.revision,
                 label,
-                rect: Rect {
-                    x: at.x - w / 2.0,
-                    y: at.y - h / 2.0,
-                    width: w,
-                    height: h,
-                },
+                rect,
                 at,
             });
             immediate(json!({ "ok": true }))
@@ -3620,7 +3695,14 @@ fn handle_tool_call(
             let crop_bounds = reference.as_ref().map(|(b, _)| *b).unwrap_or(display.bounds);
             let crop = Some(crop_bounds);
             let action_val = args.get("action").filter(|v| v.is_object()).unwrap_or(args);
-            let mut action = match parse_action(action_val, crop) {
+            let point_space = if args["coordinate_space"] == "inspection" {
+                let bounds = reference.as_ref().and_then(|(_, key)| inspection.bounds(key));
+                let Some(bounds) = bounds else {
+                    return immediate(json!({"ok":false,"error":"The crop expired. Inspect again or use full-display coordinates."}));
+                };
+                Some(bounds)
+            } else { crop };
+            let mut action = match parse_action(action_val, point_space) {
                 Ok(a) => a,
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
             };
@@ -3629,8 +3711,10 @@ fn handle_tool_call(
                     ActionKind::Scroll { .. } if *scroll => {
                         inspection.target.lock().unwrap_or_else(|e| e.into_inner()).take();
                     }
-                    ActionKind::Click { at } if reference.as_ref().is_some_and(|(_, id)| inspection.covers(id, *at)) => {}
-                    _ => return immediate(json!({"ok":false,"error":"Inspect the image first. Verify the requested content, then click inside that region using the inspect observation_id and full-screen coordinates."})),
+                    ActionKind::Click { at } if reference.as_ref().is_some_and(|(_, id)| {
+                        targeting::image_hit(gemdive_input::probe_element_at(*at).as_ref(), inspection.covers(id, *at))
+                    }) => {}
+                    _ => return immediate(json!({"ok":false,"error":"Inspect the image, then use its observation_id with coordinate_space=inspection and the center of the image relative to that crop."})),
                 }
             }
             let has_target = args.get("target").is_some_and(Value::is_object);
@@ -3654,6 +3738,13 @@ fn handle_tool_call(
                 }
                 None => latest_obs_id.unwrap_or_else(|| format!("live-direct-{}", snap.epoch)),
             };
+            if let ActionKind::Click { at } = &action {
+                if matches!(turn, VoiceTurn::Click | VoiceTurn::Navigation)
+                    && gemdive_input::probe_element_at(*at).is_some_and(|hit| targeting::wrong_field(&hit, &label))
+                {
+                    return immediate(json!({"ok":false,"error":"That point hits an unrelated text field. Locate the intended control with list_ui_elements."}));
+                }
+            }
             let fp = gemdive_core::local_cmd::action_fingerprint(&action);
             if consume_recent_local_action(recent_local_actions, &fp) {
                 return ToolOutcome::Immediate {
@@ -3681,7 +3772,7 @@ fn handle_tool_call(
             let target = args
                 .get("target")
                 .and_then(|v| serde_json::from_value::<Rect>(v.clone()).ok())
-                .map(|r| match crop {
+                .map(|r| match point_space {
                     Some(c) => {
                         let tl = map_normalized_point(r.x, r.y, Some(c));
                         Rect {
@@ -4059,7 +4150,8 @@ fn parse_mode_arg(raw: &str) -> Option<Mode> {
 /// vs `execute` is worthwhile (tiny phrases like `"click ok"` stay on Live 1).
 fn should_route_with_decision2(text: &str) -> bool {
     let trimmed = text.trim();
-    trimmed.len() >= 32 || trimmed.split_whitespace().count() >= 5
+    VoiceTurn::from_text(trimmed) == VoiceTurn::General
+        && (trimmed.len() >= 32 || trimmed.split_whitespace().count() >= 5)
 }
 
 #[cfg(test)]
@@ -4226,6 +4318,8 @@ mod tests {
         assert_eq!(parse_mode_arg("talk mode"), Some(Mode::Talk));
         assert_eq!(parse_mode_arg("sleep"), None);
 
+        assert!(!should_route_with_decision2("Go to DHH’s profile page."));
+        assert!(!should_route_with_decision2("Navigate to DHH's profile page"));
         assert!(!should_route_with_decision2("click ok"));
         assert!(!should_route_with_decision2("open safari"));
         assert!(should_route_with_decision2("open safari and check my inbox"));

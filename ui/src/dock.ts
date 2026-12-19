@@ -221,7 +221,7 @@ function render(snap: TaskSnapshot): void {
       : snap.activeBrief.goal;
     taskStep.textContent = isPaused
       ? `Paused · step ${snap.completedSteps + 1}`
-      : `${snap.completedSteps} completed`;
+      : `${snap.completedSteps} actions sent`;
   }
   const sharing = !snap.standby && snap.liveConnected &&
     (snap.mode === "watch" || snap.mode === "do") && snap.permissions.screenRecording;

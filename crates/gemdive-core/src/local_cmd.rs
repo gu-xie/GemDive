@@ -367,7 +367,10 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
             action: ActionKind::Scroll { dx: -320, dy: 0, at: None },
             effect: EffectKind::Navigate,
         }),
-        "go back" | "back" | "no go back" | "nope that was wrong go back" | "that was wrong go back" => Some(chord("Back (⌘[)", "[", &["cmd"], EffectKind::Navigate)),
+        "go back" | "back" | "no go back" | "no go go back" | "no go to go back"
+        | "nope go back" | "nope that was wrong go back" | "that was wrong go back" => {
+            Some(chord("Back (⌘[)", "[", &["cmd"], EffectKind::Navigate))
+        }
         "go forward" | "forward" => Some(chord("Forward (⌘])", "]", &["cmd"], EffectKind::Navigate)),
         "new tab" => Some(chord("New tab (⌘T)", "t", &["cmd"], EffectKind::Navigate)),
         "close tab" => Some(chord("Close tab (⌘W)", "w", &["cmd"], EffectKind::Navigate)),
@@ -667,6 +670,9 @@ mod tests {
 
     #[test]
     fn demo_followups_preserve_count_and_context() {
+        assert_eq!(fast_do_commands("No, go to… go back.", None),
+            vec![parse_local_command("go back").unwrap()]);
+        assert!(fast_do_commands("No, don't go back", None).is_empty());
         let scroll = parse_local_command("scroll down").unwrap();
         assert_eq!(
             fast_do_commands("Keep on going.", Some(&scroll)),

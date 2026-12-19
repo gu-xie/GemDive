@@ -476,6 +476,10 @@ async function main() {
     const arenaOut = await cdp.eval(`window.__gemdiveWorkbench.getArenaOutput()`);
     assert(arenaOut.includes("10 / 10 hits · 0 misses"), `Unexpected Arena output: ${arenaOut}`);
 
+    await waitFor(
+      () => cdp.eval(`document.getElementById("dockFrame").contentDocument.getElementById("taskStep").textContent === "10 actions sent"`),
+      { label: "Dock distinguishes delivered actions from verified completion" },
+    );
     const finishRes = await api(sim.baseUrl, "/api/sim/tool_call", {
       callId: "sc1-finish",
       name: "finish_task",
