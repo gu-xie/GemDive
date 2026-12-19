@@ -367,7 +367,7 @@ pub fn parse_local_command(raw: &str) -> Option<LocalCommand> {
             action: ActionKind::Scroll { dx: -320, dy: 0, at: None },
             effect: EffectKind::Navigate,
         }),
-        "go back" | "back" => Some(chord("Back (⌘[)", "[", &["cmd"], EffectKind::Navigate)),
+        "go back" | "back" | "no go back" | "nope that was wrong go back" | "that was wrong go back" => Some(chord("Back (⌘[)", "[", &["cmd"], EffectKind::Navigate)),
         "go forward" | "forward" => Some(chord("Forward (⌘])", "]", &["cmd"], EffectKind::Navigate)),
         "new tab" => Some(chord("New tab (⌘T)", "t", &["cmd"], EffectKind::Navigate)),
         "close tab" => Some(chord("Close tab (⌘W)", "w", &["cmd"], EffectKind::Navigate)),
@@ -418,16 +418,16 @@ pub fn parse_fast_do_action(raw: &str) -> Option<LocalCommand> {
     }
     let command = normalize_command(raw);
     match command.as_str() {
-        "up" | "go up" | "move up" | "press up" | "up arrow" => {
+        "up" | "go up" | "move up" | "press up" | "up arrow" | "press up arrow" => {
             Some(chord("Up arrow", "up", &[], EffectKind::Navigate))
         }
-        "down" | "go down" | "move down" | "press down" | "down arrow" => {
+        "down" | "go down" | "move down" | "press down" | "down arrow" | "press down arrow" => {
             Some(chord("Down arrow", "down", &[], EffectKind::Navigate))
         }
-        "left" | "go left" | "move left" | "press left" | "left arrow" => {
+        "left" | "go left" | "move left" | "press left" | "left arrow" | "press left arrow" => {
             Some(chord("Left arrow", "left", &[], EffectKind::Navigate))
         }
-        "right" | "go right" | "move right" | "press right" | "right arrow" => {
+        "right" | "go right" | "move right" | "press right" | "right arrow" | "press right arrow" => {
             Some(chord("Right arrow", "right", &[], EffectKind::Navigate))
         }
         "space" | "press space" | "hit space" | "spacebar" => {
@@ -435,6 +435,42 @@ pub fn parse_fast_do_action(raw: &str) -> Option<LocalCommand> {
         }
         _ => None,
     }
+}
+
+/// A final transcript can combine several short utterances. Only split
+/// lists made entirely of directions, never part of a longer instruction.
+pub fn fast_do_commands(raw: &str, last_scroll: Option<&LocalCommand>) -> Vec<LocalCommand> {
+    if let Some(cmd) = parse_fast_do_action(raw) {
+        return vec![cmd];
+    }
+    let text = normalize_command(raw);
+    if matches!(
+        text.as_str(),
+        "keep scrolling" | "keep on scrolling" | "keep going" | "keep on going"
+    ) {
+        return last_scroll
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    LocalCommand::Action {
+                        action: ActionKind::Scroll { .. },
+                        ..
+                    }
+                )
+            })
+            .cloned()
+            .into_iter()
+            .collect();
+    }
+    let words: Vec<_> = text.split_whitespace().collect();
+    if !(2..=crate::guard::MAX_BATCH_STEPS).contains(&words.len())
+        || !words
+            .iter()
+            .all(|w| matches!(*w, "up" | "down" | "left" | "right"))
+    {
+        return vec![];
+    }
+    words.into_iter().filter_map(parse_fast_do_action).collect()
 }
 
 /// Canonical fingerprint for deduplicating a locally dispatched fast-path
@@ -630,6 +666,25 @@ mod tests {
     }
 
     #[test]
+    fn demo_followups_preserve_count_and_context() {
+        let scroll = parse_local_command("scroll down").unwrap();
+        assert_eq!(
+            fast_do_commands("Keep on going.", Some(&scroll)),
+            vec![scroll]
+        );
+        assert!(fast_do_commands("keep scrolling", None).is_empty());
+        assert!(fast_do_commands("scroll down and click the painting", None).is_empty());
+        assert_eq!(
+            fast_do_commands("Up. Up. Down.", None),
+            ["up", "up", "down"].map(|s| parse_fast_do_action(s).unwrap())
+        );
+        assert_eq!(
+            parse_local_command("Nope, that was wrong. Go back."),
+            parse_local_command("back")
+        );
+    }
+
+    #[test]
     fn parses_fast_do_actions_and_builds_stable_fingerprints() {
         assert_eq!(parse_local_command("up"), None);
         for (phrase, key) in [
@@ -641,11 +696,6 @@ mod tests {
             ("right", "right"),
             ("spacebar", "space"),
         ] {
-            // "press up arrow" is not in the list; keep explicit variants exact.
-            if phrase == "press up arrow" {
-                assert_eq!(parse_fast_do_action(phrase), None);
-                continue;
-            }
             match parse_fast_do_action(phrase) {
                 Some(LocalCommand::Action {
                     action: ActionKind::KeyChord { key: k, modifiers },

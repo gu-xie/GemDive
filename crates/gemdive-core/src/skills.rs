@@ -342,8 +342,23 @@ pub fn compile_batch_steps(
         return Err(SkillError::InvalidStepCount(steps.len()));
     }
     let mut proposals = Vec::with_capacity(steps.len());
+    let mut scrolled = false;
     for (idx, step) in steps.iter().enumerate() {
-        proposals.push(compile_step(idx, step, params, ctx)?);
+        let proposal = compile_step(idx, step, params, ctx)?;
+        match proposal.action {
+            ActionKind::Scroll { .. } => scrolled = true,
+            ActionKind::Click { .. } | ActionKind::DoubleClick { .. } | ActionKind::Move { .. }
+                if scrolled =>
+            {
+                return Err(SkillError::InvalidStep {
+                    index: idx,
+                    action_type: "pointer".into(),
+                    reason: "Scroll separately, then locate the target on the new screen".into(),
+                })
+            }
+            _ => {}
+        }
+        proposals.push(proposal);
     }
     validate_batch(&proposals, ctx.epoch, ctx.revision)?;
     Ok(proposals)
@@ -546,6 +561,20 @@ mod tests {
             ("url".into(), "javascript:alert(1)".into()),
         ]);
         assert!(compile_skill_batch(&skill, &evil_url, &ctx(&[])).is_err());
+    }
+
+    #[test]
+    fn scroll_invalidates_precomputed_clicks() {
+        let steps = parse_step_templates(&json!([
+            {"action_type":"scroll","dy":-420,"dx":0},
+            {"action_type":"click","x":500,"y":600}
+        ]))
+        .unwrap();
+        assert!(compile_batch_steps(&steps[..1], &HashMap::new(), &ctx(&[])).is_ok());
+        assert!(matches!(
+            compile_batch_steps(&steps, &HashMap::new(), &ctx(&[])),
+            Err(SkillError::InvalidStep { index: 1, .. })
+        ));
     }
 
     #[test]

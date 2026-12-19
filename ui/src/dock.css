@@ -8,7 +8,7 @@
  * ring separates it from dark ones.
  */
 :root {
-  --island-tint: rgba(8, 14, 40, 0.34);
+  --island-tint: rgba(8, 14, 40, 0.68);
   --island-edge: rgba(241, 247, 255, 0.3);
   --island-state: rgba(67, 240, 247, 0.85);
   --island-orb: rgba(241, 247, 255, 0.14);

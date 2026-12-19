@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Window (ms) in which a duplicate `request_step` emitted by Gemini Live for
@@ -33,6 +33,133 @@ fn consume_recent_local_action(recent: &RecentLocalActions, fingerprint: &str) -
         true
     } else {
         false
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Executor {
+    Decision,
+    Live,
+    LocalApp,
+}
+
+// Route classification races Live. The first executor to claim this
+// utterance owns all of its steps, independent of network latency.
+fn live_owns(owner: &OnceLock<Executor>) -> bool {
+    *owner.get_or_init(|| Executor::Live) == Executor::Live
+}
+
+// One owner per spoken command. A Live response may contain several
+// function calls, including batches, for the same locally handled gesture.
+#[derive(Default, PartialEq, Debug)]
+enum VoiceTurn {
+    #[default]
+    General,
+    Local,
+    Preview,
+    Image {
+        scroll: bool,
+    },
+}
+
+impl VoiceTurn {
+    fn next(&self, text: &str) -> Self {
+        let lower = text.trim().to_lowercase();
+        // A selection inside an image has no actionable control. Point at
+        // the subject until the user explicitly asks for a click.
+        if matches!(self, Self::Image { .. })
+            && lower.starts_with("select ")
+            && !["button", "menu", "tab", "text", "all", "file"]
+                .iter()
+                .any(|word| {
+                    lower
+                        .split_whitespace()
+                        .any(|w| w.trim_end_matches('.') == *word)
+                })
+        {
+            return Self::Preview;
+        }
+        Self::from_text(text)
+    }
+
+    fn from_text(text: &str) -> Self {
+        let lower = text.to_lowercase();
+        let words: Vec<_> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        if (words.contains(&"highlight")
+            && !words
+                .iter()
+                .any(|w| matches!(*w, "text" | "paragraph" | "sentence" | "cells" | "row")))
+            || lower.contains("point out")
+            || lower.contains("point at")
+        {
+            return Self::Preview;
+        }
+        if words
+            .iter()
+            .any(|w| matches!(*w, "image" | "picture" | "painting" | "photo" | "artwork"))
+            && words
+                .iter()
+                .any(|w| matches!(*w, "click" | "tap" | "select" | "no"))
+        {
+            return Self::Image {
+                scroll: words.contains(&"scroll"),
+            };
+        }
+        Self::General
+    }
+
+    fn guard(&self, name: &str) -> Option<Value> {
+        if !is_execution_tool(name) {
+            return None;
+        }
+        match self {
+            Self::Local => Some(json!({"ok":true,"silent":true,"deduplicated":true,
+                "instruction":"Already handled locally. Wait for the next spoken command."})),
+            Self::Preview => Some(
+                json!({"ok":false,"error":"Highlight with preview_target only. Do not click."}),
+            ),
+            Self::Image { .. } if !matches!(name, "request_step" | "propose_task") => Some(
+                json!({"ok":false,"error":"Use inspect on the image, then request_step at its center. Scroll separately if requested."}),
+            ),
+            _ => None,
+        }
+    }
+}
+
+fn is_execution_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "request_step"
+            | "execute_batch"
+            | "click_element"
+            | "run_goal"
+            | "run_skill"
+            | "open_url"
+            | "open_app"
+            | "propose_task"
+            | "finish_task"
+            | "run_command"
+            | "invoke_mcp_tool"
+            | "clipboard"
+    ) || name.starts_with("mcp__")
+}
+
+#[derive(Default)]
+struct Inspection {
+    // Replaced on every utterance so late crops cannot authorize a new turn.
+    target: Mutex<Option<(String, Rect)>>,
+}
+
+impl Inspection {
+    fn covers(&self, id: &str, at: Point) -> bool {
+        self.target.lock().is_ok_and(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|(key, bounds)| key == id && bounds.contains(at))
+        })
     }
 }
 
@@ -169,10 +296,8 @@ pub struct LiveRuntime {
     /// Hard-mutes model audio playback and `Gem:` captions whenever in Do mode.
     /// Set synchronously on local/tool mode switches to close the async reducer gap.
     do_mode_silent: Arc<AtomicBool>,
-    /// Active / cooldown guard while Decision 2 / Hydrogen owns execution for the
-    /// current turn so concurrent Live tool calls don't double-execute.
-    router_active: Arc<AtomicBool>,
-    router_suppress_until_ms: Arc<AtomicU64>,
+    typed_turn: Arc<Mutex<Option<String>>>,
+    input_generation: Arc<AtomicU64>,
     /// Recently dispatched local fast-path actions awaiting dedup against Live tool calls.
     recent_local_actions: RecentLocalActions,
     memory: MemoryStore,
@@ -226,8 +351,8 @@ impl LiveRuntime {
             active_display_id: Arc::new(AtomicU32::new(0)),
             connected: Arc::new(AtomicBool::new(false)),
             do_mode_silent: Arc::new(AtomicBool::new(false)),
-            router_active: Arc::new(AtomicBool::new(false)),
-            router_suppress_until_ms: Arc::new(AtomicU64::new(0)),
+            typed_turn: Arc::default(),
+            input_generation: Arc::default(),
             recent_local_actions: Arc::new(Mutex::new(VecDeque::with_capacity(8))),
             memory,
             telemetry,
@@ -250,11 +375,6 @@ impl LiveRuntime {
 
     fn is_do_silent(&self, handle: &TaskHandle) -> bool {
         self.do_mode_silent.load(Ordering::Acquire) || handle.snapshot().mode == Mode::Do
-    }
-
-    fn is_router_suppressing(&self) -> bool {
-        self.router_active.load(Ordering::Acquire)
-            || now_ms() < self.router_suppress_until_ms.load(Ordering::Acquire)
     }
 
     pub fn set_voice_prefs(&self, prefs: VoicePrefs) {
@@ -323,6 +443,8 @@ impl LiveRuntime {
 
     fn clear(&self, slot: &mut SessionSlot) {
         self.connected.store(false, Ordering::Release);
+        self.typed_turn.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.recent_local_actions.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let prev = slot.invalidate();
         self.flush_audio();
         if let Some(active) = prev {
@@ -719,7 +841,7 @@ impl LiveRuntime {
                 &self.telemetry,
                 &text,
                 true,
-                || {},
+                || true,
                 &cancel,
             )
             .await;
@@ -775,6 +897,8 @@ impl LiveRuntime {
             }
         };
         self.telemetry.mark_turn_start();
+        self.input_generation.fetch_add(1, Ordering::AcqRel);
+        *self.typed_turn.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
         session
             .send(LiveOutbound::TextTurn(text))
             .await
@@ -1014,6 +1138,11 @@ impl LiveRuntime {
             let mut usage_tick = tokio::time::interval(Duration::from_secs(10));
             let mut raw_event_count: usize = 0;
             let mut voice_target = None;
+            let mut turn = VoiceTurn::General;
+            let mut inspection = Arc::new(Inspection::default());
+            let mut last_scroll = None;
+            let speech_generation = runtime.input_generation.clone();
+            let mut owner = Arc::new(OnceLock::new());
             let mut pending_route_cmd: Option<tokio::task::AbortHandle> = None;
             loop {
                 tokio::select! {
@@ -1022,7 +1151,6 @@ impl LiveRuntime {
                         if let Some(h) = pending_route_cmd.take() {
                             h.abort();
                         }
-                        runtime.router_active.store(false, Ordering::Release);
                         break;
                     }
                     _ = usage_tick.tick() => {
@@ -1053,13 +1181,12 @@ impl LiveRuntime {
                                 runtime.flush_audio();
                             }
                             LiveInbound::UserSpeechStarted => {
+                                speech_generation.fetch_add(1, Ordering::AcqRel);
                                 // Do NOT auto-pause on speech onset; only explicit stop/pause
                                 // voice commands, Pause/Stop buttons, or double-Esc pause the run.
                                 if let Some(h) = pending_route_cmd.take() {
                                     h.abort();
                                 }
-                                runtime.router_active.store(false, Ordering::Release);
-                                runtime.router_suppress_until_ms.store(0, Ordering::Release);
                                 voice_target = Some(VoiceTarget::from_snapshot(&handle.snapshot()));
                             }
                             LiveInbound::UserTranscript { text, is_final } => {
@@ -1071,7 +1198,6 @@ impl LiveRuntime {
                                     if let Some(h) = pending_route_cmd.take() {
                                         h.abort();
                                     }
-                                    runtime.router_active.store(false, Ordering::Release);
                                     runtime.telemetry.record(
                                         "interrupt",
                                         "Voice stop (session ended)",
@@ -1089,6 +1215,14 @@ impl LiveRuntime {
                                 voice_target.get_or_insert_with(|| VoiceTarget::from_snapshot(&handle.snapshot()));
                                 handle.send(Event::SetTranscript(Some(format!("You: {text}"))));
                                 if is_final {
+                                    speech_generation.fetch_add(1, Ordering::AcqRel);
+                                    runtime.typed_turn.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                    if let Some(route) = pending_route_cmd.take() { route.abort(); }
+                                    owner = Arc::new(OnceLock::new());
+                                    runtime.recent_local_actions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                    turn = turn.next(&text);
+                                    inspection = Arc::new(Inspection::default());
+                                    let previous_scroll = last_scroll.take();
                                     runtime.telemetry.mark_turn_start();
                                     let mut target = voice_target.take().unwrap_or(VoiceTarget::None);
                                     if matches!(target, VoiceTarget::None) {
@@ -1099,7 +1233,6 @@ impl LiveRuntime {
                                             if let Some(h) = pending_route_cmd.take() {
                                                 h.abort();
                                             }
-                                            runtime.router_active.store(false, Ordering::Release);
                                             handle.interrupt_now(reason);
                                             if reason.is_hard_stop() {
                                                 runtime.telemetry.record(
@@ -1117,6 +1250,7 @@ impl LiveRuntime {
                                             }
                                         }
                                         Some(LocalCommand::OpenApp(app_name)) => {
+                                            let app_turn = owner.clone();
                                             record_local_action(
                                                 &runtime.recent_local_actions,
                                                 gemdive_core::local_cmd::action_fingerprint(
@@ -1156,8 +1290,7 @@ impl LiveRuntime {
                                                             },
                                                         ),
                                                     );
-                                                    rt.router_suppress_until_ms
-                                                        .store(now_ms() + 2_500, Ordering::Release);
+                                                    let _ = app_turn.set(Executor::LocalApp);
                                                     let detail = if let Some(info) = switched {
                                                         if gemdive_input::is_screen_recording_granted()
                                                             && !gemdive_input::is_secure_event_input_enabled()
@@ -1209,18 +1342,23 @@ impl LiveRuntime {
                                             handle.send(Event::SetMode(mode));
                                         }
                                         _ => {
-                                            let fired = {
-                                                gemdive_core::local_cmd::parse_fast_do_action(&text)
-                                                    .is_some_and(|cmd| {
-                                                        try_dispatch_fast_do_action(
-                                                            &runtime.app,
-                                                            &handle,
-                                                            &runtime.recent_local_actions,
-                                                            &runtime.telemetry,
-                                                            cmd,
-                                                        )
-                                                    })
-                                            };
+                                            let snap = handle.snapshot();
+                                            let scroll = previous_scroll.as_ref().and_then(
+                                                |(epoch, revision, cmd)| (*epoch == snap.epoch && *revision == snap.revision).then_some(cmd)
+                                            );
+                                            let commands = gemdive_core::local_cmd::fast_do_commands(&text, scroll);
+                                            let mut fired = false;
+                                            for cmd in commands {
+                                                if !try_dispatch_fast_do_action(
+                                                    &runtime.app, &handle, &runtime.recent_local_actions,
+                                                    &runtime.telemetry, cmd.clone(),
+                                                ) { break; }
+                                                fired = true;
+                                                turn = VoiceTurn::Local;
+                                                if matches!(cmd, LocalCommand::Action { action: ActionKind::Scroll { .. }, .. }) {
+                                                    last_scroll = Some((snap.epoch, snap.revision, cmd));
+                                                }
+                                            }
                                             if !fired {
                                                 if let Some(event) = target.command(&text, now_ms()) {
                                                     if matches!(
@@ -1249,7 +1387,7 @@ impl LiveRuntime {
                                                             None,
                                                         );
                                                         runtime.emit_telemetry();
-                                                    } else if should_route_with_decision2(&text)
+                                                    } else if turn == VoiceTurn::General && should_route_with_decision2(&text)
                                                         && !snap.standby
                                                         && snap.mode == Mode::Do
                                                         && snap.phase == TaskPhase::Running
@@ -1265,15 +1403,13 @@ impl LiveRuntime {
                                                         let h = handle.clone();
                                                         let mem = runtime.memory.clone();
                                                         let tel = Arc::clone(&runtime.telemetry);
-                                                        let active_flag = Arc::clone(&runtime.router_active);
-                                                        let suppress_until = Arc::clone(&runtime.router_suppress_until_ms);
+                                                        let route_owner = owner.clone();
                                                         let c = cancel.clone();
                                                         let prompt = text.clone();
                                                         let run=h.begin_planning();
                                                         let task = tokio::spawn(async move {
                                                             if !run.matches(&h.snapshot()){return}
-                                                            let mut claimed = false;
-                                                            let outcome = crate::decision_bridge::route_and_execute_do_prompt(
+                                                            crate::decision_bridge::route_and_execute_do_prompt(
                                                                 &app,
                                                                 &key,
                                                                 &h,
@@ -1281,19 +1417,9 @@ impl LiveRuntime {
                                                                 &tel,
                                                                 &prompt,
                                                                 false,
-                                                                || {
-                                                                    claimed = true;
-                                                                    active_flag.store(true, Ordering::Release);
-                                                                },
+                                                                || route_owner.set(Executor::Decision).is_ok(),
                                                                 &c,
-                                                            )
-                                                            .await;
-                                                            if claimed {
-                                                                active_flag.store(false, Ordering::Release);
-                                                                if !matches!(outcome, crate::decision_bridge::DoRouteOutcome::PassThrough) {
-                                                                    suppress_until.store(now_ms() + 2_000, Ordering::Release);
-                                                                }
-                                                            }
+                                                            ).await;
                                                         });
                                                         pending_route_cmd = Some(task.abort_handle());
                                                     }
@@ -1318,36 +1444,20 @@ impl LiveRuntime {
                             }
                             LiveInbound::ToolCall { call_id, name, arguments } => {
                                 let t_tool = now_ms();
-                                if matches!(name.as_str(), "request_step" | "run_goal" | "propose_task")
-                                    && runtime.is_router_suppressing()
-                                {
-                                    let session = session.clone();
-                                    let cancel = cancel.clone();
-                                    let output = json!({
-                                        "ok": true,
-                                        "silent": true,
-                                        "handled_by": "decision2"
-                                    });
-                                    runtime.telemetry.record(
-                                        "tool_call",
-                                        format!("Tool: {name} (routed)"),
-                                        Some(0),
-                                        true,
-                                        Some("handled by decision2".into()),
-                                    );
-                                    runtime.emit_telemetry();
-                                    tokio::spawn(async move {
-                                        tokio::select! {
-                                            biased;
-                                            _ = cancel.cancelled() => (),
-                                            _ = session.send(LiveOutbound::ToolResult {
-                                                call_id, name, is_error: false, output,
-                                            }) => (),
-                                        }
-                                    });
-                                    continue;
+                                if let Some(text) = runtime.typed_turn.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                                    if let Some(route) = pending_route_cmd.take() { route.abort(); }
+                                    runtime.recent_local_actions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                    turn = turn.next(&text);
+                                    owner = Arc::new(OnceLock::new());
+                                    inspection = Arc::new(Inspection::default());
+                                    last_scroll = None;
                                 }
-                                let outcome = {
+                                let outcome = if let Some(output) = turn.guard(&name) {
+                                    immediate(output)
+                                } else if is_execution_tool(&name) && !live_owns(&owner) {
+                                    immediate(json!({"ok":true,"silent":true,"deduplicated":true,
+                                        "instruction":"Another executor owns this command. Wait for new input."}))
+                                } else {
                                     let _slot = runtime.inner.lock().unwrap_or_else(|e| e.into_inner());
                                     if cancel.is_cancelled() { break; }
                                     handle_tool_call(
@@ -1356,6 +1466,8 @@ impl LiveRuntime {
                                         &runtime.frames,
                                         &runtime.active_display_id,
                                         &runtime.recent_local_actions,
+                                        &turn,
+                                        &inspection,
                                         &call_id,
                                         &name,
                                         &arguments,
@@ -1363,6 +1475,8 @@ impl LiveRuntime {
                                 };
                                 match outcome {
                                     ToolOutcome::Finish => {
+                                        let generation = speech_generation.clone();
+                                        let started = generation.load(Ordering::Acquire);
                                         let h = handle.clone();
                                         let session = session.clone();
                                         let key = api_key.clone();
@@ -1391,6 +1505,9 @@ impl LiveRuntime {
                                                 let cur = h.snapshot();
                                                 !cancel.is_cancelled()
                                                     && rt.active_display_option() == display
+                                                    && generation.load(Ordering::Acquire) == started
+                                                    && cur.completed_steps == s.completed_steps
+                                                    && cur.revision == s.revision
                                                     && cur.epoch == epoch
                                                     && !cur.standby
                                                     && cur.mode == Mode::Do
@@ -1503,7 +1620,7 @@ impl LiveRuntime {
                                                                     "done_prob": pre.done_prob,
                                                                     "blocked_prob": pre.blocked_prob,
                                                                     "suggested_next": pre.next_choice,
-                                                                    "message": "Multimodal Decision 2 verification shows the task is not visibly complete yet. Continue executing subsequent actions or call run_goal to drive it to completion."
+                                                                    "message": "The original plan is unverified. Do not repeat a delivered action or resume an earlier instruction. Only continue if the latest user request explicitly needs more steps."
                                                                 }),
                                                             })
                                                             .await;
@@ -1603,6 +1720,7 @@ impl LiveRuntime {
                                         });
                                     }
                                     ToolOutcome::Inspect(region) => {
+                                        let inspection = inspection.clone();
                                         let session = session.clone();
                                         let cancel = cancel.clone();
                                         let h = handle.clone();
@@ -1628,14 +1746,15 @@ impl LiveRuntime {
                                                     0,
                                                     92,
                                                 )
-                                                .ok()
+                                                .ok().map(|bytes| (bytes, crate::observations::Observation::new(Arc::new(f))))
                                             })
                                             .await
                                             .ok()
                                             .flatten();
                                             let s = h.snapshot();
                                             let mut sent = false;
-                                            if let Some(bytes) = jpeg.filter(|_| {
+                                            let mut inspected_id = None;
+                                            if let Some((bytes, obs)) = jpeg.filter(|_| {
                                                 !cancel.is_cancelled()
                                                     && !s.standby
                                                     && s.mode != Mode::Talk
@@ -1645,6 +1764,27 @@ impl LiveRuntime {
                                                     && !gemdive_input::is_secure_event_input_enabled()
                                             }) {
                                                 sent = session.send(LiveOutbound::VideoFrame(bytes)).await.is_ok();
+                                                let current = h.snapshot();
+                                                if sent && !cancel.is_cancelled() && current.epoch == epoch
+                                                    && !current.standby && current.mode != Mode::Talk
+                                                    && current.permissions.screen_recording
+                                                    && rt.active_display_option() == display
+                                                    && !gemdive_input::is_secure_event_input_enabled() {
+                                                    let crop = obs.frame.meta.crop;
+                                                    let bounds = Rect {
+                                                        x: crop.x + region.x * crop.width / 1000.,
+                                                        y: crop.y + region.y * crop.height / 1000.,
+                                                        width: region.width * crop.width / 1000.,
+                                                        height: region.height * crop.height / 1000.,
+                                                    };
+                                                    static DETAIL_SEQ: AtomicU64 = AtomicU64::new(0);
+                                                    let id = format!("shared-{epoch}-detail-{}", DETAIL_SEQ.fetch_add(1, Ordering::Relaxed));
+                                                    let state = rt.app.state::<crate::AppState>();
+                                                    let mut store = state.working.lock().unwrap_or_else(|e| e.into_inner());
+                                                    store.insert(id.clone(), obs);
+                                                    *inspection.target.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), bounds));
+                                                    inspected_id = Some(id);
+                                                }
                                             }
                                             if !cancel.is_cancelled() {
                                                 let _ = session
@@ -1652,7 +1792,7 @@ impl LiveRuntime {
                                                         call_id,
                                                         name,
                                                         is_error: !sent,
-                                                        output: json!({"ok":sent,"region":region,"read_only":true}),
+                                                        output: json!({"ok":sent,"region":region,"read_only":true,"observation_id":inspected_id}),
                                                     })
                                                     .await;
                                             }
@@ -2899,6 +3039,8 @@ fn handle_tool_call(
     frames: &Arc<Mutex<FrameCache>>,
     active_display_id: &Arc<AtomicU32>,
     recent_local_actions: &RecentLocalActions,
+    turn: &VoiceTurn,
+    inspection: &Inspection,
     call_id: &str,
     name: &str,
     args: &Value,
@@ -2912,6 +3054,7 @@ fn handle_tool_call(
         "finish_task" if snap.gate_open && !snap.executing && snap.active_brief.is_some() => {
             ToolOutcome::Finish
         }
+        "finish_task" => immediate(json!({"ok":false,"verified":false,"error":"No idle, approved task to verify. Check get_status before continuing."})),
         "inspect" | "working_notes"
             if snap.standby
                 || snap.mode == Mode::Talk
@@ -2994,7 +3137,8 @@ fn handle_tool_call(
                 .and_then(Value::as_u64)
                 .and_then(|id| id.checked_sub(1).and_then(|i| controls.get(i as usize)))
                 .or_else(|| {
-                    let wanted = args.get("label").and_then(Value::as_str)?.to_ascii_lowercase();
+                    let wanted = args.get("label").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+                    if wanted.is_empty() || args.get("element_id").is_some() { return None; }
                     controls
                         .iter()
                         .find(|c| c.title.to_ascii_lowercase().contains(&wanted))
@@ -3480,6 +3624,15 @@ fn handle_tool_call(
                 Ok(a) => a,
                 Err(msg) => return immediate(json!({ "ok": false, "error": msg })),
             };
+            if let VoiceTurn::Image { scroll } = turn {
+                match &action {
+                    ActionKind::Scroll { .. } if *scroll => {
+                        inspection.target.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    }
+                    ActionKind::Click { at } if reference.as_ref().is_some_and(|(_, id)| inspection.covers(id, *at)) => {}
+                    _ => return immediate(json!({"ok":false,"error":"Inspect the image first. Verify the requested content, then click inside that region using the inspect observation_id and full-screen coordinates."})),
+                }
+            }
             let has_target = args.get("target").is_some_and(Value::is_object);
             let classified_effect = classify_live_request_effect(
                 &brief.task_id,
@@ -3547,7 +3700,10 @@ fn handle_tool_call(
             if let ActionKind::Click { ref mut at } | ActionKind::DoubleClick { ref mut at } =
                 action
             {
-                if let Some(snapped) = gemdive_input::snap_point_to_control(*at, &label) {
+                if let Some(snapped) = match turn {
+                    VoiceTurn::Image { .. } => None,
+                    _ => gemdive_input::snap_point_to_control(*at, &label),
+                } {
                     if (snapped.x - at.x).hypot(snapped.y - at.y) >= 1.0 {
                         *at = snapped;
                         snap_note = " · snapped";
@@ -3909,6 +4065,77 @@ fn should_route_with_decision2(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_execution_path_per_turn_in_either_arrival_order() {
+        let first = OnceLock::new();
+        assert!(live_owns(&first));
+        assert!(first.set(Executor::Decision).is_err());
+        assert!(live_owns(&first));
+        let second = OnceLock::from(Executor::Decision);
+        assert!(!live_owns(&second));
+        assert!(!live_owns(&second));
+    }
+
+    #[test]
+    fn local_commands_block_batched_and_repeated_echoes_until_next_turn() {
+        for name in [
+            "execute_batch",
+            "request_step",
+            "request_step",
+            "finish_task",
+            "open_url",
+        ] {
+            assert_eq!(VoiceTurn::Local.guard(name).unwrap()["deduplicated"], true);
+        }
+        assert!(VoiceTurn::from_text("Start a new game")
+            .guard("click_element")
+            .is_none());
+    }
+
+    #[test]
+    fn image_turns_require_visual_targeting_and_highlights_are_read_only() {
+        for text in [
+            "Click on the painting",
+            "Scroll down and click the painting",
+            "Click the painting image.",
+            "No, the image.",
+        ] {
+            let turn = VoiceTurn::from_text(text);
+            assert_eq!(
+                turn,
+                VoiceTurn::Image {
+                    scroll: text.starts_with("Scroll")
+                }
+            );
+            assert_eq!(turn.guard("click_element").unwrap()["ok"], false);
+            assert_eq!(turn.guard("execute_batch").unwrap()["ok"], false);
+            assert!(turn.guard("inspect").is_none());
+            assert!(turn.guard("request_step").is_none());
+        }
+        let image = VoiceTurn::from_text("Click the image");
+        assert_eq!(image.next("Select the boat."), VoiceTurn::Preview);
+        assert_eq!(image.next("Select all."), VoiceTurn::General);
+        assert_eq!(image.next("Highlight the paragraph"), VoiceTurn::General);
+        let turn = VoiceTurn::from_text("Or highlight the boat for me");
+        assert!(turn.guard("preview_target").is_none());
+        assert_eq!(turn.guard("request_step").unwrap()["ok"], false);
+        let inspection = Inspection::default();
+        let pt = Point { x: 550., y: 310. };
+        assert!(!inspection.covers("fresh", pt));
+        *inspection.target.lock().unwrap() = Some((
+            "fresh".into(),
+            Rect {
+                x: 490.,
+                y: 260.,
+                width: 140.,
+                height: 110.,
+            },
+        ));
+        assert!(inspection.covers("fresh", pt));
+        assert!(!inspection.covers("old", pt));
+        assert!(!inspection.covers("fresh", Point { x: 990., y: 40. }));
+    }
 
     #[test]
     fn spoken_controls_require_a_matching_review_or_pause() {
