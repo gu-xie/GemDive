@@ -1343,6 +1343,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gemdive-sim"
+version = "0.1.17"
+dependencies = [
+ "futures-util",
+ "gemdive-core",
+ "gemdive-gemini",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

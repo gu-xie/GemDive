@@ -23,11 +23,13 @@ Run from the repository root.
 ```sh
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p gemdive-core --example arena
-(cd ui && npm run build)
+cargo run -p gemdive-core --example arena -- --dst 2000
+(cd ui && npm run build && npm run test:e2e)
 ```
 
-The offline arena runs 1,000 synthetic traces through the production reducer using a fake input sink. Pass a trace file as an argument after `--`. Each line contains an operation and a synthetic ID. Use `click` to submit, `ack` to acknowledge, `pause takeover` to interrupt and `expect` followed by comma-separated IDs to assert dispatch order. Use synthetic data only. The included trace covers an out-of-order callback, physical takeover and late results. Its timing excludes capture, network and desktop input.
+The offline arena runs both the deterministic `grid.trace` benchmark and **Deterministic Simulation Testing (DST)** (`gemdive-core::sim`): thousands of seeded, randomized, fault-injected event streams checked against 12 safety invariants across `reduce()`, `Scheduler`, and `StopLatch` (reproducible by seed, zero OS or network dependency). Pass `--dst <seeds> [start_seed] [steps]` to scale chaos runs, or pass a trace file path to replay a custom trace.
+
+The closed-loop E2E harness (`crates/gemdive-sim` + `ui/e2e/run.mjs`) wires the production `TaskController`, `StopLatch`, `guard::validate_batch`, and `gemdive-gemini::live::LiveSession` WebSocket client to an in-memory mock Gemini Live server and serves the production Vite UI (`dock.html`, `overlay.html`, `consent.html`) alongside [Speed Grid](arena.html) in headless Chrome. It automatically executes and asserts the entire acceptance suite—Speed Grid 10/10 hits with plan approval, physical mouse takeover, window occlusion / target shift blocking, sensitive `Pay` vs `Send` consent rules, `Talk` mode privacy blocking, and unverified `finish_task` pausing. Pass `--record <path.mp4>` (or `npm --prefix ui run test:e2e:record`) to capture video evidence of the run.
 
 For end-to-end measurements, open [Speed Grid](arena.html) locally on a test display and ask Gem to click each green target. Each run has ten targets and nine inter-hit intervals. Record the model, reasoning depth, hit count, misses, median and p95 for each run. Compare three runs under the same conditions. Use Restart between runs. The fixture sends no network requests.
 

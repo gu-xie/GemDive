@@ -699,7 +699,7 @@ impl LiveSession {
         Self::attach_socket(model, interaction_id, ws, Duration::from_secs(5)).await
     }
 
-    async fn attach_socket<S>(
+    pub async fn attach_socket<S>(
         model: LiveModel,
         interaction_id: String,
         ws: tokio_tungstenite::WebSocketStream<S>,
