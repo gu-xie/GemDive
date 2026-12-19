@@ -2,6 +2,22 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.21]
+
+### Persistent crash diagnostics and telemetry
+- Added a secret-scrubbed disk-backed telemetry flight recorder (`telemetry.jsonl`, auto-rotated at 512 KiB and bounded under 1 MB) that reloads recent events across restarts.
+- Added unclean-exit crash detection (`active-session.json`), non-blocking panic-hook flight-recorder capture into rotated/scrubbed `crash.log`, and macOS `DiagnosticReports/*.ips` inspection (including large >256 KiB reports).
+- Added a **Save telemetry & crash logs to disk** toggle, **Save Diagnostics…** bundle export, **Open Logs Folder**, and an automatic previous-crash banner in Settings → Telemetry.
+
+### Non-pausing Chrome and speech navigation
+- Removed automatic pausing on speech onset and typing while tasks are running so GemDive only pauses when explicitly asked to pause/stop, on double-`Esc`, or on hard security gates.
+- Made screen settling tolerant of live browser animations (Chrome spinners, blinking carets) and `focus == 0` on routine keyboard/scroll actions while keeping consent-gated actions strictly focus-pinned.
+- Introduced recoverable `Event::ActionFailed` + `Scheduler::fail()` so routine non-consent pre-check mismatches keep the task running and immediately share a fresh frame instead of pausing the session.
+
+### Multimodal Decision 2 verify-and-drive completion loop
+- Upgraded `gemini-decision-2` goal execution to inspect live screenshots alongside Accessibility controls and action history (`verify_and_drive_task`), automatically triggering follow-up AX clicks, scroll, Enter, or Hydrogen visual planning until the task is visually verified complete.
+- Added automatic post-plan multimodal verification and a non-pausing `finish_task` multimodal pre-check with strict privacy and TOCTOU guards.
+
 ## [0.1.20]
 
 ### Compound workflows, skills, and workspace memory
