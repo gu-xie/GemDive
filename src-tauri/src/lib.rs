@@ -430,23 +430,49 @@ struct ShellHandler {
 // Event taps must never wait for a main-thread window query.
 static DOCK_FOCUSED: AtomicBool = AtomicBool::new(false);
 
+const CAPABILITY_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Terminates the entire Unix process group spawned for a shell command so
+/// grandchildren (pipelines, `sleep`, child scripts) never survive `Esc`/timeout.
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(id) = pid.filter(|&p| p > 1) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            let _ = kill(-(id as i32), 9);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// Executes one non-pointer capability action (`OpenUrl`, `OpenApp`,
-/// `ClipboardWrite`, `RunCommand`, `InvokeTool`) after reducer + guard approval.
-fn execute_capability_action(
+/// `ClipboardWrite`, `RunCommand`, `InvokeTool`) after reducer + guard approval,
+/// honoring `CancellationToken` (`StopLatch` / `Esc`) and strict execution timeouts.
+async fn execute_capability_action(
+    app: &AppHandle,
     action: &ActionKind,
     mcp: &gemdive_mcp::McpHub,
+    token: &CancellationToken,
 ) -> Result<serde_json::Value, String> {
+    if token.is_cancelled() {
+        return Err("cancelled".into());
+    }
     match action {
         ActionKind::OpenUrl { url } => {
             #[cfg(target_os = "macos")]
-            let status = std::process::Command::new("/usr/bin/open")
+            let status = tokio::process::Command::new("/usr/bin/open")
                 .arg(url)
                 .status()
+                .await
                 .map_err(|e| format!("failed to open URL: {e}"))?;
             #[cfg(not(target_os = "macos"))]
-            let status = std::process::Command::new("xdg-open")
+            let status = tokio::process::Command::new("xdg-open")
                 .arg(url)
                 .status()
+                .await
                 .map_err(|e| format!("failed to open URL: {e}"))?;
             if status.success() {
                 Ok(serde_json::json!({ "opened_url": url }))
@@ -455,42 +481,54 @@ fn execute_capability_action(
             }
         }
         ActionKind::OpenApp { name } => {
-            #[cfg(target_os = "macos")]
-            let status = std::process::Command::new("/usr/bin/open")
-                .args(["-a", name])
-                .status()
-                .map_err(|e| format!("failed to open app `{name}`: {e}"))?;
-            #[cfg(not(target_os = "macos"))]
-            let status = std::process::Command::new(name)
-                .status()
-                .map_err(|e| format!("failed to launch `{name}`: {e}"))?;
-            if status.success() {
-                Ok(serde_json::json!({ "opened_app": name }))
-            } else {
-                Err(format!("open app `{name}` exited with {status}"))
-            }
+            let name_owned = name.clone();
+            let opened = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err("cancelled".into()),
+                res = tokio::task::spawn_blocking(move || launch_app(&name_owned)) => {
+                    res.map_err(|e| e.to_string())??
+                }
+            };
+            let app_bg = app.clone();
+            let opened_bg = opened.clone();
+            let _ = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err("cancelled".into()),
+                r = tokio::task::spawn_blocking(move || {
+                    let _ = follow_app_display(&app_bg, &opened_bg, 6, 60);
+                }) => r,
+            };
+            Ok(serde_json::json!({ "opened_app": opened }))
         }
         ActionKind::ClipboardWrite { text } => {
-            use std::io::Write;
+            use tokio::io::AsyncWriteExt;
             #[cfg(target_os = "macos")]
-            let mut child = std::process::Command::new("/usr/bin/pbcopy")
+            let mut child = tokio::process::Command::new("/usr/bin/pbcopy")
                 .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("pbcopy failed: {e}"))?;
             #[cfg(not(target_os = "macos"))]
-            let mut child = std::process::Command::new("xclip")
+            let mut child = tokio::process::Command::new("xclip")
                 .args(["-selection", "clipboard"])
                 .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("clipboard failed: {e}"))?;
             if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(text.as_bytes())
-                    .map_err(|e| format!("clipboard write failed: {e}"))?;
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err("cancelled".into()),
+                    res = stdin.write_all(text.as_bytes()) => {
+                        res.map_err(|e| format!("clipboard write failed: {e}"))?;
+                    }
+                }
             }
-            let status = child
-                .wait()
-                .map_err(|e| format!("clipboard wait failed: {e}"))?;
+            let status = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err("cancelled".into()),
+                st = child.wait() => st.map_err(|e| format!("clipboard wait failed: {e}"))?,
+            };
             if status.success() {
                 Ok(serde_json::json!({ "copied_bytes": text.len() }))
             } else {
@@ -498,14 +536,42 @@ fn execute_capability_action(
             }
         }
         ActionKind::RunCommand { command, cwd } => {
-            let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.args(["-c", command]);
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", command])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
             if let Some(dir) = cwd {
                 cmd.current_dir(dir);
             }
-            let out = cmd
-                .output()
+            let child = cmd
+                .spawn()
                 .map_err(|e| format!("command execution failed: {e}"))?;
+            let pgid = child.id();
+            let out = tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    kill_process_group(pgid);
+                    return Err("command cancelled".into());
+                }
+                res = tokio::time::timeout(CAPABILITY_CMD_TIMEOUT, child.wait_with_output()) => {
+                    match res {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(e)) => {
+                            kill_process_group(pgid);
+                            return Err(format!("command execution failed: {e}"));
+                        }
+                        Err(_) => {
+                            kill_process_group(pgid);
+                            return Err(format!("command timed out after {}s", CAPABILITY_CMD_TIMEOUT.as_secs()));
+                        }
+                    }
+                }
+            };
             let truncate = |bytes: &[u8]| {
                 let s = String::from_utf8_lossy(bytes);
                 if s.chars().count() > 4096 {
@@ -532,12 +598,11 @@ fn execute_capability_action(
             tool,
             arguments,
         } => {
-            let res = tauri::async_runtime::block_on(mcp.call_tool(
-                server,
-                tool,
-                arguments.clone(),
-            ))
-            .map_err(|e| e.to_string())?;
+            let res = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err("MCP tool call cancelled".into()),
+                r = mcp.call_tool(server, tool, arguments.clone()) => r.map_err(|e| e.to_string())?,
+            };
             if res.is_error {
                 Err(res.text)
             } else {
@@ -579,8 +644,74 @@ impl CommandHandler for ShellHandler {
     }
 
     fn on_dispatch(&self, proposal: Proposal, token: CancellationToken) {
-        let driver = self.driver.clone();
         let app = self.app.clone();
+        // Run async non-pointer OS / shell / MCP capabilities directly on the
+        // Tokio async runtime (never occupying a blocking-pool thread).
+        if matches!(
+            proposal.action,
+            ActionKind::OpenUrl { .. }
+                | ActionKind::OpenApp { .. }
+                | ActionKind::ClipboardWrite { .. }
+                | ActionKind::RunCommand { .. }
+                | ActionKind::InvokeTool { .. }
+        ) {
+            tauri::async_runtime::spawn(async move {
+                let epoch = proposal.epoch;
+                let step_id = proposal.step_id.clone();
+                let handle = app.state::<AppState>().handle.clone();
+                let stale = || token.is_cancelled() || !handle.latch().allows(epoch);
+                if stale() {
+                    return;
+                }
+                if let Err(err) =
+                    validate_batch(std::slice::from_ref(&proposal), epoch, proposal.revision)
+                {
+                    warn!(%err, "proposal rejected by guard validator");
+                    handle.interrupt_now(InterruptReason::VerificationFailed);
+                    return;
+                }
+                let state = app.state::<AppState>();
+                let mcp = state.mcp.clone();
+                let outputs = Arc::clone(&state.step_outputs);
+                let cap_res =
+                    execute_capability_action(&app, &proposal.action, &mcp, &token).await;
+                if stale() {
+                    return;
+                }
+                handle.send(Event::ActionDispatched {
+                    epoch,
+                    step_id: step_id.clone(),
+                });
+                match cap_res {
+                    Ok(payload) => {
+                        if let Ok(mut map) = outputs.lock() {
+                            if map.len() > 64 {
+                                map.clear();
+                            }
+                            map.insert(step_id.clone(), payload);
+                        }
+                        handle.send(Event::ActionVerified {
+                            epoch,
+                            step_id,
+                            summary: proposal.expected_result.clone(),
+                            now_ms: now_ms(),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(%step_id, %err, "capability action failed");
+                        if let Ok(mut map) = outputs.lock() {
+                            map.insert(step_id, serde_json::json!({ "error": err }));
+                        }
+                        if !stale() {
+                            handle.interrupt_now(InterruptReason::VerificationFailed);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
+        let driver = self.driver.clone();
         let frames = self.live.frames();
         let active_display_id = self.live.active_display_id();
         let last_approved = Arc::clone(&self.last_approved_ms);
@@ -629,54 +760,6 @@ impl CommandHandler for ShellHandler {
             }
 
             if stale() {
-                return;
-            }
-
-            // Execute non-pointer native OS / shell / MCP capabilities directly
-            // under StopLatch + validate_batch without hijacking the mouse.
-            if matches!(
-                proposal.action,
-                ActionKind::OpenUrl { .. }
-                    | ActionKind::OpenApp { .. }
-                    | ActionKind::ClipboardWrite { .. }
-                    | ActionKind::RunCommand { .. }
-                    | ActionKind::InvokeTool { .. }
-            ) {
-                let state = app.state::<AppState>();
-                let mcp = state.mcp.clone();
-                let outputs = Arc::clone(&state.step_outputs);
-                let cap_res = execute_capability_action(&proposal.action, &mcp);
-                if stale() {
-                    return;
-                }
-                handle.send(Event::ActionDispatched {
-                    epoch,
-                    step_id: step_id.clone(),
-                });
-                match cap_res {
-                    Ok(payload) => {
-                        if let Ok(mut map) = outputs.lock() {
-                            if map.len() > 64 {
-                                map.clear();
-                            }
-                            map.insert(step_id.clone(), payload);
-                        }
-                        handle.send(Event::ActionVerified {
-                            epoch,
-                            step_id,
-                            summary: proposal.expected_result.clone(),
-                        });
-                    }
-                    Err(err) => {
-                        warn!(%step_id, %err, "capability action failed");
-                        if let Ok(mut map) = outputs.lock() {
-                            map.insert(step_id, serde_json::json!({ "error": err }));
-                        }
-                        if !stale() {
-                            handle.interrupt_now(InterruptReason::VerificationFailed);
-                        }
-                    }
-                }
                 return;
             }
 
@@ -991,6 +1074,7 @@ impl CommandHandler for ShellHandler {
                         epoch,
                         step_id: step_id.clone(),
                         summary: proposal.expected_result,
+                        now_ms: now_ms(),
                     });
                     let disp_ms = t_disp.elapsed().as_millis() as u64;
                     let detail = match cap_ms {
@@ -2662,6 +2746,41 @@ fn acp_status(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
+async fn list_mcp_servers(
+    state: State<'_, AppState>,
+) -> Result<Vec<gemdive_mcp::McpServerSummary>, String> {
+    Ok(state.mcp.server_summaries().await)
+}
+
+#[tauri::command]
+async fn reload_mcp_servers(
+    state: State<'_, AppState>,
+) -> Result<Vec<gemdive_mcp::McpServerSummary>, String> {
+    let _ = state.mcp.reload_default().await;
+    Ok(state.mcp.server_summaries().await)
+}
+
+#[tauri::command]
+fn list_skills(state: State<'_, AppState>) -> Result<Vec<gemdive_core::SavedSkill>, String> {
+    state.memory.list_skills(100).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_skill(state: State<'_, AppState>, name: String) -> Result<bool, String> {
+    state.memory.delete_skill(&name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_memories(state: State<'_, AppState>) -> Result<Vec<gemdive_core::MemoryEntry>, String> {
+    state.memory.list_memories(100).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_memory(state: State<'_, AppState>, key: String) -> Result<bool, String> {
+    state.memory.delete_memory(&key).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn ocr_screen_region(
     state: State<'_, AppState>,
     region: Option<gemdive_core::Rect>,
@@ -4119,6 +4238,12 @@ pub fn run() {
             ocr_screen_region,
             escalate_hydrogen,
             acp_status,
+            list_mcp_servers,
+            reload_mcp_servers,
+            list_skills,
+            delete_skill,
+            list_memories,
+            delete_memory,
             delegate_coding_task,
             cancel_coding_task,
             run_local_command,

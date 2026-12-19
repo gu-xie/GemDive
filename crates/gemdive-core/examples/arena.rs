@@ -63,6 +63,7 @@ fn replay(trace: &str) -> usize {
                 epoch,
                 step_id: id.into(),
                 summary: String::new(),
+                now_ms: 0,
             },
             "pause" => Event::Interrupt {
                 reason: InterruptReason::PhysicalMouse,
@@ -97,12 +98,13 @@ fn main() {
         });
         let ms = t0.elapsed().as_millis();
         println!(
-            "DST passed: {} seeds x {} steps = {} events in {} ms | {} dispatches, {} verified, {} consents ({} approved, {} voice-pay blocked), {} interrupts, 12 safety invariants = 0 violations",
+            "DST passed: {} seeds x {} steps = {} events in {} ms | {} dispatches ({} batches), {} verified, {} consents ({} approved, {} voice-pay blocked), {} interrupts, 15 safety invariants = 0 violations",
             report.seeds,
             steps,
             report.total_events,
             ms,
             report.total_dispatches,
+            report.total_batches_submitted,
             report.total_verified,
             report.total_consents_shown,
             report.total_consents_approved,

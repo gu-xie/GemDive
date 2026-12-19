@@ -32,6 +32,9 @@ impl<T> Scheduler<T> {
     pub fn busy(&self) -> bool {
         self.active.is_some()
     }
+    pub fn pending_len(&self) -> usize {
+        self.queue.len()
+    }
     pub fn record(&mut self, id: &str, state: Status) {
         if self.history.len() == 128 {
             self.history.pop_front();

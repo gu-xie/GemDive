@@ -43,6 +43,15 @@ pub enum Event {
         now_ms: u64,
         target_context: String,
     },
+    /// Atomically validates (1..=8 steps) and enqueues a multi-step batch through
+    /// the single-writer reducer. Every step is fail-closed risk-classified; if a
+    /// step requires consent, remaining steps stay queued until approved and are
+    /// atomically discarded on denial, expiry, or interrupt.
+    SubmitBatch {
+        proposals: Vec<Proposal>,
+        now_ms: u64,
+        target_context: String,
+    },
     ConsentDecision {
         request_id: String,
         approved: bool,
@@ -64,6 +73,7 @@ pub enum Event {
         epoch: u64,
         step_id: String,
         summary: String,
+        now_ms: u64,
     },
     BeginVerification {
         epoch: u64,
@@ -277,6 +287,7 @@ impl TaskEngine {
                 },
             ],
             completed_steps: self.completed_steps,
+            queued_steps: self.scheduler.pending_len(),
             dev_mode: self.dev_mode,
             active_brief: self.brief.clone(),
             session_approved: self.session_scope.is_some(),
@@ -613,6 +624,64 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             cmds.push(Command::PublishSnapshot);
         }
 
+        Event::SubmitBatch {
+            proposals,
+            now_ms,
+            target_context,
+        } => {
+            if !engine.gate_open
+                || engine.phase != TaskPhase::Running
+                || engine.mode != Mode::Do
+                || !engine.permissions.accessibility
+                || engine.pending_consent.is_some()
+                || engine.scheduler.busy()
+                || engine.scheduler.pending_len() > 0
+            {
+                return cmds;
+            }
+            if crate::guard::validate_batch(&proposals, engine.epoch, engine.revision).is_err() {
+                return cmds;
+            }
+            if proposals
+                .iter()
+                .any(|p| engine.seen_step_ids.contains(&p.step_id))
+            {
+                return cmds;
+            }
+            let mut iter = proposals.into_iter().map(|mut p| {
+                p.effect = crate::guard::classify(&p);
+                p
+            });
+            let Some(first) = iter.next() else {
+                return cmds;
+            };
+            // Enqueue the tail first so even if step 0 pauses for consent, the
+            // remaining steps stay bound to this epoch and cancel atomically on
+            // denial, expiry, or interrupt.
+            for rest in iter {
+                let id = rest.step_id.clone();
+                if !engine.scheduler.defer(
+                    id.clone(),
+                    Event::SubmitProposal {
+                        proposal: rest,
+                        now_ms,
+                        target_context: target_context.clone(),
+                    },
+                ) {
+                    engine.scheduler.cancel();
+                    return cmds;
+                }
+            }
+            cmds.extend(reduce(
+                engine,
+                Event::SubmitProposal {
+                    proposal: first,
+                    now_ms,
+                    target_context,
+                },
+            ));
+        }
+
         Event::ConsentDecision {
             request_id,
             approved,
@@ -712,7 +781,12 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             cmds.push(Command::PublishSnapshot);
         }
 
-        Event::ActionVerified { epoch, step_id, .. } => {
+        Event::ActionVerified {
+            epoch,
+            step_id,
+            now_ms,
+            ..
+        } => {
             if epoch != engine.epoch || !engine.scheduler.finish(&step_id) {
                 return cmds;
             }
@@ -723,7 +797,16 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 engine.overlay.cursor_visible = true;
             }
             cmds.push(Command::PublishSnapshot);
-            if let Some(next) = engine.scheduler.next_pending() {
+            if let Some(mut next) = engine.scheduler.next_pending() {
+                // Refresh queued step timestamps so mid-batch consent sheets get a
+                // full CONSENT_TTL_MS window from when they are actually presented.
+                if let Event::SubmitProposal {
+                    now_ms: ref mut queued_ms,
+                    ..
+                } = next
+                {
+                    *queued_ms = (*queued_ms).max(now_ms);
+                }
                 cmds.extend(reduce(engine, next));
             }
         }
@@ -733,6 +816,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
                 || engine.phase != TaskPhase::Running
                 || !engine.gate_open
                 || engine.scheduler.busy()
+                || engine.scheduler.pending_len() > 0
                 || engine.completed_steps != completed
                 || engine.pending_consent.is_some()
             {
@@ -747,6 +831,7 @@ pub fn reduce(engine: &mut TaskEngine, event: Event) -> Vec<Command> {
             if epoch != engine.epoch
                 || engine.phase != TaskPhase::Running
                 || engine.scheduler.busy()
+                || engine.scheduler.pending_len() > 0
                 || engine.pending_consent.is_some()
             {
                 return cmds;
@@ -1413,6 +1498,7 @@ mod tests {
             epoch,
             step_id: id.into(),
             summary: String::new(),
+            now_ms: 0,
         };
         assert!(has_dispatch(&reduce(&mut e, submit("first"))));
         assert!(!has_dispatch(&reduce(&mut e, submit("second"))));
@@ -1432,6 +1518,47 @@ mod tests {
         assert!(!has_dispatch(&reduce(&mut e, submit("third"))));
         reduce(&mut e, Event::TaskCompleted { epoch });
         assert_eq!(e.phase, TaskPhase::Verified);
+    }
+
+    #[test]
+    fn mid_batch_consent_refreshes_ttl_from_step_verification_time() {
+        let mut e = armed_engine();
+        let (epoch, rev) = (e.epoch, e.revision);
+        let p1 = sample_proposal(rev, epoch, "b1", EffectKind::Navigate);
+        let p2 = sample_proposal(rev, epoch, "b2", EffectKind::Send);
+        let cmds = reduce(
+            &mut e,
+            Event::SubmitBatch {
+                proposals: vec![p1, p2],
+                now_ms: 1_000,
+                target_context: "Batch".into(),
+            },
+        );
+        assert!(has_dispatch(&cmds));
+
+        // Step 1 finishes 90 seconds later (past the original 60s TTL of t=1_000).
+        reduce(
+            &mut e,
+            Event::ActionVerified {
+                epoch,
+                step_id: "b1".into(),
+                summary: "done".into(),
+                now_ms: 91_000,
+            },
+        );
+        let req = e.pending_consent.clone().expect("b2 should open consent sheet");
+        assert_eq!(req.expires_at_ms, 91_000 + CONSENT_TTL_MS);
+        // Approving 10s after presentation succeeds (does NOT falsely expire).
+        let approve_cmds = reduce(
+            &mut e,
+            Event::ConsentDecision {
+                request_id: req.id,
+                approved: true,
+                channel: ApprovalChannel::Voice,
+                now_ms: 101_000,
+            },
+        );
+        assert!(has_dispatch(&approve_cmds));
     }
 
     #[test]

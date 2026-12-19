@@ -720,9 +720,19 @@ async fn handle_conn(
             "snapshot": rt.enriched_snapshot(),
             "dispatchedCount": rt.desktop.dispatched_log.lock().unwrap().len(),
             "protocolFrames": rt.peer.received_frames().len(),
+            "openedUrls": rt.desktop.opened_urls.lock().unwrap().clone(),
+            "openedApps": rt.desktop.opened_apps.lock().unwrap().clone(),
+            "clipboardText": rt.desktop.clipboard_text.lock().unwrap().clone(),
+            "memories": rt.memory.list_memories(50).unwrap_or_default(),
+            "skills": rt.memory.list_skills(50).unwrap_or_default(),
             "display": { "width": VIRTUAL_DISPLAY_WIDTH, "height": VIRTUAL_DISPLAY_HEIGHT },
         });
         return write_json(&mut stream, 200, &state).await;
+    }
+
+    if method == "GET" && path == "/api/sim/live_tools" {
+        let tools = rt.live_tool_declarations().await;
+        return write_json(&mut stream, 200, &json!({ "count": tools.len(), "tools": tools })).await;
     }
 
     if method == "POST" && path == "/api/sim/tool_call" {
@@ -827,6 +837,20 @@ async fn handle_conn(
     if method == "POST" && path == "/api/sim/connect_mcp" {
         let payload: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let name = payload.get("name").and_then(Value::as_str).unwrap_or("workspace");
+        if let Some(url) = payload.get("url").and_then(Value::as_str) {
+            let mut headers = std::collections::HashMap::new();
+            if let Some(map) = payload.get("headers").and_then(Value::as_object) {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        headers.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            return match rt.connect_mcp_http_server(name, url, headers).await {
+                Ok(count) => write_json(&mut stream, 200, &json!({"ok": true, "transport": "http", "tools": count})).await,
+                Err(err) => write_json(&mut stream, 200, &json!({"ok": false, "error": err})).await,
+            };
+        }
         let command = payload.get("command").and_then(Value::as_str).unwrap_or("node");
         let args: Vec<String> = payload
             .get("args")
@@ -839,7 +863,7 @@ async fn handle_conn(
             })
             .unwrap_or_default();
         return match rt.connect_mcp_server(name, command, args).await {
-            Ok(count) => write_json(&mut stream, 200, &json!({"ok": true, "tools": count})).await,
+            Ok(count) => write_json(&mut stream, 200, &json!({"ok": true, "transport": "stdio", "tools": count})).await,
             Err(err) => write_json(&mut stream, 200, &json!({"ok": false, "error": err})).await,
         };
     }

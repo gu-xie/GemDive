@@ -352,6 +352,8 @@ pub struct TaskSnapshot {
     pub permissions: PermissionsState,
     pub engines: Vec<EngineCard>,
     pub completed_steps: usize,
+    #[serde(default)]
+    pub queued_steps: usize,
     pub dev_mode: bool,
     pub active_brief: Option<TaskBrief>,
     pub session_approved: bool,

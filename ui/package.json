@@ -10,7 +10,9 @@
     "test:e2e": "node e2e/run.mjs --fast",
     "test:e2e:record": "node e2e/run.mjs --record ../target/e2e-evidence.mp4",
     "test:capabilities": "node e2e/capabilities.mjs --fast",
-    "test:capabilities:record": "node e2e/capabilities.mjs --record ../target/capabilities-evidence.mp4"
+    "test:capabilities:record": "node e2e/capabilities.mjs --record ../target/capabilities-evidence.mp4",
+    "test:workflows": "node e2e/workflows.mjs --fast",
+    "test:workflows:record": "node e2e/workflows.mjs --record ../target/workflows-evidence.mp4"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0"
