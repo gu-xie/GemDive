@@ -27,30 +27,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # CI runs exclusively on GitHub-hosted ubuntu-latest (fast, ephemeral).
+  # CI runs in a single ubuntu-latest job to avoid paying a second runner queue
+  # delay, checkout, node setup, and UI build on every cross-platform PR/push.
   # macOS-specific workspace checks run locally before PRs and on the self-hosted
   # Mac mini runner in release.yml when tagging v* releases.
-  check-ui:
+  ci:
+    name: CI
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      cross_rust: ${{ steps.changes.outputs.cross_rust }}
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 2
 
-      - name: Detect changed areas
+      - name: Detect changed areas & verify versions
         id: changes
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_SHA: ${{ github.sha }}
           HEAD_MSG: ${{ github.event.head_commit.message }}
         run: |
+          python3 - <<'PY'
+          import json, sys, tomllib
+          with open("Cargo.toml", "rb") as f:
+              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
+          with open("src-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
+              tauri_ver = json.load(f)["version"]
+          if cargo_ver != tauri_ver:
+              print(f"Version mismatch: Cargo.toml={cargo_ver} vs src-tauri/tauri.conf.json={tauri_ver}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Versions match: {cargo_ver}")
+          PY
+
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "cross_rust=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -67,12 +81,23 @@ jobs:
               echo "cross_rust=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            DIFF_RANGE="${PUSH_BEFORE}...${PUSH_SHA}"
+            if ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$PUSH_BEFORE" 2>/dev/null || true
+            fi
+            if ! CHANGED="$(git diff --name-only "$PUSH_BEFORE" "$PUSH_SHA" 2>/dev/null)"; then
+              echo "cross_rust=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           else
-            DIFF_RANGE="${PR_BASE}...${PR_HEAD}"
+            # On pull_request, actions/checkout checks out the PR merge commit
+            # where HEAD^1 is the base branch and HEAD is the merged result.
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              CHANGED="$(git diff --name-only HEAD^1 HEAD)"
+            else
+              echo "cross_rust=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
-
-          CHANGED="$(git diff --name-only "$DIFF_RANGE")"
 
           if grep -qE '^(Cargo\.(toml|lock)|crates/gemdive-(acp|core|executor|gemini|mcp|sim)/|ui/|\.github/workflows/ci\.yml$)' <<< "$CHANGED"; then
             echo "cross_rust=true" >> "$GITHUB_OUTPUT"
@@ -80,63 +105,117 @@ jobs:
             echo "cross_rust=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check workspace and Tauri version match
-        shell: python3 {0}
-        run: |
-          import json, tomllib, sys
-          with open("Cargo.toml", "rb") as f:
-              cargo_ver = tomllib.load(f)["workspace"]["package"]["version"]
-          with open("src-tauri/tauri.conf.json", "r", encoding="utf-8") as f:
-              tauri_ver = json.load(f)["version"]
-          if cargo_ver != tauri_ver:
-              print(f"Version mismatch: Cargo.toml={cargo_ver} vs src-tauri/tauri.conf.json={tauri_ver}", file=sys.stderr)
-              sys.exit(1)
-          print(f"Versions match: {cargo_ver}")
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      - name: Build UI
-        run: npm --prefix ui ci --ignore-scripts && npm --prefix ui run build
+      - name: Build UI (UI-only / release commit)
+        if: steps.changes.outputs.cross_rust != 'true'
+        run: npm --prefix ui ci --ignore-scripts --prefer-offline --no-audit --no-fund && npm --prefix ui run build
 
-  check-rust-linux:
-    needs: check-ui
-    if: needs.check-ui.outputs.cross_rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
+      - name: Ensure Rust toolchain & Clippy
+        if: steps.changes.outputs.cross_rust == 'true'
+        run: |
+          if ! command -v cargo >/dev/null 2>&1 || ! cargo clippy --version >/dev/null 2>&1; then
+            rustup component add clippy
+          fi
+          rustc --version
+          cargo clippy --version
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      - name: Clippy (cross-platform crates)
-        run: cargo clippy --locked -p gemdive-acp -p gemdive-core -p gemdive-executor -p gemdive-gemini -p gemdive-mcp -p gemdive-sim --all-targets -- -D warnings
-
-      - name: Test (cross-platform crates & DST)
-        run: |
-          cargo test --locked -p gemdive-acp -p gemdive-core -p gemdive-executor -p gemdive-gemini -p gemdive-mcp -p gemdive-sim --all-targets
-          cargo run --locked -p gemdive-core --example arena -- --dst 1000
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.changes.outputs.cross_rust == 'true'
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
+          shared-key: linux-ci
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Closed-loop browser E2E (real Rust core + Live WS + MCP + UI)
+      - name: Lint Rust (Clippy) & build UI in parallel
+        if: steps.changes.outputs.cross_rust == 'true'
+        shell: bash
         run: |
-          cargo build --locked -p gemdive-sim
-          npm --prefix ui ci --ignore-scripts
-          npm --prefix ui run build
-          npm --prefix ui run test:e2e
-          npm --prefix ui run test:capabilities
-          npm --prefix ui run test:workflows
+          set -euo pipefail
+          log_dir="$(mktemp -d)"
+          trap 'rm -rf "$log_dir"' EXIT
+          pids=() titles=()
+
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=($!)
+          }
+
+          start "Install & build UI" bash -euo pipefail -c \
+            'npm --prefix ui ci --ignore-scripts --prefer-offline --no-audit --no-fund && npm --prefix ui run build'
+          start "Clippy (cross-platform crates)" \
+            cargo clippy --locked -p gemdive-acp -p gemdive-core -p gemdive-executor -p gemdive-gemini -p gemdive-mcp -p gemdive-sim --all-targets -- -D warnings
+
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Compile tests, DST arena & gemdive-sim
+        if: steps.changes.outputs.cross_rust == 'true'
+        run: |
+          cargo test --locked -p gemdive-acp -p gemdive-core -p gemdive-executor -p gemdive-gemini -p gemdive-mcp -p gemdive-sim --all-targets --no-run
+          cargo build --locked -p gemdive-sim --bin gemdive-sim -p gemdive-core --example arena
+
+      - name: Run unit tests, DST & closed-loop E2E in parallel
+        if: steps.changes.outputs.cross_rust == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir="$(mktemp -d)"
+          bin_dir="$(mktemp -d)"
+          trap 'rm -rf "$log_dir" "$bin_dir"' EXIT
+
+          # Copy prebuilt binaries out of target/ so parallel E2E & DST runs
+          # never contend with cargo test on target/.cargo-lock or binary files.
+          target_dir="$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          cp "$target_dir/debug/gemdive-sim" "$bin_dir/gemdive-sim"
+          cp "$target_dir/debug/examples/arena" "$bin_dir/arena"
+
+          pids=() titles=()
+          start() {
+            titles+=("$1")
+            shift
+            "$@" > "$log_dir/${#pids[@]}" 2>&1 &
+            pids+=($!)
+          }
+
+          start "Unit tests (cross-platform crates)" \
+            cargo test --locked -p gemdive-acp -p gemdive-core -p gemdive-executor -p gemdive-gemini -p gemdive-mcp -p gemdive-sim --all-targets
+          start "DST (1,000 seeds)" \
+            "$bin_dir/arena" --dst 1000
+          start "Closed-loop E2E (core scenarios)" \
+            env GEMDIVE_SIM_BIN="$bin_dir/gemdive-sim" node ui/e2e/run.mjs --fast --skip-dst
+          start "Closed-loop E2E (capabilities)" \
+            env GEMDIVE_SIM_BIN="$bin_dir/gemdive-sim" node ui/e2e/capabilities.mjs --fast
+          start "Closed-loop E2E (compound workflows)" \
+            env GEMDIVE_SIM_BIN="$bin_dir/gemdive-sim" node ui/e2e/workflows.mjs --fast
+
+          failed=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[$i]}" || status=$?
+            echo "::group::${titles[$i]} (exit $status)"
+            cat "$log_dir/$i"
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::${titles[$i]} failed with exit code $status"
+              failed=1
+            fi
+          done
+          exit "$failed"
