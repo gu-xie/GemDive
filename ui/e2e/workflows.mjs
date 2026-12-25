@@ -236,6 +236,8 @@ class CdpClient {
 function findSimBinary() {
   const candidates = [
     process.env.GEMDIVE_SIM_BIN,
+    process.env.CARGO_TARGET_DIR && join(process.env.CARGO_TARGET_DIR, "debug/gemdive-sim"),
+    process.env.CARGO_TARGET_DIR && join(process.env.CARGO_TARGET_DIR, "release/gemdive-sim"),
     join(REPO_ROOT, "target/debug/gemdive-sim"),
     join(REPO_ROOT, "target/release/gemdive-sim"),
   ].filter(Boolean);
@@ -311,7 +313,7 @@ async function startChrome(url) {
 
   let stderrBuf = "";
   const wsBrowserUrl = await new Promise((resolveUrl, rejectUrl) => {
-    const timer = setTimeout(() => rejectUrl(new Error(`Chrome timeout. stderr:\n${stderrBuf}`)), 12_000);
+    const timer = setTimeout(() => rejectUrl(new Error(`Chrome timeout. stderr:\n${stderrBuf}`)), 30_000);
     child.stderr.on("data", (chunk) => {
       stderrBuf += chunk.toString();
       const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
@@ -438,8 +440,10 @@ async function main() {
     if (!fast) await sleep(ms);
   };
 
-  const httpMcp = await startHttpMcpServer();
-  const sim = await startSimServer({ fast });
+  const [httpMcp, sim] = await Promise.all([
+    startHttpMcpServer(),
+    startSimServer({ fast }),
+  ]);
   const browser = await startChrome(`${sim.baseUrl}/`);
   const { cdp } = browser;
   let recorder = null;

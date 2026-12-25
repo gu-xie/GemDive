@@ -27,14 +27,17 @@ const REPO_ROOT = resolve(__dirname, "../..");
 function parseArgs(argv) {
   let recordPath = null;
   let fast = false;
+  let skipDst = process.env.GEMDIVE_SKIP_DST === "1";
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--record" && argv[i + 1]) {
       recordPath = resolve(argv[++i]);
     } else if (argv[i] === "--fast") {
       fast = true;
+    } else if (argv[i] === "--skip-dst") {
+      skipDst = true;
     }
   }
-  return { recordPath, fast };
+  return { recordPath, fast, skipDst };
 }
 
 function findChrome() {
@@ -140,12 +143,19 @@ class CdpClient {
 }
 
 async function startSimServer({ glide }) {
-  const cargoArgs = ["run", "-q", "-p", "gemdive-sim", "--", "--port", "0", "--repo-root", REPO_ROOT];
-  if (!glide) cargoArgs.push("--no-glide");
-  const child = spawn("cargo", cargoArgs, {
-    cwd: REPO_ROOT,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const simBin = process.env.GEMDIVE_SIM_BIN;
+  const simArgs = ["--port", "0", "--repo-root", REPO_ROOT];
+  if (!glide) simArgs.push("--no-glide");
+  const child =
+    simBin && existsSync(simBin)
+      ? spawn(simBin, simArgs, {
+          cwd: REPO_ROOT,
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+      : spawn("cargo", ["run", "-q", "-p", "gemdive-sim", "--", ...simArgs], {
+          cwd: REPO_ROOT,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
 
   let stderr = "";
   child.stderr.on("data", (d) => {
@@ -173,7 +183,7 @@ async function startSimServer({ glide }) {
 }
 
 async function launchChrome(chromeBin) {
-  const userDataDir = join(tmpdir(), `gemdive-e2e-chrome-${Date.now()}`);
+  const userDataDir = join(tmpdir(), `gemdive-e2e-chrome-${process.pid}-${Date.now()}`);
   mkdirSync(userDataDir, { recursive: true });
 
   const chrome = spawn(
@@ -194,7 +204,7 @@ async function launchChrome(chromeBin) {
 
   let stderr = "";
   const debugPort = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`Chrome start timeout:\n${stderr}`)), 15_000);
+    const timer = setTimeout(() => reject(new Error(`Chrome start timeout:\n${stderr}`)), 30_000);
     chrome.stderr.on("data", (d) => {
       stderr += d.toString();
       const m = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//);
@@ -325,8 +335,8 @@ async function api(baseUrl, path, body) {
 }
 
 async function main() {
-  const { recordPath, fast } = parseArgs(process.argv.slice(2));
-  const pace = (ms) => (recordPath && !fast ? sleep(ms) : sleep(Math.min(ms, 40)));
+  const { recordPath, fast, skipDst } = parseArgs(process.argv.slice(2));
+  const pace = (ms) => (recordPath && !fast ? sleep(ms) : Promise.resolve());
 
   if (!existsSync(join(REPO_ROOT, "ui/dist/dock.html"))) {
     console.log("Building UI bundle (ui/dist)...");
@@ -337,18 +347,29 @@ async function main() {
     if (build.status !== 0) process.exit(build.status ?? 1);
   }
 
-  // Run quick DST check first so we can show real live DST metrics in the workbench header.
-  const dstRun = spawnSync("cargo", ["run", "-q", "-p", "gemdive-core", "--example", "arena", "--", "--dst", "1000"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-  });
-  assert.equal(dstRun.status, 0, `DST failed:\n${dstRun.stderr}`);
-  const dstLine = dstRun.stdout.trim();
-  console.log(`[DST] ${dstLine}`);
+  // Run quick DST check unless the caller already ran it (e.g. CI passes --skip-dst).
+  if (!skipDst) {
+    const arenaBin = process.env.GEMDIVE_ARENA_BIN;
+    const dstRun =
+      arenaBin && existsSync(arenaBin)
+        ? spawnSync(arenaBin, ["--dst", "1000"], {
+            cwd: REPO_ROOT,
+            encoding: "utf8",
+          })
+        : spawnSync("cargo", ["run", "-q", "-p", "gemdive-core", "--example", "arena", "--", "--dst", "1000"], {
+            cwd: REPO_ROOT,
+            encoding: "utf8",
+          });
+    assert.equal(dstRun.status, 0, `DST failed:\n${dstRun.stderr}`);
+    const dstLine = dstRun.stdout.trim();
+    console.log(`[DST] ${dstLine}`);
+  }
 
   const chromeBin = findChrome();
-  const sim = await startSimServer({ glide: Boolean(recordPath) && !fast });
-  const browser = await launchChrome(chromeBin);
+  const [sim, browser] = await Promise.all([
+    startSimServer({ glide: Boolean(recordPath) && !fast }),
+    launchChrome(chromeBin),
+  ]);
   let recorder = null;
 
   try {
