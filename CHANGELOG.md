@@ -2,6 +2,11 @@
 
 All notable changes to GemDive are documented here. The release workflow reads the matching version section to populate both the GitHub Release notes and the in-app auto-updater (`latest.json`).
 
+## [0.1.27]
+
+### Faster automated checks
+- Consolidated CI into a single parallel job and sped up the end-to-end suites. No change to app behavior.
+
 ## [0.1.26]
 
 ### More precise clicks and fewer repeated actions
